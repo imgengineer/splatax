@@ -75,8 +75,10 @@ class _Jitted:
             return self._jitted(*args, **kwargs)
         arguments = self._signature.bind(*args, **kwargs).arguments
         static = tuple(arguments[name] for name in self._static_argnames)
-        arrays = [x for x in jax.tree.leaves((args, kwargs)) if hasattr(x, "shape")]
-        program = static, *((x.shape, x.dtype) for x in arrays)
+        leaves, structure = jax.tree.flatten((args, kwargs))
+        # Static arguments can contain types, which have only one of the two.
+        arrays = [(x.shape, x.dtype) for x in leaves if hasattr(x, "shape") and hasattr(x, "dtype")]
+        program = static, structure, *arrays
         with self._no_other_thread_compiling(program):
             if only_compiles:
                 if program not in self._results:

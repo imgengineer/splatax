@@ -293,50 +293,6 @@ def _gpu_reset_bucket_opacity(opas: Array, n: Array, max_logit: Array) -> Array:
     return jnp.where(active, jnp.minimum(opas, max_logit), jnp.asarray(-100.0, dtype=opas.dtype))
 
 
-@functools.partial(jit, static_argnames=("pad_kind",))
-def _gpu_gather_bucket_param_special(
-    arr: Array, src_idx: Array, valid: Array, *, pad_kind: str
-) -> Array:
-    gathered = arr[src_idx]
-    v_mask = valid.reshape((-1,) + (1,) * (arr.ndim - 1))
-    if pad_kind == "quats":
-        pad_val = jnp.array([1.0, 0.0, 0.0, 0.0], dtype=arr.dtype)
-    elif pad_kind == "means":
-        pad_val = jnp.asarray(1e12, dtype=arr.dtype)
-    elif pad_kind == "opacities":
-        pad_val = jnp.asarray(-100.0, dtype=arr.dtype)
-    else:
-        pad_val = jnp.asarray(-10.0, dtype=arr.dtype)
-    return jnp.where(v_mask, gathered, pad_val)
-
-
-def _gpu_gather_bucket_param(arr: Array, src_idx: Array, valid: Array, *, pad_kind: str) -> Array:
-    """Gather a parameter tensor along axis 0 on GPU and fill inactive tail slots."""
-    if pad_kind in ("quats", "means", "opacities", "scales"):
-        return _gpu_gather_bucket_param_special(arr, src_idx, valid, pad_kind=pad_kind)
-    # Zero-padded params (sh0, shN, etc.) share the exact same JIT as Adam moments with zero copy.
-    return _gpu_gather_bucket_moment(arr, src_idx, valid)
-
-
-@jit
-def _gpu_gather_bucket_moment_jit(arr: Array, src_idx: Array, keep_mom: Array) -> Array:
-    """Gather a non-empty Adam moment tensor along axis 0 on GPU and zero new/inactive slots."""
-    gathered = arr[src_idx]
-    k_mask = keep_mom.reshape((-1,) + (1,) * (arr.ndim - 1))
-    return jnp.where(k_mask, gathered, jnp.asarray(0.0, dtype=arr.dtype))
-
-
-def _gpu_gather_bucket_moment(arr: Array, src_idx: Array, keep_mom: Array) -> Array:
-    """Gather an Adam moment tensor along axis 0 on GPU and zero new/inactive slots."""
-    if arr.size == 0:
-        return jnp.zeros(
-            (int(src_idx.shape[0]), *arr.shape[1:]),
-            dtype=arr.dtype,
-            device=_array_device(arr),
-        )
-    return _gpu_gather_bucket_moment_jit(arr, src_idx, keep_mom)
-
-
 def _morton_part1by2_u32(v: Array) -> Array:
     """Spread the low 10 bits of a ``uint32`` array with two zero bits between each."""
     v = (v ^ (v << jnp.uint32(16))) & jnp.uint32(0x030000FF)
@@ -346,8 +302,7 @@ def _morton_part1by2_u32(v: Array) -> Array:
     return v
 
 
-@jit
-def _gpu_morton_order_bucket(means: Array, n: Array) -> Array:
+def morton_order(means: Array, n: Array) -> Array:
     """Compute a stable 30-bit 3D Morton permutation keeping padded tail slots fixed.
 
     Uses smooth monotonic contraction ``y / (1 + |y|)`` scaled by mean absolute deviation so
@@ -381,32 +336,13 @@ def _gpu_morton_order_bucket(means: Array, n: Array) -> Array:
 
 
 @jit
-def _gpu_permute_axis0(arr: Array, order: Array) -> Array:
-    """Gather ``arr`` along axis 0 using static-shape permutation indices."""
-    return arr[order]
-
-
-@functools.partial(jit, static_argnames=("chunk",), donate_argnums=(0,))
-def _gpu_permute_axis1_chunk(arr: Array, order: Array, start: Array, *, chunk: int) -> Array:
-    """Permute a slice along axis 1 of a 3D bucket tensor in place to bound peak VRAM."""
-    sl = jax.lax.dynamic_slice_in_dim(arr, start, chunk, axis=1)
-    return jax.lax.dynamic_update_slice_in_dim(arr, sl[order], start, axis=1)
-
-
-def _gpu_permute_bucket_array(arr: Array, order: Array) -> Array:
-    """Permute a bucketed tensor along axis 0, chunking wide 3D tensors (e.g. ``shN``)."""
-    if arr.size == 0:
-        return arr
-    if arr.ndim == 3:
-        width = int(arr.shape[1])
-        for divs in (3, 2):
-            if width >= 6 and width % divs == 0:
-                chunk = width // divs
-                out = arr
-                del arr
-                for start in range(0, width, chunk):
-                    out = _gpu_permute_axis1_chunk(
-                        out, order, jnp.asarray(start, dtype=jnp.int32), chunk=chunk
-                    )
-                return out
-    return _gpu_permute_axis0(arr, order)
+def in_morton_order(change: PaddedChange, n: Array) -> PaddedChange:
+    """``change``, with the ``n`` new rows sorted along a space-filling curve."""
+    order = morton_order(change.values["means"], n)
+    return PaddedChange(
+        {name: x[order] for name, x in change.values.items()},
+        change.param_rows[order],
+        change.moment_rows[order],
+        change.valid,
+        change.keep_moments[order],
+    )

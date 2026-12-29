@@ -5,42 +5,42 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable, Iterator
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
+from .._src.compilation import jit, zeros
 from ..densify import DefaultStats, DefaultStrategy, MCMCStrategy
 from ..densify._default import refinement_limits
 from ..densify._ops_common import (
     KeySequence,
     PaddedChange,
     RowChange,
-    _gpu_gather_bucket_moment,
-    _gpu_gather_bucket_param,
-    _gpu_morton_order_bucket,
-    _gpu_permute_bucket_array,
     _gpu_reset_bucket_opacity,
+    in_morton_order,
     max_logit,
+    morton_order,
 )
 from ..densify._ops_default import (
-    compile_refinement_plan,
+    RefinementLimits,
+    decide_refinement,
+    lay_out_refinement,
     plan_refinement,
-    plan_refinement_on_device,
 )
 from ..densify._ops_mcmc import (
     InPlaceChange,
-    _gpu_mcmc_inplace_moment,
-    _gpu_mcmc_inplace_param,
     _inject_noise_means_bucket_jit,
     compile_mcmc_plan,
+    count_transparent,
     plan_mcmc_refinement,
     plan_mcmc_refinement_on_device,
 )
-from ..densify._padding import resized
+from ..densify._padding import _INVISIBLE, resized
 from ._config import TrainConfig
 from ._state import FIELDS, array_device, empty_stats, from_dict, training_capacity
 
@@ -76,100 +76,159 @@ def refines_at(config: TrainConfig, step: int) -> bool:
     return strategy.refines_at(step) or strategy.prunes_at(step)
 
 
+class _Plan(NamedTuple):
+    """A refinement of padded arrays with ``DefaultStrategy``.
+
+    Attributes:
+        counts: Numbers of Gaussians that are duplicated, split and removed.
+        change: The new rows if the capacity stays the same.
+        with_capacity: Function that returns the new rows for another capacity.
+    """
+
+    counts: Array
+    change: PaddedChange
+    with_capacity: Callable[[int], PaddedChange]
+
+
+def start_refinement(
+    config: TrainConfig,
+    step: int,
+    arrays: Arrays,
+    stats: DefaultStats,
+    n: int,
+    keys: KeySequence,
+    *,
+    scene_scale: float,
+) -> _Plan | Array | None:
+    """Send the work of :func:`refine` that does not change the arrays to the device.
+
+    The host then has to wait until it knows the new number of Gaussians. So that the device is not
+    idle meanwhile, it should get other work between the two functions.
+    """
+    strategy = config.strategy
+    if not config.use_bucketing or not refines_at(config, step):
+        return None
+    if isinstance(strategy, MCMCStrategy):
+        return count_transparent(arrays.params["opacities"], n, strategy.min_opacity)
+    return _plan(strategy, step, arrays, stats, n, keys.next(), scene_scale)
+
+
+def _plan(
+    strategy: DefaultStrategy,
+    step: int,
+    arrays: Arrays,
+    stats: DefaultStats,
+    n: int,
+    key: Array,
+    scene_scale: float,
+) -> _Plan:
+    statistics, limits = _statistics_and_limits(strategy, step, arrays, stats, scene_scale)
+    revised = strategy.revised_opacity
+    code, counts = decide_refinement(arrays.params, *statistics, n, limits, revised_opacity=revised)
+    with_capacity = functools.partial(
+        lay_out_refinement, arrays.params, code, key, revised_opacity=revised
+    )
+    return _Plan(counts, with_capacity(arrays.capacity), with_capacity)
+
+
+def _statistics_and_limits(
+    strategy: DefaultStrategy, step: int, arrays: Arrays, stats: DefaultStats, scene_scale: float
+) -> tuple[tuple[Array, Array, Array | None], RefinementLimits]:
+    """Summed gradients, numbers of views, largest radii, and thresholds of a refinement."""
+    grad2d, count = stats.grad2d, stats.count
+    if strategy.prunes_at(step):
+        device = array_device(arrays.params["means"])
+        grad2d = count = jnp.zeros(arrays.capacity, dtype=jnp.float32, device=device)
+    radii = stats.radii if step < strategy.refine_scale2d_stop_iter else None
+    limits = refinement_limits(strategy, step, scene_scale, stats.num_initial)
+    return (grad2d, count, radii), limits
+
+
 def refine(
     config: TrainConfig,
     step: int,
     arrays: Arrays,
     stats: DefaultStats,
     n: int,
-    key: Array,
+    keys: KeySequence,
+    plan: _Plan | Array | None,
     *,
     scene_scale: float,
     means_lr: float,
     planned_capacity: int = 0,
-) -> tuple[DefaultStats, int, Array]:
+    sorted_at: int = -1,
+) -> tuple[DefaultStats, int, int]:
     """Change the Gaussians as the strategy asks for after step ``step``.
 
-    Arrays that are full get ``planned_capacity`` rows if that is enough. Returns the new
-    statistics, the new number of Gaussians and the next random key.
+    ``plan`` is the result of :func:`start_refinement`. Arrays that are full get
+    ``planned_capacity`` rows if that is enough. Returns the new statistics, the new number of
+    Gaussians, and the step after which they were last sorted, which was ``sorted_at`` before.
     """
-    keys = KeySequence(key)
-    if isinstance(config.strategy, MCMCStrategy):
-        if config.strategy.refines_at(step):
+    strategy = config.strategy
+    if isinstance(strategy, MCMCStrategy):
+        if strategy.refines_at(step):
             n = _refine_mcmc(
-                config, config.strategy, step, arrays, n, keys, means_lr, planned_capacity
+                config, strategy, step, arrays, n, keys, plan, means_lr, planned_capacity
             )
-    else:
-        stats, n = _refine_default(
-            config, config.strategy, step, arrays, stats, n, keys, scene_scale, planned_capacity
-        )
-    return stats, n, keys.key
+        return stats, n, sorted_at
+    if refines_at(config, step):
+        only_prunes = strategy.prunes_at(step)
+        if isinstance(plan, _Plan):
+            num_copied, num_split, num_removed = np.asarray(plan.counts).tolist()
+            n += num_copied + num_split - num_removed
+            # A smaller capacity would soon have to grow again, except when only pruning.
+            previous = 0 if only_prunes else arrays.capacity
+            capacity = _next_capacity(config, n, previous, planned_capacity)
+            if num_copied or num_split or num_removed or capacity != arrays.capacity:
+                change = plan.change
+                if capacity != arrays.capacity:
+                    change = plan.with_capacity(capacity)
+                if sorts_at(config, step, arrays, n, sorted_at, refined=True):
+                    # In the same pass over the arrays
+                    change, sorted_at = in_morton_order(change, n), step
+                _gather(arrays, change)
+        else:
+            n = _refine_with_numpy(strategy, step, arrays, stats, n, keys.next(), scene_scale)
+        if not only_prunes:
+            device = array_device(arrays.params["means"])
+            stats = empty_stats(config, step, arrays.capacity, device, stats.num_initial)
+    if strategy.resets_at(step) and config.opacities_lr > 0:
+        _lower_opacities(arrays, strategy, n)
+    return stats, n, sorted_at
 
 
-def _refine_default(
-    config: TrainConfig,
+def _refine_with_numpy(
     strategy: DefaultStrategy,
     step: int,
     arrays: Arrays,
     stats: DefaultStats,
     n: int,
-    keys: KeySequence,
+    key: Array,
     scene_scale: float,
-    planned_capacity: int,
-) -> tuple[DefaultStats, int]:
-    params, capacity = arrays.params, arrays.capacity
-    device = array_device(params["means"])
-    resets = strategy.resets_at(step) and config.opacities_lr > 0
-    largest = max_logit(2.0 * strategy.prune_opa)
-    if refines_at(config, step):
-        only_prunes = strategy.prunes_at(step)
-        grad2d, count = stats.grad2d, stats.count
-        if only_prunes:
-            grad2d = count = jnp.zeros(capacity, dtype=jnp.float32, device=device)
-        radii = stats.radii if step < strategy.refine_scale2d_stop_iter else None
-        limits = refinement_limits(strategy, step, scene_scale, stats.num_initial)
-        change: PaddedChange | RowChange | None
-        if config.use_bucketing:
-            change, n = plan_refinement_on_device(
-                params,
-                grad2d,
-                count,
-                radii,
-                n,
-                # A smaller capacity would soon have to grow again, except when only pruning.
-                lambda size: _next_capacity(
-                    config, size, 0 if only_prunes else capacity, planned_capacity
-                ),
-                limits,
-                keys.next(),
-                max_logit=float(largest) if resets else None,
-                revised_opacity=strategy.revised_opacity,
-            )
-        else:
-            change = plan_refinement(
-                from_dict(params),
-                grad2d,
-                count,
-                radii,
-                limits,
-                keys.next(),
-                revised_opacity=strategy.revised_opacity,
-            )
-        if isinstance(change, PaddedChange):
-            _gather(arrays, change, zero_moments=("opacities",) if resets else ())
-            resets = False
-        elif change is not None:
-            _take_rows(arrays, change)
-            n = change.parents.size
-        if not only_prunes:
-            stats = empty_stats(config, step, arrays.capacity, device, stats.num_initial)
-    if resets:
-        params["opacities"] = _gpu_reset_bucket_opacity(
-            params["opacities"], jnp.asarray(n, dtype=jnp.int32), largest
-        )
-        for moments in (arrays.exp_avgs, arrays.exp_avg_sqs):
-            moments["opacities"] = jnp.zeros_like(moments["opacities"])
-    return stats, n
+) -> int:
+    statistics, limits = _statistics_and_limits(strategy, step, arrays, stats, scene_scale)
+    change = plan_refinement(
+        from_dict(arrays.params),
+        *statistics,
+        limits,
+        key,
+        revised_opacity=strategy.revised_opacity,
+    )
+    if change is None:
+        return n
+    _take_rows(arrays, change)
+    return change.parents.size
+
+
+def _lower_opacities(arrays: Arrays, strategy: DefaultStrategy, n: int) -> None:
+    params, *moments, _ = arrays
+    params["opacities"] = _gpu_reset_bucket_opacity(
+        params["opacities"], jnp.asarray(n, dtype=jnp.int32), max_logit(2.0 * strategy.prune_opa)
+    )
+    specs = [(group["opacities"].shape, group["opacities"].dtype) for group in moments]
+    new = zeros(array_device(params["means"]), *specs)
+    for group, x in zip(moments, new, strict=True):
+        group["opacities"] = x
 
 
 def _next_capacity(config: TrainConfig, n: int, previous: int, planned: int) -> int:
@@ -185,6 +244,7 @@ def _refine_mcmc(
     arrays: Arrays,
     n: int,
     keys: KeySequence,
+    counts: Any,
     means_lr: float,
     planned_capacity: int,
 ) -> int:
@@ -195,6 +255,7 @@ def _refine_mcmc(
             params["scales"],
             params["opacities"],
             n,
+            counts,
             lambda size: _next_capacity(config, size, capacity, planned_capacity),
             keys,
             cap_max=strategy.cap_max,
@@ -242,13 +303,15 @@ def compile_refinement(
     *,
     scene_scale: float,
 ) -> None:
-    """Compile what :func:`refine` and :func:`sort` do when the arrays get ``capacity`` rows.
+    """Compile :func:`sort`, and what :func:`refine` does when the arrays get ``capacity`` rows.
 
     For ``compile_soon``. ``arrays``, ``stats`` and ``key`` consist of ``jax.ShapeDtypeStruct``,
     and those of the new arrays replace those in ``arrays``.
     """
+    sort(arrays, stats, n)  # A training needs it first.
     params, strategy, keys = arrays.params, config.strategy, KeySequence(key)
     if isinstance(strategy, MCMCStrategy):
+        count_transparent(params["opacities"], n, strategy.min_opacity)
         change = compile_mcmc_plan(
             params["scales"],
             params["opacities"],
@@ -264,50 +327,74 @@ def compile_refinement(
             _gather(arrays, change)
         _add_noise(arrays, strategy, n, keys.next(), 0.0)
     else:
-        change = compile_refinement_plan(
-            params,
-            stats.grad2d,
-            stats.count,
-            stats.radii if step < strategy.refine_scale2d_stop_iter else None,
-            n,
-            capacity,
-            refinement_limits(strategy, step, scene_scale, stats.num_initial),
-            keys.next(),
-            revised_opacity=strategy.revised_opacity,
-        )
-        _gather(arrays, change)
-    sort(arrays, stats, n)
+        plan = _plan(strategy, step, arrays, stats, n, keys.next(), scene_scale)
+        _gather(arrays, in_morton_order(plan.with_capacity(capacity), n))
+        _lower_opacities(arrays, strategy, n)
+
+
+def _gather(arrays: Arrays, change: PaddedChange) -> None:
+    """Carry out ``change`` in a few passes, so that the device never holds the model twice."""
+    arrays.params.update(change.values)
+    names = [
+        (i, name)
+        for i, group in enumerate(arrays)
+        for name in group
+        if group is not arrays.params or name not in change.values
+    ]
+    # The arrays of the higher spherical harmonics are as large as all others together.
+    large = [(i, name) for i, name in names if name == "shN" and arrays[i][name].size > 0]
+    change = change._replace(values={})
+    for selected in ([x for x in names if x not in large], *([x] for x in large)):
+        old = Arrays({}, {}, {}, {})
+        for i, name in selected:
+            old[i][name] = arrays[i].pop(name)
+        for group, new in zip(arrays, _rows_of(old, change), strict=True):
+            group.update(new)
+
+
+@jit
+def _rows_of(arrays: Arrays, change: PaddedChange) -> Arrays:
+    """The arrays after ``change``, except for its ``values``."""
+
+    def taken(x: Array, rows: Array, is_used: Array, unused: Any = 0.0) -> Array:
+        mask = is_used.reshape(-1, *(1,) * (x.ndim - 1))
+        return jnp.where(mask, x[rows], jnp.asarray(unused, dtype=x.dtype))
+
+    params = {
+        name: taken(x, change.param_rows, change.valid, _INVISIBLE.get(FIELDS[name], 0.0))
+        for name, x in arrays.params.items()
+    }
+    exp_avgs, exp_avg_sqs = (
+        {name: taken(x, change.moment_rows, change.keep_moments) for name, x in group.items()}
+        for group in (arrays.exp_avgs, arrays.exp_avg_sqs)
+    )
+    extras = {name: taken(x, change.param_rows, change.valid) for name, x in arrays.extras.items()}
+    return Arrays(params, exp_avgs, exp_avg_sqs, extras)
 
 
 def _overwrite(arrays: Arrays, change: InPlaceChange) -> None:
-    params = arrays.params
-    params.update(change.values)
-    for group in (params, arrays.extras):
-        for name in group:
-            if group is not params or name not in change.values:
-                group[name] = _gpu_mcmc_inplace_param(group[name], change)
-    for moments, name in arrays.moments():
-        moments[name] = _gpu_mcmc_inplace_moment(moments[name], change)
+    arrays.params.update(change.values)
+    params = {name: x for name, x in arrays.params.items() if name not in change.values}
+    new = arrays._replace(params=params)
+    for rows in change.copies:
+        new = _overwritten(new, *rows)
+    for group, x in zip(arrays, new, strict=True):
+        group.update(x)
 
 
-def _gather(arrays: Arrays, change: PaddedChange, zero_moments: tuple[str, ...] = ()) -> None:
-    params = arrays.params
-    params.update(change.values)
-    for name in params:
-        if name not in change.values:
-            params[name] = _gpu_gather_bucket_param(
-                params[name], change.param_rows, change.valid, pad_kind=name
-            )
-    for name, x in arrays.extras.items():
-        arrays.extras[name] = _gpu_gather_bucket_moment(x, change.param_rows, change.valid)
-    for moments, name in arrays.moments():
-        x = moments[name]
-        if name in zero_moments:
-            shape = (change.valid.shape[0], *x.shape[1:])
-            moments[name] = jnp.zeros(shape, dtype=x.dtype, device=array_device(x))
-        else:
-            moments[name] = _gpu_gather_bucket_moment(x, change.moment_rows, change.keep_moments)
-        del x
+@functools.partial(jit, donate_argnums=(0,))
+def _overwritten(arrays: Arrays, rows: Array, sources: Array, restarted: Array) -> Arrays:
+    """Copy ``sources`` to ``rows``, and set the moments of the rows ``restarted`` to zero."""
+
+    def copied(x: Array) -> Array:
+        return x.at[rows].set(x.at[sources].get(mode="clip"), mode="drop")
+
+    def moment(x: Array) -> Array:
+        return x.at[restarted].set(jnp.zeros((), dtype=x.dtype), mode="drop")
+
+    params, extras = jax.tree.map(copied, (arrays.params, arrays.extras))
+    exp_avgs, exp_avg_sqs = jax.tree.map(moment, (arrays.exp_avgs, arrays.exp_avg_sqs))
+    return Arrays(params, exp_avgs, exp_avg_sqs, extras)
 
 
 def _take_rows(arrays: Arrays, change: RowChange) -> None:
@@ -368,13 +455,20 @@ def sorts_at(
 
 def sort(arrays: Arrays, stats: DefaultStats, n: int) -> DefaultStats:
     """Sort the Gaussians along a space-filling curve. Returns their statistics."""
-    capacity = arrays.capacity
-    order = _gpu_morton_order_bucket(arrays.params["means"], jnp.asarray(n, dtype=jnp.int32))
-    for group in arrays:
-        for name in list(group):
-            group[name] = _gpu_permute_bucket_array(group.pop(name), order)
-    grad2d, count, radii = (
-        x if x is None or x.shape[0] != capacity else _gpu_permute_bucket_array(x, order)
-        for x in (stats.grad2d, stats.count, stats.radii)
-    )
-    return DefaultStats(grad2d, count, radii, stats.num_initial)
+    # Those that are not in use have a single element.
+    used = {
+        name: x
+        for name in ("grad2d", "count", "radii")
+        if (x := getattr(stats, name)) is not None and x.shape[0] == arrays.capacity
+    }
+    new, used = _sorted(arrays, used, jnp.asarray(n, dtype=jnp.int32))
+    for group, x in zip(arrays, new, strict=True):
+        group.update(x)
+    return stats.replace(**used)
+
+
+@functools.partial(jit, donate_argnums=(0, 1))
+def _sorted(arrays: Arrays, stats: dict[str, Array], n: Array) -> tuple[Arrays, dict[str, Array]]:
+    """``arrays`` and ``stats`` after :func:`sort`, in the memory of the old ones."""
+    order = morton_order(arrays.params["means"], n)
+    return jax.tree.map(lambda x: x[order], (arrays, stats))

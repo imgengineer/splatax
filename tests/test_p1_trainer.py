@@ -437,12 +437,7 @@ def test_training_and_evaluation_hold_the_model_once(monkeypatch, strategy):
     steps = record_compiled_steps(monkeypatch)
     compiled_step = _train_step.compiled_step
     monkeypatch.setattr(_train_step, "compiled_step", lambda spec: recorded(compiled_step(spec)))
-    for name in (
-        "_gpu_gather_bucket_param",
-        "_gpu_gather_bucket_moment",
-        "_gpu_mcmc_inplace_param",
-        "_gpu_mcmc_inplace_moment",
-    ):
+    for name in ("_rows_of", "_overwritten"):
         monkeypatch.setattr(_refine, name, recorded(getattr(_refine, name)))
 
     # No updates of `shN` wait after four steps. The evaluation would have to copy the arrays.
@@ -455,7 +450,8 @@ def test_training_and_evaluation_hold_the_model_once(monkeypatch, strategy):
     evaluate(state, [frame], lpips_fn=recorded(lambda *_: jnp.float32(0.0)))
     arrays = state.params, state.exp_avg, state.exp_avg_sq
     model = sum(x.nbytes for x in jax.tree.leaves(arrays))
-    assert len(live) >= 4 + 10 + 1 and max(live[:-1]) < 1.2 * model, (live, model)
+    # Four steps, the three passes of a refinement, and the evaluation
+    assert len(live) == 4 + 3 + 1 and max(live[:-1]) < 1.2 * model, (live, model)
     # The evaluation needs the coefficients as float32, and some images.
     more = 4 * state.params.shN.size + 8 * batch.target_rgb.nbytes
     assert live[-1] < model + more, (live, model, more)

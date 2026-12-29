@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import Any, NamedTuple, TypeVar
 
 import jax
@@ -297,11 +297,10 @@ def _gpu_default_refine_layout(
     quats: Array,
     opacities: Array,
     rng_key: Array,
-    max_logit: Array,
     *,
     next_cap: int,
     revised_opacity: bool,
-) -> tuple[Array, Array, Array, Array, Array, Array]:
+) -> PaddedChange:
     """Lay a DefaultStrategy refine out in a bucket of ``next_cap`` rows with fused counter noise."""
     cap = code.shape[0]
     is_split = (code & _REFINE_SPLIT) != 0
@@ -331,99 +330,53 @@ def _gpu_default_refine_layout(
     if revised_opacity:
         opa = jnp.where(is_child, _revised_split_opacity(opa), opa)
     log_1_6 = jnp.asarray(np.log(1.6), dtype=log_scale.dtype)
-    # Inactive rows get the pad values of `_gpu_gather_bucket_param`.
-    return (
-        jnp.where(valid[:, None], jnp.where(is_child[:, None], mean + offset, mean), 1e12),
-        jnp.where(
+    # The rows after them get the values of `_INVISIBLE`.
+    values = {
+        "means": jnp.where(valid[:, None], jnp.where(is_child[:, None], mean + offset, mean), 1e12),
+        "scales": jnp.where(
             valid[:, None], jnp.where(is_child[:, None], log_scale - log_1_6, log_scale), -10.0
         ),
-        jnp.where(valid, jnp.minimum(opa, max_logit), -100.0),
-        src_idx,
-        valid,
-        slot < ends[0],
-    )
+        "opacities": jnp.where(valid, opa, -100.0),
+    }
+    return PaddedChange(values, src_idx, src_idx, valid, slot < ends[0])
 
 
-def plan_refinement_on_device(
+def decide_refinement(
     params: Mapping[str, Array],
     grad2d: Array,
     count: Array,
     radii: Array | None,
     n: int,
-    capacity: Callable[[int], int],
     limits: RefinementLimits,
-    key: Array,
     *,
-    max_logit: float | None,
-    revised_opacity: bool,
-) -> tuple[PaddedChange | None, int]:
-    """:func:`plan_refinement` for arrays that are padded to a capacity.
-
-    ``max_logit`` limits the opacities afterwards. Returns ``None`` if nothing changes, and the new
-    number of Gaussians.
-    """
-    code, counts = _codes(params, grad2d, count, radii, n, limits, revised_opacity)
-    n_dupli, n_split, n_prune = np.asarray(counts).tolist()
-    n_new = n + n_dupli + n_split - n_prune
-    next_cap = capacity(n_new)
-    is_unchanged = n_dupli == n_split == n_prune == 0 and next_cap == params["means"].shape[0]
-    if is_unchanged and max_logit is None:
-        return None, n
-    return _laid_out(params, code, next_cap, key, max_logit, revised_opacity), n_new
-
-
-def compile_refinement_plan(
-    params: Mapping[str, Array],
-    grad2d: Array,
-    count: Array,
-    radii: Array | None,
-    n: int,
-    capacity: int,
-    limits: RefinementLimits,
-    key: Array,
-    *,
-    revised_opacity: bool,
-) -> PaddedChange:
-    """Compile :func:`plan_refinement_on_device` for a new capacity, in ``compile_soon``."""
-    code, _ = _codes(params, grad2d, count, radii, n, limits, revised_opacity)
-    return _laid_out(params, code, capacity, key, None, revised_opacity)
-
-
-def _codes(
-    params: Mapping[str, Array],
-    grad2d: Array,
-    count: Array,
-    radii: Array | None,
-    n: int,
-    limits: RefinementLimits,
     revised_opacity: bool,
 ) -> tuple[Array, Array]:
-    scales, opacities = params["scales"], params["opacities"]
+    """What happens to each row of padded arrays, and how many are duplicated, split and pruned."""
     if limits.max_gaussians is not None:
         limits = limits._replace(max_gaussians=jnp.asarray(limits.max_gaussians, dtype=jnp.int32))
     return _gpu_default_refine_code(
-        scales, opacities, grad2d, count, radii, n, limits, revised_opacity=revised_opacity
+        params["scales"],
+        params["opacities"],
+        grad2d,
+        count,
+        radii,
+        n,
+        limits,
+        revised_opacity=revised_opacity,
     )
 
 
-def _laid_out(
-    params: Mapping[str, Array],
-    code: Array,
-    next_cap: int,
-    key: Array,
-    max_logit: float | None,
-    revised_opacity: bool,
+def lay_out_refinement(
+    params: Mapping[str, Array], code: Array, key: Array, capacity: int, *, revised_opacity: bool
 ) -> PaddedChange:
-    means, scales, opacities, rows, valid, keep_moments = _gpu_default_refine_layout(
+    """The change after :func:`decide_refinement`, for arrays with ``capacity`` rows."""
+    return _gpu_default_refine_layout(
         code,
         params["means"],
         params["scales"],
         params["quats"],
         params["opacities"],
         key,
-        np.inf if max_logit is None else max_logit,
-        next_cap=next_cap,
+        next_cap=capacity,
         revised_opacity=revised_opacity,
     )
-    values = {"means": means, "scales": scales, "opacities": opacities}
-    return PaddedChange(values, rows, rows, valid, keep_moments)

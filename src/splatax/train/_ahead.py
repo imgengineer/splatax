@@ -46,8 +46,9 @@ def planned_capacity(state: TrainState, growth: int) -> int:
         return state.planned_capacity
 
     def expected(num_steps: int) -> int:
-        steps = range(step, min(step + num_steps, config.max_steps))
-        total = n + growth * sum(refines_at(config, s) for s in steps)
+        every = config.strategy.refine_every
+        steps = range(-(-step // every) * every, min(step + num_steps, config.max_steps), every)
+        total = n + growth * sum(map(config.strategy.refines_at, steps))
         return min(total, most_gaussians(config.strategy))
 
     if expected(_NUM_STEPS) <= capacity:

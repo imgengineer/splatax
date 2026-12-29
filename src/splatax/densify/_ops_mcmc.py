@@ -169,6 +169,23 @@ def _pad_mcmc_k(n_items: int) -> int:
     return max(_MCMC_MIN_K, 1 << (n_items - 1).bit_length())
 
 
+def _first_above(cdf: Array, rows: Array, values: Array) -> Array:
+    """``jnp.searchsorted(cdf[row], value, side="right")`` for each row and value.
+
+    This does not need a copy of ``cdf[row]`` for each of them.
+    """
+
+    def halve(_: Array, bounds: tuple[Array, Array]) -> tuple[Array, Array]:
+        low, high = bounds
+        middle = (low + high) // 2
+        is_left = values < cdf[rows, middle]
+        return jnp.where(is_left, low, middle), jnp.where(is_left, middle, high)
+
+    num_columns = cdf.shape[1]
+    bounds = jnp.zeros_like(rows), jnp.full_like(rows, num_columns)
+    return jax.lax.fori_loop(0, num_columns.bit_length(), halve, bounds)[1]
+
+
 def _gpu_multinomial_sample_2level(
     weights: Array, k_samples: int, rng_key: Array, n_active: Array
 ) -> Array:
@@ -187,14 +204,11 @@ def _gpu_multinomial_sample_2level(
     u1 = jax.random.uniform(k1, (k_samples,), dtype=jnp.float32)
     u2 = jax.random.uniform(k2, (k_samples,), dtype=jnp.float32)
     t1 = jnp.minimum(u1 * total, jnp.nextafter(total, jnp.float32(0.0)))
-    b = jnp.clip(jnp.searchsorted(blk_cdf, t1, side="right"), 0, n_blocks - 1)
+    first_row = jnp.zeros(k_samples, dtype=jnp.int32)
+    b = jnp.clip(_first_above(blk_cdf[None], first_row, t1), 0, n_blocks - 1)
     b_sum = blk_sums[b]
     t2 = jnp.minimum(u2 * b_sum, jnp.nextafter(b_sum, jnp.float32(0.0)))
-
-    def _search_in_block(bi, t):
-        return jnp.searchsorted(in_cdf[bi], t, side="right")
-
-    off = jax.vmap(_search_in_block)(b, t2)
+    off = _first_above(in_cdf, b, t2)
     idx = jnp.clip(b * _MCMC_SAMPLE_BLOCK + off, 0, cap - 1).astype(jnp.int32)
     uni = jax.random.randint(k1, (k_samples,), 0, jnp.maximum(n_active, 1), dtype=jnp.int32)
     return jnp.where(total > 0.0, idx, uni)
@@ -226,8 +240,8 @@ def _multinomial_sample_2level_host(
 
 
 @jit
-def _gpu_mcmc_dead_counts(opacities: Array, n: Array, min_opacity: Array) -> Array:
-    """Return ``[n_dead, n_alive]`` on device (8B D2H)."""
+def count_transparent(opacities: Array, n: Array, min_opacity: Array) -> Array:
+    """The numbers of transparent and of other Gaussians, ``(2,)``."""
     active = jnp.arange(opacities.shape[0], dtype=jnp.int32) < n
     is_dead = active & (jax.nn.sigmoid(opacities) <= min_opacity)
     n_dead = jnp.sum(is_dead, dtype=jnp.int32)
@@ -366,7 +380,7 @@ def _gpu_mcmc_plan_grow(
     valid = slot < n + n_add
     row = added[jnp.clip(slot - n, 0, added.shape[0] - 1)]
     row = jnp.minimum(jnp.where(slot < n, slot, row), cap - 1)
-    # Inactive rows get the pad values of `_gpu_gather_bucket_param`.
+    # The rows after them get the values of `_INVISIBLE`.
     return (
         jnp.where(valid[:, None], scales[row], -10.0),
         jnp.where(valid, opacities[row], -100.0),
@@ -382,23 +396,19 @@ class InPlaceChange(NamedTuple):
 
     Attributes:
         values: New arrays of the parameters that are more than copies.
-        relocated: Rows that become copies of others, or ``None``, and
-        relocated_from: the rows that they become copies of. The moments of the latter restart.
-        added: New rows, or ``None``, whose moments start from zero, and
-        added_from: the rows that they are copies of.
+        copies: Rows to overwrite, the rows that they become copies of, and the rows whose optimizer
+            moments start from zero. If there are several, the later ones see the earlier ones.
     """
 
     values: dict[str, Array]
-    relocated: Array | None = None
-    relocated_from: Array | None = None
-    added: Array | None = None
-    added_from: Array | None = None
+    copies: list[tuple[Array, Array, Array]]
 
 
 def plan_mcmc_refinement_on_device(
     scales: Array,
     opacities: Array,
     n: int,
+    counts: Array,
     capacity: Callable[[int], int],
     keys: KeySequence,
     *,
@@ -407,10 +417,11 @@ def plan_mcmc_refinement_on_device(
 ) -> tuple[PaddedChange | InPlaceChange | None, int]:
     """:func:`plan_mcmc_refinement` for arrays that are padded to a capacity.
 
-    Donates ``scales`` and ``opacities`` if the capacity stays the same. Returns ``None`` if nothing
-    changes, and the new number of Gaussians.
+    ``counts`` is the result of :func:`count_transparent`. Donates ``scales`` and ``opacities`` if
+    the capacity stays the same. Returns ``None`` if nothing changes, and the new number of
+    Gaussians.
     """
-    n_dead, n_alive = np.asarray(_gpu_mcmc_dead_counts(opacities, n, min_opacity)).tolist()
+    n_dead, n_alive = np.asarray(counts).tolist()
     n_reloc = n_dead if n_alive > 0 else 0
     n_new = n + num_new_gaussians(n, cap_max)
     change = _planned(scales, opacities, n, n_reloc, n_new, capacity(n_new), keys, min_opacity)
@@ -428,7 +439,6 @@ def compile_mcmc_plan(
     min_opacity: float,
 ) -> PaddedChange | InPlaceChange | None:
     """Compile :func:`plan_mcmc_refinement_on_device` for a new capacity, in ``compile_soon``."""
-    _gpu_mcmc_dead_counts(opacities, n, min_opacity)
     n_new = n + num_new_gaussians(n, cap_max)
     return _planned(scales, opacities, n, 1, n_new, capacity, keys, min_opacity)
 
@@ -461,53 +471,19 @@ def _planned(
         )
         return PaddedChange({"scales": scales, "opacities": opacities}, *rows)
 
-    change = None
+    copies = []
     if n_reloc > 0:
         scales, opacities, dead, sampled = _gpu_mcmc_reloc_inplace(
             scales, opacities, n, min_opacity, keys.next(), k_reloc=k_reloc
         )
-        change = InPlaceChange({"scales": scales, "opacities": opacities}, dead, sampled)
+        copies.append((dead, sampled, sampled))
     if n_add > 0:
         scales, opacities, new, sampled = _gpu_mcmc_add_inplace(
             scales, opacities, n, n_add, min_opacity, keys.next(), k_add=k_add
         )
-        values = {"scales": scales, "opacities": opacities}
-        change = (change or InPlaceChange(values))._replace(
-            values=values, added=new, added_from=sampled
-        )
-    return change
-
-
-@functools.partial(jit, donate_argnums=(0,))
-def _gpu_scatter_copy_inplace(arr: Array, dst_idx: Array, src_idx: Array) -> Array:
-    """In-place sparse row copy ``arr[dst_idx] = arr[src_idx]`` (out-of-bounds dropped)."""
-    return arr.at[dst_idx].set(arr.at[src_idx].get(mode="clip"), mode="drop")
-
-
-@functools.partial(jit, donate_argnums=(0,))
-def _gpu_scatter_zero_inplace(arr: Array, dst_idx: Array) -> Array:
-    """In-place sparse row zeroing ``arr[dst_idx] = 0`` (out-of-bounds dropped)."""
-    return arr.at[dst_idx].set(jnp.zeros((), dtype=arr.dtype), mode="drop")
-
-
-def _gpu_mcmc_inplace_param(arr: Array, change: InPlaceChange) -> Array:
-    """Overwrite the rows of a parameter. Donates ``arr``."""
-    if change.relocated is not None:
-        arr = _gpu_scatter_copy_inplace(arr, change.relocated, change.relocated_from)
-    if change.added is not None:
-        arr = _gpu_scatter_copy_inplace(arr, change.added, change.added_from)
-    return arr
-
-
-def _gpu_mcmc_inplace_moment(arr: Array, change: InPlaceChange) -> Array:
-    """Restart the moments of the resampled and the new rows. Donates ``arr``."""
-    if arr.size == 0:
-        return arr
-    if change.relocated_from is not None:
-        arr = _gpu_scatter_zero_inplace(arr, change.relocated_from)
-    if change.added is not None:
-        arr = _gpu_scatter_zero_inplace(arr, change.added)
-    return arr
+        copies.append((new, sampled, new))
+    values = {"scales": scales, "opacities": opacities}
+    return InPlaceChange(values, copies) if copies else None
 
 
 def add_noise(

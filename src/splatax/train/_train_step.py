@@ -12,13 +12,14 @@ from jax import Array
 
 from .._src.compilation import step_sent
 from ..densify import DefaultStats
+from ..densify._ops_common import KeySequence
 from ._ahead import compile_ahead, planned_capacity
 from ._batch import Batch, prepared
 from ._config import TrainConfig, means_learning_rate
 from ._inputs import step_arguments, step_numbers, step_spec
 from ._pairs import check_pairs, pair_limits
 from ._pending import PendingUpdates, apply_updates, empty_updates, num_merged_steps
-from ._refine import Arrays, refine, refines_at, shrink, sort, sorts_at
+from ._refine import Arrays, refine, refines_at, shrink, sort, sorts_at, start_refinement
 from ._state import (
     TrainState,
     array_device,
@@ -89,31 +90,34 @@ def train_step(state: TrainState, batch: Batch) -> tuple[TrainState, Metrics]:
         pending = PendingUpdates(pending.num_steps + 1, *new.pending)
     del new
     refines, ends_stats = refines_at(config, step), _ends_stats_at(config, step)
+    keys = KeySequence(state.key if key is None else key)
+    plan = start_refinement(config, step, arrays, stats, n, keys, scene_scale=state.scene_scale)
     moves_rows = (
         refines or ends_stats or sorts_at(config, step, arrays, n, state.sorted_at, refined=False)
     )
     if moves_rows or (step + 1) % num_merged == 0 or step + 1 == config.max_steps:
         apply_updates(pending, config, step + 1, *arrays[:3], threshold, donate=True)
-        # A refinement can make the arrays larger, so it should not find the old ones.
+        # A refinement needs memory for new arrays, so it should not find the old ones.
         pending = PendingUpdates() if moves_rows else pending._replace(num_steps=0)
-    pairs = state.pairs._replace(record=record)
-    if refines or _checks_pairs_at(config, step):
-        pairs = check_pairs(pairs, limits)
     num_before = n
-    stats, n, key = refine(
+    stats, n, sorted_at = refine(
         config,
         step,
         arrays,
         stats,
         n,
-        state.key if key is None else key,
+        keys,
+        plan,
         scene_scale=state.scene_scale,
         means_lr=means_learning_rate(config, state.scene_scale, step),
         planned_capacity=int(state.planned_capacity),
+        sorted_at=state.sorted_at,
     )
-    sorted_at = state.sorted_at
     if sorts_at(config, step, arrays, n, sorted_at, refined=refines):
         stats, sorted_at = sort(arrays, stats, n), step
+    pairs = state.pairs._replace(record=record)
+    if refines or _checks_pairs_at(config, step):
+        pairs = check_pairs(pairs, limits)
     if ends_stats:
         stats = empty_stats(config, step + 1, 1, device, stats.num_initial)
         if training_capacity(config, n) < arrays.capacity:
@@ -126,7 +130,7 @@ def train_step(state: TrainState, batch: Batch) -> tuple[TrainState, Metrics]:
         exp_avg_sq=from_dict(arrays.exp_avg_sqs),
         pending=pending,
         stats=stats,
-        key=key,
+        key=keys.key,
         aux=aux,
         extras=arrays.extras,
         shn_threshold=threshold,
@@ -135,6 +139,8 @@ def train_step(state: TrainState, batch: Batch) -> tuple[TrainState, Metrics]:
     )
     if refines:
         state = state.replace(planned_capacity=planned_capacity(state, n - num_before))
+    if arrays.capacity != capacity or refines_at(config, step - 1):
+        # If the shapes are the same, the device should get the step after a refinement first.
         compile_ahead(state, batch)
     return state, Metrics(loss, n)
 

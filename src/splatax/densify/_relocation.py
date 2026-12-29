@@ -8,7 +8,6 @@ from __future__ import annotations
 import functools
 import math
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -18,17 +17,17 @@ _EPS = float(np.finfo(np.float32).eps)
 
 
 @functools.lru_cache(maxsize=1)
-def _binomials() -> np.ndarray:
-    """Binomial coefficients of ``n + 1`` and ``k + 1`` at ``[n, k]``."""
-    size = range(_MAX_COPIES)
-    return np.array([[math.comb(n + 1, k + 1) for k in size] for n in size], dtype=np.float64)
+def _coefficients() -> np.ndarray:
+    """Coefficients of the polynomial in equation 9, by number of copies and exponent, from 1 on."""
+    numbers = range(1, _MAX_COPIES + 1)
+    rows = [[-((-1) ** k) * math.comb(n, k) / math.sqrt(k) for k in numbers] for n in numbers]
+    return np.array(rows, dtype=np.float64)
 
 
 def relocation_factors(
     opacities: Array, ratios: Array, min_opacity: float | Array
 ) -> tuple[Array, Array]:
     """New opacities, and the factors of the scales, of Gaussians that become ``ratios`` copies."""
-    binomials = jnp.asarray(_binomials(), dtype=jnp.float32)
     copies = jnp.clip(ratios, 1, _MAX_COPIES)
     new_opacities = jnp.clip(
         1.0
@@ -38,17 +37,10 @@ def relocation_factors(
         jnp.asarray(min_opacity, dtype=jnp.float32),
         jnp.float32(1.0 - _EPS),
     )
-
-    def denominator(n: Array, opacity: Array) -> Array:
-        def body(k, carry):
-            acc, power = carry
-            sign = jnp.where((k & 1) == 0, jnp.float32(1.0), jnp.float32(-1.0))
-            term = binomials[n - 1, k] * (sign * jax.lax.rsqrt((k + 1).astype(jnp.float32))) * power
-            return acc + term, power * opacity
-
-        return jax.lax.fori_loop(0, n, body, (jnp.float32(0.0), opacity))[0]
-
-    denominators = jax.vmap(denominator)(copies, new_opacities)
+    # Always all powers, because the device could not end a loop over them without the host.
+    powers = new_opacities[..., None] ** jnp.arange(1, _MAX_COPIES + 1, dtype=jnp.float32)
+    coefficients = jnp.asarray(_coefficients(), dtype=jnp.float32)[copies - 1]
+    denominators = jnp.sum(coefficients * powers, axis=-1)
     return new_opacities, opacities / jnp.maximum(denominators, jnp.float32(1e-12))
 
 
@@ -62,14 +54,12 @@ def np_relocation_factors(
         min_opacity,
         1.0 - _EPS,
     ).astype(np.float32)
-    base = new_opacities.astype(np.float64)
-    power = base.copy()
-    denominators = np.zeros_like(base)
-    for k in range(int(copies.max(initial=0))):
-        sign = 1.0 if (k & 1) == 0 else -1.0
-        denominators += _binomials()[copies - 1, k] * (sign / math.sqrt(k + 1)) * power
-        power *= base
-    return new_opacities, opacities / np.maximum(denominators.astype(np.float32), np.float32(1e-12))
+    # The coefficients of the powers above the number of copies are zero.
+    exponents = np.arange(1, copies.max(initial=1) + 1)
+    powers = new_opacities[..., None].astype(np.float64) ** exponents
+    coefficients = _coefficients()[copies - 1, : exponents.size]
+    denominators = np.sum(coefficients * powers, axis=-1).astype(np.float32)
+    return new_opacities, opacities / np.maximum(denominators, np.float32(1e-12))
 
 
 def compute_relocation(

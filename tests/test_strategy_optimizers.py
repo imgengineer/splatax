@@ -39,7 +39,8 @@ from splatax.densify import (
     split,
     unpad,
 )
-from splatax.densify._ops_common import KeySequence
+from splatax.densify._ops_common import KeySequence, PaddedChange
+from splatax.densify._ops_mcmc import InPlaceChange, _first_above
 from splatax.optim import SelectiveAdamState, selective_adam
 from splatax.train import (
     TrainConfig,
@@ -62,6 +63,18 @@ def test_compute_relocation_values():
     copies = jnp.array([1, 2, 3])
     np.testing.assert_allclose(1.0 - (1.0 - new_opa) ** copies, opacities, rtol=1e-5)
     assert jnp.all(new_scales[1:] < scales[1:])
+
+
+def test_compute_relocation_with_many_copies():
+    ratios = np.arange(1, 60)
+    opacities = np.linspace(0.02, 0.98, ratios.size).astype(np.float32)
+    got, scales = compute_relocation(
+        jnp.asarray(opacities), jnp.ones((ratios.size, 3)), jnp.asarray(ratios)
+    )
+    for opacity, copies, new, scale in zip(opacities, ratios, got, scales[:, 0], strict=True):
+        numbers = range(1, min(copies, 51) + 1)
+        terms = [math.comb(numbers[-1], k) * -((-float(new)) ** k) / math.sqrt(k) for k in numbers]
+        assert scale == pytest.approx(opacity / sum(terms), rel=1e-5)
 
 
 @pytest.mark.parametrize("n_cols", [1, 2, 3])
@@ -139,21 +152,16 @@ def _assert_bucket_matches_host(
         to_dict(padded(opt_state.exp_avg_sq)),
         {"row": padded(jnp.arange(n, dtype=jnp.float32))},
     )
-    _, n_new, key = _refine.refine(
-        config,
-        step,
-        arrays,
-        padded(stats),
-        n,
-        jax.random.key(3),
-        scene_scale=scene_scale,
-        means_lr=0.0,
+    stats, keys = padded(stats), KeySequence(jax.random.key(3))
+    plan = _refine.start_refinement(config, step, arrays, stats, n, keys, scene_scale=scene_scale)
+    _, n_new, _ = _refine.refine(
+        config, step, arrays, stats, n, keys, plan, scene_scale=scene_scale, means_lr=0.0
     )
     want_gaussians, want_opt, parents, want_key = expected
     assert n_new == want_gaussians.num_gaussians
     rows = np.arange(n) if parents is None else parents
     np.testing.assert_array_equal(arrays.extras["row"][:n_new], rows)
-    assert jax.random.key_data(key).tolist() == jax.random.key_data(want_key).tolist()
+    assert jax.random.key_data(keys.key).tolist() == jax.random.key_data(want_key).tolist()
     got = tuple(from_dict(x) for x in (arrays.params, arrays.exp_avgs, arrays.exp_avg_sqs))
     if parents is None or (
         isinstance(config.strategy, MCMCStrategy) and arrays.capacity == capacity
@@ -815,23 +823,65 @@ def test_benchmark_saves_the_gaussians_that_the_training_renders(tmp_path):
         np.testing.assert_array_equal(data["scales"], gaussians.log_scales)
 
 
-def test_empty_bucket_moment_ops_preserve_sharding():
-    """Zero-width rmsprop_row moment placeholders skip gather/permute/MCMC scatter and keep device commitment."""
-    from splatax.densify._ops_common import _gpu_gather_bucket_moment, _gpu_permute_bucket_array
-    from splatax.densify._ops_mcmc import InPlaceChange, _gpu_mcmc_inplace_moment
+@pytest.mark.parametrize("capacity", [1024, 700], ids=["same_capacity", "growth"])
+def test_refinement_sorts_in_the_same_pass(monkeypatch, capacity):
+    """This gives the same arrays as sorting them afterwards."""
+    rng = np.random.default_rng(12)
+    gaussians, opt_state = pad(*_random_arrays(rng, 700), capacity)
+    config = TrainConfig(strategy=DefaultStrategy(grow_scale3d=0.04, prune_opa=0.02))
+    stats = DefaultStats(
+        jnp.asarray(rng.uniform(0.0, 4e-3, size=capacity), dtype=jnp.float32),
+        jnp.asarray(rng.integers(0, 6, size=capacity), dtype=jnp.float32),
+    )
+    results = []
+    for at_once in (True, False):
+        monkeypatch.setattr(_refine, "sorts_at", lambda *args, refined: at_once)
+        exp_avgs, exp_avg_sqs = to_dict(opt_state.exp_avg), to_dict(opt_state.exp_avg_sq)
+        rows = {"row": jnp.arange(capacity)}
+        arrays = _refine.Arrays(to_dict(gaussians), exp_avgs, exp_avg_sqs, rows)
+        keys = KeySequence(jax.random.key(5))
+        plan = _refine.start_refinement(config, 700, arrays, stats, 700, keys, scene_scale=1.0)
+        new_stats, n, sorted_at = _refine.refine(
+            config, 700, arrays, stats, 700, keys, plan, scene_scale=1.0, means_lr=0.0
+        )
+        assert sorted_at == (700 if at_once else -1) and n > 700
+        if not at_once:
+            _refine.sort(arrays, new_stats, n)
+        results.append(arrays)
+    assert np.any(np.diff(np.asarray(results[0].extras["row"][:700])) < 0)
+    for x, y in zip(*map(jax.tree.leaves, results), strict=True):
+        np.testing.assert_array_equal(x, y)
 
-    dev = jax.devices()[0]
-    empty_m = jnp.zeros((16, 0, 1), dtype=jnp.float32, device=dev)
-    src_idx = jnp.arange(32, dtype=jnp.int32, device=dev) % 16
-    keep = jnp.ones((32,), dtype=jnp.bool_, device=dev)
-    gathered = _gpu_gather_bucket_moment(empty_m, src_idx, keep)
-    assert gathered.shape == (32, 0, 1) and gathered.dtype == jnp.float32
-    assert gathered.is_fully_addressable and gathered.sharding == empty_m.sharding
-    assert gathered._committed is True
 
-    order = jnp.arange(32, dtype=jnp.int32, device=dev)
-    permuted = _gpu_permute_bucket_array(gathered, order)
-    assert permuted is gathered
+def test_samples_are_those_of_a_search_in_the_sums():
+    rng = np.random.default_rng(4)
+    weights = np.where(rng.uniform(size=(5, 1000)) < 0.4, 0.0, rng.uniform(size=(5, 1000)))
+    sums = np.cumsum(weights.astype(np.float32), axis=1)
+    rows = rng.integers(0, 5, size=3000)
+    values = np.where(rng.uniform(size=3000) < 0.5, rng.uniform(size=3000), 1.0) * sums[rows, -1]
+    values[:100] = sums[rows[:100], rng.integers(0, 1000, size=100)]
+    got = _first_above(jnp.asarray(sums), jnp.asarray(rows), jnp.asarray(values, jnp.float32))
+    pairs = zip(rows, values.astype(np.float32), strict=True)
+    want = [np.searchsorted(sums[row], value, side="right") for row, value in pairs]
+    np.testing.assert_array_equal(got, want)
 
-    rows = jnp.array([0, 1], dtype=jnp.int32)
-    assert _gpu_mcmc_inplace_moment(gathered, InPlaceChange({}, rows, rows)) is gathered
+
+def test_changes_of_the_rows_keep_empty_arrays_on_their_device():
+    """A step would be compiled again if the moments without columns were not committed to it."""
+    device = jax.devices()[0]
+
+    def arrays() -> _refine.Arrays:
+        gaussians, opt_state = _random_arrays(np.random.default_rng(3), 16)
+        params, exp_avgs = to_dict(gaussians), to_dict(opt_state.exp_avg)
+        exp_avgs["shN"] = jnp.zeros((16, 0, 1))
+        groups = params, exp_avgs, to_dict(opt_state.exp_avg_sq), {}
+        return _refine.Arrays(*jax.device_put(groups, device))
+
+    rows, is_used = jnp.arange(32) % 16, jnp.ones(32, dtype=jnp.bool_)
+    grown, changed = arrays(), arrays()
+    _refine._gather(grown, PaddedChange({}, rows, rows, is_used, is_used))
+    _refine._overwrite(changed, InPlaceChange({}, [(rows[:2], rows[2:4], rows[2:4])]))
+    for new, n in ((grown, 32), (changed, 16)):
+        assert new.exp_avgs["shN"].shape == (n, 0, 1)
+        for x in jax.tree.leaves(new):
+            assert x.shape[0] == n and x.committed and x.devices() == {device}

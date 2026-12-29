@@ -141,6 +141,19 @@ def test_a_call_waits_for_the_thread_that_compiles_the_same_program():
     assert len(threads) == 1 and threads[0].startswith("splatax-compile")
 
 
+def test_programs_for_the_same_shapes_with_other_names():
+    @jit
+    def doubled(tree):
+        return jax.tree.map(lambda x: 2 * x, tree)
+
+    trees = [{name: jax.ShapeDtypeStruct((3,), jnp.float32)} for name in ("a", "b")]
+    compile_soon(object(), lambda: [doubled(tree) for tree in trees])
+    assert [list(tree) for tree in next(reversed(compilation._jobs.values())).result()] == [
+        ["a"],
+        ["b"],
+    ]
+
+
 def test_programs_that_are_known_do_not_wait():
     traced = []
 
@@ -321,7 +334,7 @@ def test_the_first_render_compiles_each_program_once(backend, compiled_here):
 
 def test_zeros_are_like_the_results_of_a_step():
     device = jax.devices()[0]
-    a, b = zeros(device, ((3, 2), jnp.float32), ((5,), jnp.bfloat16))
+    a, b = zeros(device, ((3, 2), jnp.float32), ((5,), jnp.dtype(jnp.bfloat16)))
     assert (a.shape, a.dtype, b.shape, b.dtype) == ((3, 2), jnp.float32, (5,), jnp.bfloat16)
     # Another placement of the same array would compile the step again.
     placed = jax.device_put(np.zeros(1), device)
@@ -394,9 +407,10 @@ def test_training_does_not_wait_for_changes_of_the_step(compiled_here, monkeypat
     # Statistics until step 6, which only refinements before step 6 need, and degree 1 at step 9.
     strategy = DefaultStrategy(refine_start_iter=99, refine_every=1, refine_stop_iter=6)
     config = TrainConfig(sh_degree=2, sh_degree_interval=9, max_steps=20, strategy=strategy)
-    # The training looks ahead after refinements and every 100 steps.
+    # The training looks ahead every 100 steps and one step after a refinement: at the end of the
+    # steps 2, 5 and 11.
     monkeypatch.setattr(
-        "splatax.train._train_step.refines_at", lambda config, step: step in (2, 5, 11)
+        "splatax.train._train_step.refines_at", lambda config, step: step in (1, 4, 10)
     )
     with _backend_env("jax"):
         state, _, compiled = _train(create_state(gaussians, config), batch, 15, compiled_here)
