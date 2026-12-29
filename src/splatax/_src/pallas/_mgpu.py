@@ -34,6 +34,7 @@ from jaxlib.mlir.dialects import (
     scf,
 )
 
+from ..compilation import let_loop_go_on
 from ._mgpu_mem import _REF_RO, _REF_WO, _check_i32_offsets, inline_mgpu
 from ._ptx import (
     _ptx_ld_global_v2_i32,
@@ -556,6 +557,7 @@ def mgpu_call(
         eff_kernel_fn = kernel_fn
 
     def caller(*args: Array) -> Any:
+        let_loop_go_on()
         if not aliases:
             out_type_arg: Any = out_specs[0] if is_single_out else tuple(out_specs)
             kwargs: dict[str, Any] = dict(wg_kwargs)

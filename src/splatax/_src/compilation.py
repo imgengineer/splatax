@@ -12,6 +12,8 @@ import inspect
 import io
 import os
 import threading
+import time
+from collections import deque
 from collections.abc import Callable, Hashable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
@@ -31,6 +33,8 @@ _jobs: dict[Hashable, Future[Any]] = {}
 #: For the threads of :func:`compile_soon`. Only one thread can run Python at a time, and each one
 #: that traces leaves less time for the training loop.
 _tracing = threading.Lock()
+#: Results of the last steps that the training loop has sent to the device
+_sent: deque[Array] = deque(maxlen=16)
 #: Number of threads that compile, and whether the garbage collector ran before.
 _compiling = [0, False]
 _compiling_lock = threading.Lock()
@@ -56,40 +60,50 @@ class _Jitted:
         self._signature = inspect.signature(function)
         self._static_argnames = options.get("static_argnames", ())
         self._running: dict[Hashable, threading.Event] = {}
+        #: What the calls in the threads of :func:`compile_soon` have returned
+        self._results: dict[Hashable, Any] = {}
         self._was_called = False
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         only_compiles = getattr(_thread, "only_compiles", False)
         if self._was_called and not self._running and not only_compiles:
             return self._jitted(*args, **kwargs)
-        with self._no_other_thread_compiling(args, kwargs):
-            if not only_compiles:
-                self._was_called = True
-                with _paused_collector():
-                    return self._jitted(*args, **kwargs)
-            with _tracing, _paused_collector():
-                lowered = self._jitted.lower(*args, **kwargs)
-            shardings = _compiled(lowered).output_shardings
-        return jax.tree.map(
-            lambda x, s: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=s),
-            lowered.out_info,
-            shardings,
-        )
-
-    @contextlib.contextmanager
-    def _no_other_thread_compiling(self, args: Any, kwargs: Any) -> Iterator[None]:
-        """Let only one thread at a time work on the program for these arguments."""
         arguments = self._signature.bind(*args, **kwargs).arguments
         static = tuple(arguments[name] for name in self._static_argnames)
         arrays = [x for x in jax.tree.leaves((args, kwargs)) if hasattr(x, "shape")]
-        program, done = (static, *((x.shape, x.dtype) for x in arrays)), threading.Event()
-        while (other := self._running.setdefault(program, done)) is not done:
+        program = static, *((x.shape, x.dtype) for x in arrays)
+        with self._no_other_thread_compiling(program):
+            if only_compiles:
+                if program not in self._results:
+                    self._results[program] = self._compile(args, kwargs)
+                return self._results[program]
+            self._was_called = True
+            with _paused_collector():
+                return self._jitted(*args, **kwargs)
+
+    def _compile(self, args: Any, kwargs: Any) -> Any:
+        with _tracing, _paused_collector():
+            lowered = self._jitted.lower(*args, **kwargs)
+        return jax.tree.map(
+            lambda x, s: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=s),
+            lowered.out_info,
+            _compiled(lowered).output_shardings,
+        )
+
+    @contextlib.contextmanager
+    def _no_other_thread_compiling(self, program: Hashable) -> Iterator[None]:
+        """Let only one thread at a time work on ``program``, until it is compiled."""
+        done = threading.Event()
+        while program not in self._results:
+            if (other := self._running.setdefault(program, done)) is done:
+                break
             other.wait()
         try:
             yield
         finally:
-            del self._running[program]
-            done.set()
+            if self._running.get(program) is done:
+                del self._running[program]
+                done.set()
 
 
 @contextlib.contextmanager
@@ -111,6 +125,27 @@ def _paused_collector() -> Iterator[None]:
             _compiling[0] -= 1
             if _compiling[0] == 0 and _compiling[1]:
                 gc.enable()
+
+
+def step_sent(result: Array) -> None:
+    """The training loop calls this with a result of each step, for :func:`let_loop_go_on`."""
+    _sent.append(result)
+
+
+def let_loop_go_on() -> None:
+    """In the threads of :func:`compile_soon`, wait until the device has 16 steps to do.
+
+    Calls into JAX release the lock of the interpreter, some 30 times in each step of the training
+    loop. A thread that traces then keeps it for up to 5 ms, longer than the device takes for several
+    steps, and the device runs out of work. So the Pallas kernels call this while they are traced.
+    """
+    if not getattr(_thread, "only_compiles", False):
+        return
+    for _ in range(100):
+        if not _sent or not _sent[0].is_ready():
+            return
+        time.sleep(5e-4)
+    _sent.clear()  # The loop does something else.
 
 
 def compile_in_threads(jitted: Any, *args: Any) -> None:

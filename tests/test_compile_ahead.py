@@ -10,6 +10,7 @@ import gc
 import re
 import threading
 import time
+from collections import deque
 from collections.abc import Iterator
 from types import SimpleNamespace
 
@@ -117,6 +118,66 @@ def test_a_call_waits_for_the_thread_that_compiles_the_same_program():
     assert len(threads) == 1 and threads[0].startswith("splatax-compile")
 
 
+def test_programs_that_are_known_do_not_wait():
+    traced = []
+
+    @jit
+    def function(x):
+        traced.append(x.shape)
+        return x + 1
+
+    def compiled(n):
+        compile_soon(object(), function, jax.ShapeDtypeStruct((n,), jnp.float32))
+        return next(reversed(compilation._jobs.values()))
+
+    assert compiled(3).result().shape == (3,)
+    with compilation._tracing:  # as if another thread was tracing a large function
+        waiting = compiled(4)
+        while not function._running:
+            time.sleep(0.001)
+        assert compiled(3).result(30).shape == (3,)
+        np.testing.assert_array_equal(function(jnp.zeros(3, jnp.float32)), 1.0)
+        assert not waiting.done() and traced == [(3,)]
+    assert waiting.result().shape == (4,) and traced == [(3,), (4,)]
+    assert not function._running
+
+
+def test_other_threads_wait_until_the_device_has_work(monkeypatch):
+    class Step:
+        def __init__(self, done):
+            self.is_ready = lambda: done
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 3:
+            for _ in range(16):
+                compilation.step_sent(Step(done=False))
+
+    def in_other_thread():
+        compile_soon(object(), compilation.let_loop_go_on)
+        next(reversed(compilation._jobs.values())).result()
+
+    sleeps = []
+    monkeypatch.setattr(compilation, "_sent", deque(maxlen=16))
+    monkeypatch.setattr(compilation, "time", SimpleNamespace(sleep=sleep))
+    in_other_thread()
+    compilation.step_sent(Step(done=True))
+    compilation.let_loop_go_on()
+    assert not sleeps  # because there is no training loop, or this is its thread
+    for _ in range(2):
+        in_other_thread()
+        assert len(sleeps) == 3
+    # The loop can do something else instead of sending steps.
+    compilation._sent[0] = Step(done=True)
+    in_other_thread()
+    assert len(sleeps) == 103 and not compilation._sent
+
+    gaussians, batch = small_scene(8, sh_degree=3)
+    state = create_state(gaussians, TrainConfig(max_steps=5), scene_scale=1.0)
+    _, metrics = train_step(state, batch)
+    assert compilation._sent[-1] is metrics.loss
+
+
 def test_errors_of_other_threads_occur_again():
     @jit
     def wrong(x):
@@ -164,10 +225,15 @@ def test_the_kernels_of_a_step_have_no_layouts(monkeypatch, method):
     """To infer them, JAX looks at all operations of a kernel in Python, which takes the most time."""
     from jax.experimental.mosaic.gpu import layout_inference
 
+    from splatax._src.pallas import _mgpu, _mgpu_mem
+
     def infer_layout(module, **kwargs):
         raise AssertionError(f"{module.operation.attributes['sym_name']} has layouts")
 
+    pauses = []
     monkeypatch.setattr(layout_inference, "infer_layout", infer_layout)
+    for module in (_mgpu, _mgpu_mem):
+        monkeypatch.setattr(module, "let_loop_go_on", lambda name=module: pauses.append(name))
     with _backend_env("pallas"):
         # A size for which no other test compiles anything
         gaussians, batch = small_scene(130, sh_degree=3, size=(88, 56))
@@ -175,6 +241,7 @@ def test_the_kernels_of_a_step_have_no_layouts(monkeypatch, method):
         state, metrics = train_step(state, batch)
         _wait_for_other_threads()
     assert np.isfinite(float(metrics.loss))
+    assert min(map(pauses.count, (_mgpu, _mgpu_mem))) > 10  # one for each kernel
 
 
 def test_programs_without_kernels_compile_as_usual():

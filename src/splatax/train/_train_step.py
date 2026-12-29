@@ -10,6 +10,7 @@ from typing import NamedTuple
 import jax.numpy as jnp
 from jax import Array
 
+from .._src.compilation import step_sent
 from ..densify import DefaultStats
 from ._ahead import compile_ahead, planned_capacity
 from ._batch import Batch, prepared
@@ -80,6 +81,7 @@ def train_step(state: TrainState, batch: Batch) -> tuple[TrainState, Metrics]:
     state = state.replace(pending=pending, shn_threshold=threshold)
     run, numbers = compiled_step(spec), step_numbers(config, state.scene_scale, step, device)
     loss, new, key, record, aux = run(*step_arguments(state, images, spec, numbers))
+    step_sent(loss)
 
     stats = DefaultStats(new.grad2d, new.count, new.radii, state.stats.num_initial)
     arrays = Arrays(new.params, new.exp_avgs, new.exp_avg_sqs, dict(state.extras))

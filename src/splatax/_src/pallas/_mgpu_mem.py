@@ -25,6 +25,7 @@ from jaxlib.mlir.dialects import (
     vector as vec_d,
 )
 
+from ..compilation import let_loop_go_on
 from ._ptx import _emit_atomic_add_elem, _ptx_bar_red_or
 
 _REF_RO = plgpu.RefType(write=False)
@@ -45,6 +46,7 @@ def inline_mgpu(*, arg_types: Any, return_type: Any) -> Callable[..., Callable[.
     def decorate(function: Callable[..., Any]) -> Callable[..., Any]:
         @functools.wraps(function)
         def body(ctx: Any, *args: Any) -> Any:
+            let_loop_go_on()
             result = function(ctx, *args)
             return () if result is None else result
 
