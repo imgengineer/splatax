@@ -280,6 +280,7 @@ def test_trainer_visible_only_projection(monkeypatch):
             dict(strategy=absgrad, antialiased=True, scale_reg=0.01, opacity_reg=0.01),
         ]
         refs = []
+        monkeypatch.setattr(isect, "_COMPACT_VIS_IDS_MIN", 1_000_000)
         for kw in cases:
             refs.append(run(**kw))
             assert not calls  # dense depth sort
@@ -417,6 +418,7 @@ def test_trainer_visible_only_projection_2dgs(monkeypatch):
             sizes,
         ]
         refs = []
+        monkeypatch.setattr(isect, "_COMPACT_VIS_IDS_MIN", 1_000_000)
         for kw in cases:
             refs.append(run(**kw))
             assert not calls  # dense depth sort below _COMPACT_VIS_IDS_MIN rows

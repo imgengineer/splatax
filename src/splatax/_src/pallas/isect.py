@@ -48,7 +48,7 @@ from ._ptx import _ptx_popc, _ptx_vote_ballot
 from .pair_sort import _radix_sort_pairs_pallas
 
 #: With fewer Gaussians, they are sorted by depth without leaving out those that touch no tile.
-_COMPACT_VIS_IDS_MIN = 1_000_000
+_COMPACT_VIS_IDS_MIN = 16_384
 
 
 def should_use_inline_meta_3dgs(
@@ -851,14 +851,9 @@ def isect_tiles_pallas(
         _, order = jax.lax.sort(
             (dep_1d, jnp.arange(n_entries, dtype=jnp.int32)), num_keys=1, is_stable=True
         )
-        if n_entries >= 16384:
-            counts_ord, end_offsets_ord, pair_count, stored_count = _gather_scan_counts_pallas(
-                counts, order, None, n_entries, capacity=max_isects
-            )
-        else:
-            counts_ord = counts[order]
-            end_offsets_ord = _isect_end_offsets(counts_ord, tile_width * tile_height)
-            pair_count = end_offsets_ord[-1]
+        counts_ord = counts[order]
+        end_offsets_ord = _isect_end_offsets(counts_ord, tile_width * tile_height)
+        pair_count = end_offsets_ord[-1]
     else:
         order = jnp.zeros((1,), dtype=jnp.int32)
         counts_ord = counts

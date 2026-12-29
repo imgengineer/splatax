@@ -428,7 +428,7 @@ def _compact_vis_depth_pallas(
 def _gather_scan_counts_pallas(
     counts: Array,
     order: Array,
-    vis_count: Array | None,
+    vis_count: Array,
     n_entries: int,
     *,
     inline_meta: bool = False,
@@ -442,12 +442,7 @@ def _gather_scan_counts_pallas(
     items = 8
     chunk = block * items  # 2048 entries per CTA
     n_blocks = cdiv(n_entries, chunk)
-    has_vc = vis_count is not None
-    vc_arr = (
-        jnp.asarray(vis_count, dtype=jnp.int32).reshape(1)
-        if has_vc
-        else jnp.array([n_entries], dtype=jnp.int32)
-    )
+    vc_arr = jnp.asarray(vis_count, dtype=jnp.int32).reshape(1)
 
     def gather_sum_kernel(cnt_ref, ord_ref, vc_ref, cnt_ord_out, blk_sum_out, s_scan_ref):
         @inline_mgpu(
@@ -472,11 +467,7 @@ def _gather_scan_counts_pallas(
             c0_idx = arith.constant(idx_ty, 0)
             c0_i32 = arith.constant(i32, 0)
             c_nent = arith.constant(i32, n_entries)
-            vc = (
-                arith.minsi(arith.maxsi(memref_d.load(vcr, [c0_idx]), c0_i32), c_nent)
-                if has_vc
-                else c_nent
-            )
+            vc = arith.minsi(arith.maxsi(memref_d.load(vcr, [c0_idx]), c0_i32), c_nent)
             first = arith.muli(bid_i32, arith.constant(i32, chunk))
             if_act = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, first, vc), has_else=True)
             with ir.InsertionPoint(if_act.then_block):
@@ -583,11 +574,7 @@ def _gather_scan_counts_pallas(
             c0_idx = arith.constant(idx_ty, 0)
             c0_i32 = arith.constant(i32, 0)
             c_nent = arith.constant(i32, n_entries)
-            vc = (
-                arith.minsi(arith.maxsi(memref_d.load(vcr, [c0_idx]), c0_i32), c_nent)
-                if has_vc
-                else c_nent
-            )
+            vc = arith.minsi(arith.maxsi(memref_d.load(vcr, [c0_idx]), c0_i32), c_nent)
             first = arith.muli(bid_i32, arith.constant(i32, chunk))
             if_act = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, first, vc))
             with ir.InsertionPoint(if_act.then_block):
