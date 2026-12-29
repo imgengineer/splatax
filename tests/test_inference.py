@@ -86,6 +86,44 @@ def test_inference_of_a_crowded_tile(monkeypatch, backend):
         got = inference.render(packed, camera, RenderConfig(tile_size=tile_size))
         np.testing.assert_allclose(got.rgbt[..., :3], want.rgb, atol=5e-3)
         np.testing.assert_allclose(got.rgbt[..., 3:], 1.0 - want.alpha, atol=5e-3)
+    if backend == "pallas":  # One kernel writes both types.
+        exact = inference.render(packed, camera, dtype=jnp.float32).rgbt
+        assert exact.dtype == jnp.float32
+        np.testing.assert_array_equal(np.asarray(exact).astype(np.float16), got.rgbt)
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+def test_inference_culling_is_exact(monkeypatch):
+    """Leaving out blocks of pixels that a Gaussian does not reach changes no pixel."""
+    from splatax._src.pallas import _inference_common
+
+    monkeypatch.setenv("SPLATAX_BACKEND", "pallas")
+    n, rng = 4000, np.random.default_rng(0)
+    gaussians, camera = _gaussians(n, seed=5), _camera(160)
+    # From tiny ones to needles as long as the image, with opacities around the threshold
+    sizes = np.exp(rng.uniform(np.log(1e-3), np.log(1.0), (n, 3)))
+    faint = np.log(rng.uniform(0.8, 3.0, n) / 255.0)
+    gaussians = gaussians.replace(
+        means=gaussians.means * jnp.array([2.5, 2.5, 1.0]),
+        log_scales=jnp.asarray(np.log(sizes), jnp.float32),
+        logit_opacities=jnp.asarray(
+            np.where(rng.random(n) < 0.5, faint, rng.uniform(-5.0, -1.0, n)), jnp.float32
+        ),
+    )
+    camera = camera.replace(Ks=camera.Ks.at[:, :2, 2].set(80.0))
+    packed = inference.pack(gaussians)
+
+    def image():
+        return np.asarray(jax.jit(lambda: inference.render(packed, camera).rgbt)())
+
+    got = image()
+    want = np.asarray(render(gaussians, camera, RenderConfig(tile_size=16)).rgb)
+    np.testing.assert_allclose(got[..., :3], want, atol=1e-2)
+    assert 0.01 < got[..., 3].min() < 0.9  # No pixel ends early.
+    # Without a known ellipse, each Gaussian gets all pixels of its tiles.
+    monkeypatch.setattr(_inference_common, "_CULL_Q_MAX", 0.0)
+    np.testing.assert_array_equal(image(), got)
 
 
 def test_inference_of_lower_degrees_and_plain_colors():

@@ -65,7 +65,7 @@ class _Projected(NamedTuple):
     """Projected Gaussians and the Gaussians of each tile of 16 pixels.
 
     ``aos`` holds the means, conics, opacities and colors in one array, in which case the
-    separate arrays are not written.
+    separate arrays are not written. The colors are in ``float16`` there, like the packed ones.
     """
 
     means2d: Array
@@ -96,7 +96,7 @@ def _project(x: _Inputs, config: RenderConfig, dtype: Any) -> _Projected:
     n = g.num_gaussians
     size, cols, rows = 16, math.ceil(width / 16), math.ceil(height / 16)
     x64 = bool(jax.config.jax_enable_x64)
-    fused = dtype == jnp.float16
+    fused = dtype == jnp.float16 or use_pallas(jnp.float32)
     if g.sh_degree is None:
         color_mode = 0
     elif g.sh_degree < 3:
@@ -172,45 +172,31 @@ def _project(x: _Inputs, config: RenderConfig, dtype: Any) -> _Projected:
 
 
 def _rasterize(p: _Projected, x: _Inputs, tile_size: int, dtype: Any) -> Array:
-    """Render RGBT, for tiles of 8 pixels by testing each quarter of the tiles of 16 pixels."""
-    values = p.means2d, p.conics, p.colors, p.opacities, x.cameras.width, x.cameras.height
-    lists = p.offsets, p.gaussian_ids
+    """Render RGBT. The CuTe kernels have one for tiles of 8 pixels, which tests their quarters."""
+    size, lists = (x.cameras.width, x.cameras.height), (p.offsets, p.gaussian_ids)
+    values = p.means2d, p.conics, p.colors, p.opacities, *size
     background = None if x.background is None else x.background.reshape(1, 3)
     fused = dtype == jnp.float16
-    subtiles: Any
-    tiles: Any
+    options: dict[str, Any] = {"background": background, "pair_count": p.pair_count}
     if use_pallas(jnp.float32):
-        from .._src.pallas.inference_fused import (
-            infer_rasterize_macro16_pallas as subtiles,
-            infer_rasterize_rgbt_f16_pallas as tiles,
-        )
+        from .._src.pallas.inference_fused import infer_rasterize_pallas
+
+        assert p.aos is not None
+        return infer_rasterize_pallas(p.aos, *size, *lists, **options, dtype=dtype)
+    if tile_size == 16 and not fused:
+        out = rasterize_3dgs(*values, 16, *lists, backgrounds=background, _pair_count=p.pair_count)
     else:
         from .._src.cute.inference_fused import (
             infer_rasterize_macro16_cute as subtiles,
             infer_rasterize_rgbt_f16_cute as tiles,
         )
-    if tile_size == 8:
-        out = subtiles(
-            *values,
-            *lists,
-            background=background,
-            pair_count=p.pair_count,
-            output_rgbt_f16=fused,
-            packed_aos=p.aos,
-        )
-    elif fused:
-        out = tiles(
-            *values,
-            16,
-            *lists,
-            background=background,
-            pair_count=p.pair_count,
-            packed_aos=p.aos,
-        )
-    else:
-        out = rasterize_3dgs(*values, 16, *lists, backgrounds=background, _pair_count=p.pair_count)
-    if fused:
-        return out
+
+        options["packed_aos"] = p.aos
+        if tile_size == 16:
+            return tiles(*values, 16, *lists, **options)
+        out = subtiles(*values, *lists, output_rgbt_f16=fused, **options)
+        if fused:
+            return out
     rgb, alpha = out
     return jnp.concatenate([rgb, 1.0 - alpha], axis=-1).astype(dtype)
 
@@ -285,7 +271,8 @@ def render(
         config: Settings, of which ``sh_degree``, ``near``, ``far``, ``radius_clip``, ``eps2d``,
             ``tile_size`` (8 by default, or 16) and ``max_intersections`` can be changed.
         background: Color behind the Gaussians, ``(3,)``, black by default.
-        dtype: ``float16`` or ``float32``, the type of the image. ``float16`` is faster.
+        dtype: ``float16`` or ``float32``, the type of the image. With the CuTe backend, ``float16``
+            is faster.
 
     Returns:
         The rendered image.

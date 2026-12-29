@@ -10,7 +10,7 @@
 
 * **紧凑的高斯**：:func:`splatax.inference.pack` 以 ``float32`` 存储位置，以 ``float16`` 存储旋转、尺度与不透明度；球谐系数用 ``float16``，3 阶时也可以压缩到每个高斯 32 或 16 字节（``sh_compression="32b"`` 或 ``"16b"``，YCoCg）。
 * **在寄存器中解码**：两个 GPU 后端的核函数都在寄存器中解码系数，并且不读取图像之外的高斯的系数。
-* **两级剔除**：``tile_size=8`` 时，核函数先用 16×16 的瓦片、再用其中 8×8 的部分剔除高斯，并直接写出 ``float16`` 图像。
+* **两级剔除**：核函数先用 16×16 的瓦片剔除高斯，再用瓦片中更小的部分剔除：Pallas 后端用 4×4 的像素块，CuTe 后端在 ``tile_size=8`` 时用 8×8 的部分。它们直接写出 ``float16`` 图像。
 * **超过 1,600 FPS**：在 NVIDIA RTX 5090 上以 720p 渲染 100 万个高斯（``32b`` / ``16b`` SH3），Pallas 后端达到 **1,570 / 1,607 FPS**\ （``tile_size=16``）与 **1,569 / 1,606 FPS**\ （``tile_size=8``）。同一 GPU 上，``gsplat 1.6.0`` 的 ``GaussianInferenceRenderer`` 在 ``tile_size=16`` 时为 1,277 / 1,311 FPS，在 ``tile_size=8`` 时为 1,726 / 1,794 FPS。各分辨率与压缩方式的完整数据见 :doc:`../tests/profile`。
 
 Python API 示例

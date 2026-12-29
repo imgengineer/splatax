@@ -14,8 +14,9 @@ How It Works
   32 or 16 bytes for each Gaussian (``sh_compression="32b"`` or ``"16b"``, YCoCg).
 * **Decoding in Registers**: The kernels of both GPU backends decode the coefficients in registers,
   and do not load them for Gaussians outside the image.
-* **Two-Level Culling**: With ``tile_size=8``, the kernels test Gaussians against 16×16 tiles first,
-  and then against their 8×8 parts. They write ``float16`` images directly.
+* **Two-Level Culling**: The kernels test Gaussians against 16×16 tiles first, and then against
+  smaller parts of them: blocks of 4×4 pixels with the Pallas backend, and parts of 8×8 pixels with
+  the CuTe backend and ``tile_size=8``. They write ``float16`` images directly.
 * **1,600+ FPS Throughput**: On an NVIDIA RTX 5090 at 1M Gaussians @ 720p (``32b`` / ``16b``
   SH3), the Pallas backend reaches **1,570 / 1,607 FPS** (``tile_size=16``) and
   **1,569 / 1,606 FPS** (``tile_size=8``). On the same GPU, the

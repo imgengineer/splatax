@@ -1073,18 +1073,6 @@ def _ptx_st_shared_v2_f32(
     )
 
 
-def _ptx_ex2_approx_f16(a_f32: ir.Value) -> ir.Value:
-    """Compute ``2^a`` via Hopper/Blackwell ``ex2.approx.f16`` (``MUFU.EX2.F16``)."""
-    f32 = ir.F32Type.get()
-    return llvm.inline_asm(
-        f32,
-        [a_f32],
-        "{ .reg .b16 h0, h1; cvt.rn.f16.f32 h0, $1; ex2.approx.f16 h1, h0; cvt.f32.f16 $0, h1; }",
-        "=f,f",
-        has_side_effects=False,
-    )
-
-
 def _ptx_st_bulk_shared_zero(tid_i32: ir.Value, s_addr_u32: ir.Value, nbytes: int) -> None:
     """Blackwell ``sm_100+`` hardware ``st.bulk.weak.shared::cta`` zero-fill from thread 0.
 

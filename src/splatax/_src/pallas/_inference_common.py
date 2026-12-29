@@ -13,12 +13,10 @@ from jaxlib.mlir.dialects import (
     llvm,
     math as math_d,
     memref as memref_d,
-    scf,
 )
 
 from ..constants import (
     ALPHA_THRESHOLD,
-    MAX_ALPHA,
     SH_C0,
     SH_C1 as _C1,
     SH_C2_0 as _C2_0,
@@ -31,13 +29,10 @@ from ..constants import (
     SH_C3_2B as _C3_2B,
     SH_C3_3A as _C3_3A,
     SH_C3_3B as _C3_3B,
-    TRANSMITTANCE_THRESHOLD,
 )
 from ._ptx import (
     _memref_ptr,
     _ptx_abs,
-    _ptx_ex2_approx,
-    _ptx_ex2_approx_f16,
     _ptx_lg2_approx,
     _ptx_rcp_approx,
     _ptx_rsqrt_approx,
@@ -352,138 +347,6 @@ def _mlir_cull_limit_f16_safe(c0: ir.Value, c1: ir.Value, c2: ir.Value, op: ir.V
     half_s2 = arith.mulf(arith.constant(f32, float(0.5 * (1.0 + _CULL_EXTENT_REL + 3.0e-3))), s2)
     lim_pos = arith.select(pos_def, half_s2, c_inf)
     return arith.select(arith.cmpf(arith.CmpFPredicate.OGT, op, c0_f), lim_pos, c_ninf)
-
-
-def _mlir_ellipse_min_sigma_le_pair_x(
-    mx: ir.Value,
-    my: ir.Value,
-    c0: ir.Value,
-    c1: ir.Value,
-    c2: ir.Value,
-    op: ir.Value | None,
-    cx: ir.Value,
-    cy: ir.Value,
-    hx_half: float,
-    hy: float,
-    x_shift: float = 2.0,
-    *,
-    limit_override: ir.Value | None = None,
-    scaled_conic: bool = False,
-) -> tuple[ir.Value, ir.Value]:
-    """Conservative exact ellipse culling for left/right half-warp boxes sharing ``cy`` and ``hy``.
-
-    When ``scaled_conic=True``, ``(c0, c1, c2)`` carry pre-scaled log2-exponent coefficients
-    ``(-0.5*LOG2E*a, -LOG2E*b, -0.5*LOG2E*c)`` and ``limit_override`` carries ``-LOG2E*limit``.
-    """
-    f32 = ir.F32Type.get()
-    c05_f = arith.constant(f32, 0.5)
-    c_inf = arith.constant(f32, math.inf)
-
-    if limit_override is not None:
-        limit = limit_override
-    else:
-        assert op is not None
-        limit = _mlir_cull_limit_f16_safe(c0, c1, c2, op)
-    if scaled_conic:
-        lim_valid = arith.cmpf(arith.CmpFPredicate.OLT, limit, arith.constant(f32, 1.0e30))
-        unbounded = arith.cmpf(arith.CmpFPredicate.OEQ, limit, arith.constant(f32, -math.inf))
-    else:
-        lim_valid = arith.cmpf(arith.CmpFPredicate.OGT, limit, arith.constant(f32, -1.0e30))
-        unbounded = arith.cmpf(arith.CmpFPredicate.OEQ, limit, c_inf)
-
-    def _clamp(v: ir.Value, lo: ir.Value, hi: ir.Value) -> ir.Value:
-        return arith.minnumf(arith.maxnumf(v, lo), hi)
-
-    c_hy = arith.constant(f32, float(hy + _CULL_EXTENT_ABS))
-    y_min = arith.subf(cy, c_hy)
-    y_max = arith.addf(cy, c_hy)
-    ye = _clamp(my, y_min, y_max)
-    c1_eff = arith.mulf(c05_f, c1) if scaled_conic else c1
-    c1_inv_c2 = arith.mulf(c1_eff, _ptx_rcp_approx(c2))
-    c1_inv_c0 = arith.mulf(c1_eff, _ptx_rcp_approx(c0))
-    px_h_base = math_d.fma(c1_inv_c0, arith.subf(my, ye), mx)
-    c_hx = arith.constant(f32, float(hx_half + _CULL_EXTENT_ABS))
-
-    def _hit_half(shift: float) -> ir.Value:
-        cx_h = arith.addf(cx, arith.constant(f32, shift))
-        x_min = arith.subf(cx_h, c_hx)
-        x_max = arith.addf(cx_h, c_hx)
-        xe = _clamp(mx, x_min, x_max)
-        py_v = _clamp(math_d.fma(c1_inv_c2, arith.subf(mx, xe), my), y_min, y_max)
-        px_h = _clamp(px_h_base, x_min, x_max)
-        dx = arith.subf(mx, px_h)
-        dy = arith.subf(my, py_v)
-        if scaled_conic:
-            e_min = math_d.fma(
-                dx,
-                math_d.fma(c0, dx, arith.mulf(c1, dy)),
-                arith.mulf(arith.mulf(c2, dy), dy),
-            )
-            in_ell = arith.cmpf(arith.CmpFPredicate.OGE, e_min, limit)
-        else:
-            diag = math_d.fma(c0, arith.mulf(dx, dx), arith.mulf(c2, arith.mulf(dy, dy)))
-            s_min = math_d.fma(c1, arith.mulf(dx, dy), arith.mulf(c05_f, diag))
-            in_ell = arith.cmpf(arith.CmpFPredicate.OLE, s_min, limit)
-        return arith.andi(lim_valid, arith.ori(unbounded, in_ell))
-
-    return _hit_half(-x_shift), _hit_half(x_shift)
-
-
-def _mlir_eval_pixel_step(
-    alive: ir.Value,
-    r: ir.Value,
-    g: ir.Value,
-    b: ir.Value,
-    T: ir.Value,
-    sig: ir.Value,
-    op_k: ir.Value,
-    load_rgb_fn,
-    *,
-    use_f16: bool = False,
-    prescaled_e: bool = False,
-    alive_always_true: bool = False,
-) -> list[ir.Value]:
-    """Evaluate one Gaussian contribution for one pixel; returns ``[alive, r, g, b, T]``."""
-    f32 = ir.F32Type.get()
-    c0_f = arith.constant(f32, 0.0)
-    c_max_alpha = arith.constant(f32, float(MAX_ALPHA))
-    c_alpha_thr = arith.constant(f32, float(ALPHA_THRESHOLD))
-    c_t_thr = arith.constant(f32, float(TRANSMITTANCE_THRESHOLD))
-
-    if prescaled_e:
-        # ``sig`` already holds e_raw = -LOG2E * sigma; ex2.approx.ftz.f32 flushes e_raw < -126
-        # to +0.0 without clamping, and ok=(e_raw <= 0.0) rejects negative sigma or NaN.
-        e_ok = arith.cmpf(arith.CmpFPredicate.OLE, sig, c0_f)
-        ok = e_ok if alive_always_true else arith.andi(alive, e_ok)
-        ex = _ptx_ex2_approx_f16(sig) if use_f16 else _ptx_ex2_approx(sig)
-    else:
-        c_neg20 = arith.constant(f32, -20.0)
-        c_neg_log2e = arith.constant(f32, float(_NEG_LOG2E))
-        e_ok = arith.cmpf(arith.CmpFPredicate.OGE, sig, c0_f)
-        ok = e_ok if alive_always_true else arith.andi(alive, e_ok)
-        e = arith.select(ok, _fmax(arith.mulf(sig, c_neg_log2e), c_neg20), c_neg20)
-        ex = _ptx_ex2_approx_f16(e) if use_f16 else _ptx_ex2_approx(e)
-    alpha = _fmin(arith.mulf(op_k, ex), c_max_alpha)
-    hit = arith.andi(ok, arith.cmpf(arith.CmpFPredicate.OGE, alpha, c_alpha_thr))
-    fac = arith.mulf(alpha, T)
-    next_T = arith.subf(T, fac)
-    keep = arith.andi(hit, arith.cmpf(arith.CmpFPredicate.OGT, next_T, c_t_thr))
-    nal = arith.select(hit, keep, alive)
-
-    if_keep = scf.IfOp(keep, [f32] * 4, has_else=True)
-    with ir.InsertionPoint(if_keep.then_block):
-        cr, cg, cb = load_rgb_fn()
-        scf.yield_(
-            [
-                math_d.fma(cr, fac, r),
-                math_d.fma(cg, fac, g),
-                math_d.fma(cb, fac, b),
-                next_T,
-            ]
-        )
-    with ir.InsertionPoint(if_keep.else_block):
-        scf.yield_([r, g, b, T])
-    return [nal, *list(if_keep.results)]
 
 
 def _mlir_tile_range(
