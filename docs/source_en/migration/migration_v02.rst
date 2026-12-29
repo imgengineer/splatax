@@ -10,6 +10,9 @@ can stay on v0.1.11. These parts work as before:
 - PLY files, and the checkpoints of ``splatax-train``, from which v0.2 continues a training,
 - the environment variable ``SPLATAX_BACKEND``.
 
+An existing installation needs ``uv sync`` or ``pip install`` again, because the command
+``splatax-train`` is now in another module.
+
 Rendering
 ---------
 

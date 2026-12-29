@@ -8,7 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-Up to 0.1.11, the API followed `gsplat`. It now follows JAX and Flax: Gaussians, cameras, and the state of a training are immutable pytrees, and pure functions map them to new ones. The old names are gone, and programs that need them can stay on 0.1.11. The [migration guide](docs/source_en/migration/migration_v02.rst) lists the new name for each old one. The options of `splatax-train` and `splatax-view` still work, except for `--shN-moment-dtype`, which is now `--storage`, and so do PLY files and the checkpoints of `splatax-train` 0.1. In the other direction, 0.1.11 cannot read new checkpoints.
+## [0.2.0] - 2026-12-29
+
+Up to 0.1.11, the API followed `gsplat`. It now follows JAX and Flax: Gaussians, cameras, and the state of a training are immutable pytrees, and pure functions map them to new ones. The old names are gone, and programs that need them can stay on 0.1.11. The [migration guide](docs/source_en/migration/migration_v02.rst) lists the new name for each old one. The options of `splatax-train` and `splatax-view` still work, except for `--shN-moment-dtype`, which is now `--storage`, and so do PLY files and the checkpoints of `splatax-train` 0.1. In the other direction, 0.1.11 cannot read new checkpoints. An existing installation needs `uv sync` or `pip install` again, because the command `splatax-train` is now in another module. The model of a training with `--deterministic` differs from that of 0.1.11.
 
 ### Changed
 - **Rendering**: `splatax.render(gaussians, cameras, config)` replaces `rasterization` and `rasterization_2dgs`. `RenderConfig` selects 3DGS, 2DGS, or 3DGUT and the images to compute, and the result has them by name, such as `out.rgb` and `out.depth`. Settings that do not go together raise an error.
@@ -78,7 +80,7 @@ Up to 0.1.11, the API followed `gsplat`. It now follows JAX and Flax: Gaussians,
 
 ### Documentation & Benchmarks
 - The documentation describes the new API in both languages, and its samples have been run. New sections explain training loops with `splatax.densify` and how to train a Flax NNX network together with Gaussians.
-- The performance and quality numbers of the evaluation page and the READMEs are those of earlier releases and were not measured again.
+- The tables of the evaluation page and the READMEs show the results of earlier releases, which were not measured again.
 
 ## [0.1.11] - 2026-12-27
 

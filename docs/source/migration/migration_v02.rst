@@ -7,6 +7,8 @@
 - PLY 文件，以及 ``splatax-train`` 的检查点（v0.2 可以从中续训），
 - 环境变量 ``SPLATAX_BACKEND``。
 
+更新已有的安装时需要重新运行 ``uv sync`` 或 ``pip install``，因为 ``splatax-train`` 命令所在的模块变了。
+
 渲染
 ----
 

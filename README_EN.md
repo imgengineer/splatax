@@ -30,6 +30,16 @@
 
 ## News
 
+### v0.2.0
+
+- **Before You Upgrade**: The API follows JAX and Flax instead of `gsplat`, and the old names are gone. [Migrate from splatax v0.1](https://imgengineer.github.io/splatax/en/migration/migration_v02.html) lists what replaces them. Programs that need them can stay on `v0.1.11`. PLY files and the checkpoints and options of `splatax-train` still work, except for `--shN-moment-dtype`, which is now `--storage`. An existing installation needs `uv sync` again.
+- **Pytrees and Pure Functions**: Gaussians, cameras, and the state of a training are immutable pytrees, and `render`, `create_state`, `train_step`, and `evaluate` map them to new ones. The optimizer is an Optax transformation, the learned modules are Flax NNX modules, and `splatax.densify` brings densification to training loops of your own.
+- **Training in Half the Time with 40% Less Memory**: On an RTX 5090 with an empty compilation cache, 30,000 steps on the seven Mip-NeRF 360 scenes take 35 s on average instead of 76 s, and the peak memory is 1.8 GB instead of 3.0 GB. PSNR, SSIM, and LPIPS differ by no more than between two runs with the same settings. `--deterministic` adds only 9 to 13% to the time of the kernels in a step.
+- **Much Faster Rendering Outside `jax.jit`**: `render` now runs a compiled function. A view of Counter (1.2M Gaussians) takes 3 ms instead of 28 ms, and 7 ms instead of 48 ms with its gradient.
+- **Corrected Results**: 2DGS no longer leaves out some of the surfels that are seen almost edge-on. The camera gradient of 2DGS no longer starts from whatever was in memory in trainings with `pose_opt`. The gradient of the 3DGUT depth image contains the depths of the Gaussians.
+
+The evaluation tables show the results of earlier releases, and this release trains faster than they say. See [CHANGELOG_EN.md](https://github.com/imgengineer/splatax/blob/main/CHANGELOG_EN.md) for all changes.
+
 ### v0.1.11
 
 - **Corrected 2DGS Rendering**: On a GPU, `v0.1.1` to `v0.1.10` drew some surfels next to the camera over large parts of the image or left them out. With the default `near_plane` of 0.01, trained Mip-NeRF 360 models had wrong pixels in 28% of the views. The PSNR of their test views is now 28.7 dB on average instead of 26.6 dB. We recommend this update to everyone who renders 2DGS models.
@@ -190,6 +200,8 @@ The runtime backend is controlled by the `SPLATAX_BACKEND` environment variable.
 ## Evaluation & Benchmarks
 
 The rendering output of `splatax` matches that of `gsplat 1.6.0` numerically: at 300k Gaussians and 720p, the forward **RGB MAE is `6.3e-8`** and the **alpha MAE is `1.1e-9`**. The Pallas Mosaic GPU, CuTe DSL, and Pure JAX backends are also cross-validated against one another.
+
+`v0.2.0` trains faster than the tables below show, but it has not been measured with the complete evaluation yet. With an empty compilation cache, 30,000 steps with the default 3DGS settings take 35 s on average over the 7 scenes (`v0.1.10`: 76 s) and need 1.8 GB at the same quality.
 
 The Mip-NeRF 360 end-to-end results below were measured on the **same idle NVIDIA GeForce RTX 5090 (`sm_120a`)** under identical protocols, comparing **`splatax v0.1.8`** (`Python 3.12`, `jax[cuda13] >= 0.12.1`, `flax >= 0.12.12`, `nvidia-cutlass-dsl[cu13] >= 4.9.0`, `SPLATAX_BACKEND=auto`, which selects the standalone **Pallas Mosaic GPU** backend on this GPU, fast default non-deterministic mode `deterministic=False`, default `float32`, and the default **warm** persistent JAX compilation cache at `~/.cache/splatax/jax`) with **`gsplat 1.6.0`** (PyTorch `2.15.0+cu132`, CUDA `fused-ssim==1.0.0`, `Adam(..., fused=True)`, `packed=False`, `cache_images=False`, `num_workers=4`, lossless `images_{f}_png`). `v0.1.8` changes the GPU kernels of 2DGS but not those of 3DGS, so the 2DGS rows were measured with `v0.1.8` and the 3DGS rows with `v0.1.7`:
 
@@ -404,10 +416,10 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 # Install the full test dependencies (CuTe and cross-backend comparisons need the cute extra)
 uv sync --extra cute --group dev
 
-# Full test suite (815 tests in v0.1.11, including GPU, CuTe DSL, and Pallas Mosaic GPU tests, multi-step convergence, end-to-end example smoke tests, and distributed / vmap / shard_map regression tests)
+# Full test suite (1193 tests in v0.2.0, including GPU, CuTe DSL, and Pallas Mosaic GPU tests, multi-step convergence, end-to-end example smoke tests, and distributed / vmap / shard_map regression tests)
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
-# CPU test subset (461 tests in v0.1.11, run by GitHub Actions CI on Linux with Python 3.12 and 3.13; 23 of them, mostly GPU kernel regression tests, are skipped automatically on CPU)
+# CPU test subset (549 tests in v0.2.0, run by GitHub Actions CI on Linux with Python 3.12 and 3.13; 19 of them, mostly GPU kernel regression tests, are skipped automatically on CPU)
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # Statement and branch coverage of the full test suite (the same options apply to the CPU test subset)
@@ -417,7 +429,7 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q --cov=splatax --cov-b
 uv run ruff check src tests examples && uv run ruff format --check src tests examples
 ```
 
-Test coverage is measured with `pytest-cov`; the total follows coverage.py and combines statements and branches. For `v0.1.11`, the full test suite (815 tests: 813 passed, 2 skipped) passes on an RTX 5090 with a total coverage of 91.59% (statements 93.50%, branches 81.60%), and the CPU test subset (461 tests: 438 passed, 23 skipped automatically on CPU) reaches a total of 34.28% (statements 33.81%, branches 36.71%). The gap comes mainly from `splatax._src.pallas` and `splatax._src.cute`: these two packages hold about 64.5% of all statements, and their kernels run only on a GPU. Every [GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) run writes the coverage of the CPU test subset to the job summary and uploads `coverage.xml` and an HTML report as an artifact.
+Test coverage is measured with `pytest-cov`; the total follows coverage.py and combines statements and branches. For `v0.2.0`, the full test suite (1193 tests: 1186 passed, 7 skipped) passes on an RTX 5090 with a total coverage of 94.14% (statements 95.69%, branches 85.02%), and the CPU test subset (549 tests: 530 passed, 19 skipped automatically on CPU) reaches a total of 31.39% (statements 31.37%, branches 31.49%). The gap comes mainly from `splatax._src.pallas` and `splatax._src.cute`: these two packages hold about 67.8% of all statements, and their kernels run only on a GPU. Every [GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) run writes the coverage of the CPU test subset to the job summary and uploads `coverage.xml` and an HTML report as an artifact.
 
 ## Documentation, Contributing & License
 

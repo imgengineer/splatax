@@ -43,7 +43,9 @@ a port of *gsplat* :cite:p:`ye2025gsplat`, and since v0.2.0 its API follows JAX 
   (**6.40×**) at **3.07 GB** peak VRAM (**33.3% less** than ``gsplat 1.6.0``'s 4.61 GB, **65.7%
   less** than Inria 3DGS's 8.95 GB), 2DGS takes **1m03s** (**7.05×**) unregularized and
   **1m19s** (**6.35×**, **28.14 dB**) regularized, and ``mcmc (3M)`` reaches **29.97 dB / 0.894
-  SSIM**. See :doc:`tests/eval` for the complete 140-run same-GPU benchmark tables.
+  SSIM**. See :doc:`tests/eval` for the complete 140-run same-GPU benchmark tables. ``v0.2.0`` is
+  faster: with an empty compilation cache, the default 3DGS configuration takes only **35 s** and
+  **1.8 GB** on average at the same quality.
 
 * **Compressed Inference (2,000–2,168 FPS 7-Scene Mean)**: :func:`splatax.inference.render` decodes
   Gaussians in ``float16``, or with 32 or 16 bytes for the spherical harmonics, in GPU registers.

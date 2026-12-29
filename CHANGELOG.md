@@ -8,7 +8,9 @@
 
 ## [Unreleased]
 
-到 0.1.11 为止，接口沿用 `gsplat`。现在改为 JAX 与 Flax 的风格：高斯、相机与训练状态都是不可变的 pytree，由纯函数返回新的值。旧名字已全部删除，需要它们的程序可以继续使用 0.1.11。[迁移指南](docs/source/migration/migration_v02.rst)列出每个旧名字对应的新名字。`splatax-train` 与 `splatax-view` 的选项（`--shN-moment-dtype` 除外，它改为 `--storage`）、PLY 文件以及 `splatax-train` 0.1 的检查点照常可用；反过来，0.1.11 不能读取新的检查点。
+## [0.2.0] - 2026-12-29
+
+到 0.1.11 为止，接口沿用 `gsplat`。现在改为 JAX 与 Flax 的风格：高斯、相机与训练状态都是不可变的 pytree，由纯函数返回新的值。旧名字已全部删除，需要它们的程序可以继续使用 0.1.11。[迁移指南](docs/source/migration/migration_v02.rst)列出每个旧名字对应的新名字。`splatax-train` 与 `splatax-view` 的选项（`--shN-moment-dtype` 除外，它改为 `--storage`）、PLY 文件以及 `splatax-train` 0.1 的检查点照常可用；反过来，0.1.11 不能读取新的检查点。更新已有的安装时需要重新运行 `uv sync` 或 `pip install`，因为 `splatax-train` 命令所在的模块变了。带 `--deterministic` 的训练得到的模型与 0.1.11 不同。
 
 ### 变更
 - **渲染**：`splatax.render(gaussians, cameras, config)` 取代 `rasterization` 与 `rasterization_2dgs`。`RenderConfig` 选择 3DGS、2DGS 或 3DGUT 以及要计算的图像，结果按名字取用，例如 `out.rgb` 与 `out.depth`。互相冲突的设置会报错。
@@ -78,7 +80,7 @@
 
 ### 文档与评测
 - 两种语言的文档都改为介绍新接口，其中的示例全部运行过。新增的小节介绍如何用 `splatax.densify` 写训练循环，以及如何把 Flax NNX 网络与高斯一起训练。
-- 评测页与 README 中的性能和质量数字沿用此前版本，没有重测。
+- 评测页与 README 的表格沿用此前版本的结果，没有重测。
 
 ## [0.1.11] - 2026-12-27
 

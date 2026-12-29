@@ -30,6 +30,16 @@
 
 ## 更新动态
 
+### v0.2.0
+
+- **升级时请注意**：API 改为遵循 JAX 与 Flax 的惯例，不再与 `gsplat` 相同，旧名称已全部删除，替代写法见[从 splatax v0.1 迁移](https://imgengineer.github.io/splatax/migration/migration_v02.html)。仍需要旧名称的程序可以继续使用 `v0.1.11`。PLY 文件、`splatax-train` 的检查点和选项仍然可用，只有 `--shN-moment-dtype` 改为 `--storage`。更新已有的安装时需要重新运行 `uv sync`。
+- **pytree 与纯函数**：高斯、相机与训练状态都是不可变的 pytree，`render`、`create_state`、`train_step` 与 `evaluate` 接收旧的值，返回新的值。优化器是 Optax 变换，可学习的模块是 Flax NNX 模块，自己写的训练循环也可以用 `splatax.densify` 做致密化。
+- **训练耗时减半，显存减少四成**：在 RTX 5090 上，编译缓存为空时，Mip-NeRF 360 七个场景的 30,000 步训练平均耗时由 76 秒降为 35 秒，峰值显存由 3.0 GB 降为 1.8 GB。PSNR、SSIM 与 LPIPS 的差别不超过用相同设置训练两次的差别。`--deterministic` 只让一步的核函数耗时增加 9% 至 13%。
+- **`jax.jit` 之外的渲染快得多**：`render` 改为运行编译好的函数。Counter（120 万个高斯）的一个视角由 28 ms 降为 3 ms，连同梯度由 48 ms 降为 7 ms。
+- **修正结果**：2DGS 不再漏掉个别几乎侧对相机的面元。`pose_opt` 训练 2DGS 时，相机梯度不再叠加在显存原有的内容上。3DGUT 深度图的梯度包含高斯的深度。
+
+评测表沿用此前版本的结果，这个版本的训练比表中更快。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+
 ### v0.1.11
 
 - **修正 2DGS 的渲染**：在 GPU 上，`v0.1.1` 至 `v0.1.10` 会把个别紧贴相机的面元画到图像的大片区域，或者漏画。`near_plane` 取默认的 0.01 时，Mip-NeRF 360 的训练好的模型有 28% 的视角画错，测试视角的平均 PSNR 现在由 26.6 dB 升至 28.7 dB。建议所有渲染 2DGS 模型的用户更新。
@@ -190,6 +200,8 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 ## 性能基准与评估
 
 `splatax` 的渲染结果与 `gsplat 1.6.0` 保持数值一致：在 300k 高斯、720p 分辨率下，前向 **RGB MAE 为 `6.3e-8`**、**Alpha MAE 为 `1.1e-9`**；Pallas Mosaic GPU、CuTe DSL 与 Pure JAX 三套后端之间亦持续进行交叉验证。
+
+`v0.2.0` 的训练比下列表格更快，但还没有用完整的评测重测：编译缓存为空时，默认 3DGS 配置的 30,000 步在 7 个场景上平均耗时 35 秒（`v0.1.10` 为 76 秒），峰值显存 1.8 GB，质量相同。
 
 以下 Mip-NeRF 360 端到端结果均在**同一台空闲的 NVIDIA GeForce RTX 5090**（`sm_120a`）上按相同协议测得。对比双方为 **`splatax v0.1.8`**（`Python 3.12`、`jax[cuda13] >= 0.12.1`、`flax >= 0.12.12`、`nvidia-cutlass-dsl[cu13] >= 4.9.0`，`SPLATAX_BACKEND=auto`，在该 GPU 上即独立的 **Pallas Mosaic GPU** 后端，非确定性快速默认模式 `deterministic=False`、默认 `float32`，并默认启用处于热缓存状态的 JAX 持久化编译缓存 `~/.cache/splatax/jax`）与 **`gsplat 1.6.0`**（PyTorch `2.15.0+cu132`、CUDA `fused-ssim==1.0.0`、`Adam(..., fused=True)`、`packed=False`、`cache_images=False`、`num_workers=4`、无损 `images_{f}_png`）。`v0.1.8` 改变了 2DGS 的 GPU 核函数，没有改变 3DGS 的核函数，因此 2DGS 各行由 `v0.1.8` 测得，3DGS 各行由 `v0.1.7` 测得：
 
@@ -406,10 +418,10 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 # 安装完整测试依赖（CuTe 及跨后端对照测试需要 cute）
 uv sync --extra cute --group dev
 
-# 完整测试套件（v0.1.11 共 815 项，包含 GPU、CuTe DSL 与 Pallas Mosaic GPU 测试，以及多步收敛、端到端示例冒烟测试与分布式 / vmap / shard_map 回归测试）
+# 完整测试套件（v0.2.0 共 1193 项，包含 GPU、CuTe DSL 与 Pallas Mosaic GPU 测试，以及多步收敛、端到端示例冒烟测试与分布式 / vmap / shard_map 回归测试）
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
-# CPU 测试子集（v0.1.11 共 461 项，由 GitHub Actions CI 在 Linux 上以 Python 3.12 与 3.13 运行；其中 23 项在 CPU 上自动跳过，主要是 GPU 核函数回归测试）
+# CPU 测试子集（v0.2.0 共 549 项，由 GitHub Actions CI 在 Linux 上以 Python 3.12 与 3.13 运行；其中 19 项在 CPU 上自动跳过，主要是 GPU 核函数回归测试）
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # 完整测试套件的语句与分支覆盖率（CPU 测试子集可附加相同参数）
@@ -419,7 +431,7 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q --cov=splatax --cov-b
 uv run ruff check src tests examples && uv run ruff format --check src tests examples
 ```
 
-测试覆盖率由 `pytest-cov` 统计，总覆盖率按 coverage.py 的口径合并计算语句与分支。在 `v0.1.11` 上，完整测试套件（815 项，其中 2 项不适用而跳过）在 RTX 5090 上全部通过，总覆盖率为 91.59%（语句 93.50%，分支 81.60%）；CPU 测试子集（461 项，其中 438 项通过、23 项自动跳过）的总覆盖率为 34.28%（语句 33.81%，分支 36.71%）。两者的差距主要来自 `splatax._src.pallas` 与 `splatax._src.cute`：这两个包约占全部语句的 64.5%，其核函数只能在 GPU 上执行。[GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) 每次运行时将 CPU 测试子集的覆盖率写入作业摘要（job summary），并以 artifact 形式上传 `coverage.xml` 与 HTML 报告。
+测试覆盖率由 `pytest-cov` 统计，总覆盖率按 coverage.py 的口径合并计算语句与分支。在 `v0.2.0` 上，完整测试套件（1193 项，其中 7 项不适用而跳过）在 RTX 5090 上全部通过，总覆盖率为 94.14%（语句 95.69%，分支 85.02%）；CPU 测试子集（549 项，其中 530 项通过、19 项自动跳过）的总覆盖率为 31.39%（语句 31.37%，分支 31.49%）。两者的差距主要来自 `splatax._src.pallas` 与 `splatax._src.cute`：这两个包约占全部语句的 67.8%，其核函数只能在 GPU 上执行。[GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) 每次运行时将 CPU 测试子集的覆盖率写入作业摘要（job summary），并以 artifact 形式上传 `coverage.xml` 与 HTML 报告。
 
 ## 文档、社区与开源许可
 
