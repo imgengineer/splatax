@@ -8,6 +8,10 @@
 
 ## [Unreleased]
 
+### 修复
+- 在 GPU 上，如果手动修改步号，使十步以上都不经过 10 的倍数，`train_step` 会写到数组之外（0.2.0），例如用 `state.replace(step=...)` 反复执行同一步。这会损坏其他数组，或以 `CUDA_ERROR_ILLEGAL_ADDRESS` 中止程序。正常训练的步号逐一增加，不受影响。
+- `examples/benchmarks/bench_throughput.py` 正是这样重复同一步，性能页给出的命令因此会崩溃（0.2.0）。现在每次都从同一个状态开始，计时连续十步，结果也包含每十步一次的高阶球谐更新。
+
 ## [0.2.0] - 2026-12-29
 
 到 0.1.11 为止，接口沿用 `gsplat`。现在改为 JAX 与 Flax 的风格：高斯、相机与训练状态都是不可变的 pytree，由纯函数返回新的值。旧名字已全部删除，需要它们的程序可以继续使用 0.1.11。[迁移指南](docs/source/migration/migration_v02.rst)列出每个旧名字对应的新名字。`splatax-train` 与 `splatax-view` 的选项（`--shN-moment-dtype` 除外，它改为 `--storage`）、PLY 文件以及 `splatax-train` 0.1 的检查点照常可用；反过来，0.1.11 不能读取新的检查点。更新已有的安装时需要重新运行 `uv sync` 或 `pip install`，因为 `splatax-train` 命令所在的模块变了。带 `--deterministic` 的训练得到的模型与 0.1.11 不同。

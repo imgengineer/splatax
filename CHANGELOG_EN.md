@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- On a GPU, `train_step` wrote beyond the end of an array if the number of the step was changed by hand so that more than ten steps passed without a multiple of ten (0.2.0), for example by repeating one step with `state.replace(step=...)`. This damaged other arrays or ended the program with `CUDA_ERROR_ILLEGAL_ADDRESS`. A normal training counts its steps one by one and was not affected.
+- `examples/benchmarks/bench_throughput.py` repeated one step in this way, so the command on the performance page crashed (0.2.0). It now times ten consecutive steps that always start from the same state. The result therefore also contains the updates of the higher spherical harmonics, which happen in every tenth step.
+
 ## [0.2.0] - 2026-12-29
 
 Up to 0.1.11, the API followed `gsplat`. It now follows JAX and Flax: Gaussians, cameras, and the state of a training are immutable pytrees, and pure functions map them to new ones. The old names are gone, and programs that need them can stay on 0.1.11. The [migration guide](docs/source_en/migration/migration_v02.rst) lists the new name for each old one. The options of `splatax-train` and `splatax-view` still work, except for `--shN-moment-dtype`, which is now `--storage`, and so do PLY files and the checkpoints of `splatax-train` 0.1. In the other direction, 0.1.11 cannot read new checkpoints. An existing installation needs `uv sync` or `pip install` again, because the command `splatax-train` is now in another module. The model of a training with `--deterministic` differs from that of 0.1.11.

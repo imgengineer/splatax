@@ -351,6 +351,20 @@ def test_threshold_includes_the_waiting_updates():
     np.testing.assert_allclose(merged.shn_threshold, single.shn_threshold, rtol=1e-5)
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_a_repeated_step_applies_the_waiting_updates(backend):
+    """There is memory for ten steps, also if their numbers never pass a multiple of ten."""
+    gaussians, batch = small_scene(60)
+    with _backend_env(backend):
+        state = create_state(gaussians, TrainConfig(sh_degree=2, sh_degree_interval=1))
+        for _ in range(12):
+            state, _ = train_step(state.replace(step=6), batch)
+            assert state.pending.num_steps <= state.pending.slots[0]
+        assert state.pending.num_steps == 2
+        assert jnp.isfinite(state.gaussians.shN).all()
+
+
 @pytest.mark.parametrize("value", [0, 33])
 def test_number_of_waiting_updates_is_checked(value):
     with pytest.raises(ValueError, match="shN_update_every"):

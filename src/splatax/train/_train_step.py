@@ -73,7 +73,9 @@ def train_step(state: TrainState, batch: Batch) -> tuple[TrainState, Metrics]:
     spec = step_spec(state, images, limits.reserved)
     num_merged = num_merged_steps(config, spec.num_cameras)
     has_slots = state.pending.slots == (num_merged, spec.num_cameras)
-    if not (spec.defers_shN and has_slots) or _updates_threshold(state, spec, step):
+    # All slots are in use if the caller has changed the number of the step.
+    is_full = state.pending.num_steps >= num_merged
+    if not (spec.defers_shN and has_slots) or is_full or _updates_threshold(state, spec, step):
         state = up_to_date(state, donate=True)
     threshold = _shn_threshold(state, spec, step, n)
     pending = state.pending

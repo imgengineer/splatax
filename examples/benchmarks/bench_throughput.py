@@ -39,7 +39,7 @@ from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, infere
 from splatax._src.backend import cute_available, pallas_available
 from splatax.densify import DefaultStrategy, MCMCStrategy
 from splatax.losses import fused_l1_ssim_loss
-from splatax.train import Batch, TrainConfig, create_state, train_step
+from splatax.train import Batch, TrainConfig, TrainState, create_state, train_step
 
 
 @contextlib.contextmanager
@@ -55,16 +55,18 @@ def _use_backend(name: str):
             os.environ["SPLATAX_BACKEND"] = prev
 
 
-def _time_fn(fn, *, warmup: int = 3, iters: int = 10) -> dict[str, float]:
+def _time_fn(fn, *, warmup: int = 3, iters: int = 10, setup=tuple) -> dict[str, float]:
+    """Time calls of ``fn`` with the arguments that ``setup`` returns before each of them."""
     for _ in range(warmup):
-        out = fn()
+        out = fn(*setup())
         jax.block_until_ready(out)
     times_ms: list[float] = []
     # Fail if a steady-state iteration would trace another JAX program.
     with jax.no_tracing(warmup > 0):
         for _ in range(iters):
+            args = jax.block_until_ready(setup())
             t0 = time.perf_counter()
-            out = fn()
+            out = fn(*args)
             jax.block_until_ready(out)
             times_ms.append((time.perf_counter() - t0) * 1000.0)
     arr = np.asarray(times_ms, dtype=np.float64)
@@ -73,6 +75,10 @@ def _time_fn(fn, *, warmup: int = 3, iters: int = 10) -> dict[str, float]:
         "median_ms": float(np.median(arr)),
         "mean_ms": float(np.mean(arr)),
     }
+
+
+def _copy(state: TrainState) -> TrainState:
+    return jax.tree.map(lambda x: x.copy() if isinstance(x, jax.Array) else x, state)
 
 
 def _make_random_scene(
@@ -220,25 +226,32 @@ def bench_trainer(
                     strategy=MCMCStrategy() if strat == "mcmc" else DefaultStrategy(),
                     max_steps=5000,
                 )
+                # These steps use all SH degrees, and none of them densifies.
                 state = create_state(Gaussians.from_points(gaussians.means, cols), cfg)
-                batch = Batch(cameras, target)
-                for _ in range(3):  # The first steps enlarge the memory for the pairs as needed.
+                state, batch = state.replace(step=3010), Batch(cameras, target)
+                for _ in range(5):  # The first steps enlarge the memory for the pairs as needed.
                     state, _ = train_step(state, batch)
 
-                def step(batch: Batch = batch) -> jax.Array:
-                    nonlocal state
-                    # Repeat one step that uses all SH degrees and does not densify.
-                    state, metrics = train_step(state.replace(step=3001), batch)
-                    return metrics.loss
+                def ten_steps(state: TrainState, batch: Batch = batch) -> None:
+                    # One step in ten updates the higher spherical harmonics.
+                    for _ in range(10):
+                        state, metrics = train_step(state, batch)
+                        jax.block_until_ready(metrics.loss)
 
-                stats = _time_fn(step, warmup=warmup, iters=iters)
-                med = stats["median_ms"]
+                # A step takes over the memory of its state, so each call gets a copy.
+                stats = _time_fn(
+                    ten_steps,
+                    warmup=warmup,
+                    iters=iters,
+                    setup=lambda state=state: (_copy(state),),
+                )
+                med = stats["median_ms"] / 10.0
                 rows.append(
                     {
                         "suite": "trainer",
                         "mode": f"{mode} ({n} @ {W}x{H}, {strat})",
                         "backend": backend,
-                        "min_ms": stats["min_ms"],
+                        "min_ms": stats["min_ms"] / 10.0,
                         "median_ms": med,
                         "steps_per_sec": 1000.0 / max(med, 1e-9),
                     }

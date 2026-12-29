@@ -111,7 +111,7 @@ def _numbers(
     config: TrainConfig, start: int, num_steps: int, num_slots: int, sharding: jax.sharding.Sharding
 ) -> tuple[Array, Array, Array, Array]:
     """Degrees and learning rates of the steps from ``start`` on, their number, and a seed."""
-    steps = range(start, start + num_steps)
+    steps = [max(s, 0) for s in range(start, start + num_steps)]
     degrees, rates = np.zeros(num_slots, dtype=np.int32), np.zeros(num_slots, dtype=np.float32)
     degrees[:num_steps] = [current_sh_degree(config, s) for s in steps]
     rates[:num_steps] = [learning_rates(config, 0.0, s)[-1] for s in steps]
