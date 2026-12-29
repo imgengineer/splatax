@@ -89,7 +89,6 @@ def _forward_2dgs_pallas(
     distloss: bool,
     has_pair_count: bool,
     save_bwd_state: bool,
-    precomputed_cofactors: bool = False,
     tile_order_1d: Array | None = None,
     split_max_ckpts: int = 0,
     split_stride: int = _BWD_SPLIT_STRIDE,
@@ -160,7 +159,6 @@ def _forward_2dgs_pallas(
             save_bwd_state=save_bwd_state,
             use_aos=use_aos,
             aos_stride=aos_stride,
-            precomputed_cofactors=precomputed_cofactors,
             tile_order_1d=tile_order_1d,
             split_max_ckpts=split_max_ckpts,
             split_stride=split_stride,
@@ -173,6 +171,9 @@ def _forward_2dgs_pallas(
         )
         if use_fwd_split:
             assert fs_meta is not None and fs_tinfo is not None
+            pairs = ()
+            if save_bwd_state:
+                raw_out, pairs = raw_out[:-2], raw_out[-2:]
             rgb, alpha, rnor, distort, med, ft, awz, ll = raw_out[:8]
             if use_split_f:
                 ck_cnt, ck_meta, ck_buf, tlseg = raw_out[8:12]
@@ -217,9 +218,8 @@ def _forward_2dgs_pallas(
             )
             rgb, alpha, rnor, distort, ft, awz, ll = merged[:7]
             if use_split_f:
-                ck_cnt, ck_meta, ck_buf, tlseg = merged[7:11]
-                return (rgb, alpha, rnor, distort, med, ft, awz, ll, ck_cnt, ck_meta, ck_buf, tlseg)
-            return (rgb, alpha, rnor, distort, med, ft, awz, ll)
+                return rgb, alpha, rnor, distort, med, ft, awz, ll, *merged[7:11], *pairs
+            return rgb, alpha, rnor, distort, med, ft, awz, ll, *pairs
         return raw_out
     pixels = n_imgs * height * width
     bwd_pixels = pixels if save_bwd_state else 1

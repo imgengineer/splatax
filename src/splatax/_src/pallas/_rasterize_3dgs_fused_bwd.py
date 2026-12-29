@@ -61,6 +61,7 @@ from ._ptx import (
     _smem_base_u32,
 )
 from ._splitk import _mlir_splitk_load_planes
+from ._tile_blocks import _INDEX_BITS, _pairs_have_groups
 
 #: Gaussians that a warp tests at once, one per lane.
 _CHUNK: int = 32
@@ -372,7 +373,7 @@ def _backward_3dgs_pallas_fused(
         "v_rgb": v_rgb_1d,
         "gaussians": packed_1d,
     }
-    in_pairs = aux._pairs_have_groups(packed_1d.size // aos_stride)
+    in_pairs = _pairs_have_groups(packed_1d.size // aos_stride)
     if not in_pairs:
         arrays["groups"] = groups_1d
     if has_bg:
@@ -616,8 +617,8 @@ def _backward_3dgs_pallas_fused(
                 at = arith.index_cast(index, arith.addi(list_start, arith.maxsi(step, step_min)))
                 pair = memref_d.load(ref["fid"], [at])
                 if in_pairs:
-                    bits = arith.shrui(pair, _int(aux._INDEX_BITS))
-                    pair = arith.andi(pair, _int((1 << aux._INDEX_BITS) - 1))
+                    bits = arith.shrui(pair, _int(_INDEX_BITS))
+                    pair = arith.andi(pair, _int((1 << _INDEX_BITS) - 1))
                 else:
                     bits = arith.extui(i32, memref_d.load(ref["groups"], [at]))
                 return [pair, arith.shrui(bits, half)]

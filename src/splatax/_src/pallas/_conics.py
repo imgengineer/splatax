@@ -33,12 +33,19 @@ from ..constants import (
 from ._isect_accutile import _mlir_accutile_count_2dgs
 from ._mgpu import mgpu_call
 from ._mgpu_mem import _REF_RO, _REF_WO
+from ._mlir_flow import _compare, _float, _if
 from ._ptx import (
     _ptx_ld_global_v2_f32,
     _ptx_ld_global_v2_i32,
     _ptx_ld_global_v4_f32,
     _ptx_sqrt_approx,
     _ptx_st_global_v2_f32,
+)
+from ._rasterize_2dgs_aux import (
+    _CULL2D_S2_ABS,
+    _CULL2D_S2_REL,
+    _mlir_compute_cofactors,
+    _mlir_open_surfel_reaches_rect,
 )
 
 
@@ -148,6 +155,41 @@ def _mlir_eval_2dgs_ell_conic(
     )
 
 
+def _mlir_is_in_image(
+    mx: ir.Value,
+    my: ir.Value,
+    ms: Sequence[ir.Value],
+    t: ir.Value,
+    image_size: tuple[int, int],
+) -> ir.Value:
+    """Whether a pixel can see a surfel, true for each one that is in front of the camera.
+
+    A surfel next to the camera whose disk ``u^2 + v^2 <= t`` crosses the plane of the camera has no
+    ellipse around it. The box around it often has all tiles, although no pixel sees it.
+    """
+    width, height = image_size
+    m20, m21, m22 = ms[6:]
+    d = math_d.fma(t, math_d.fma(m20, m20, arith.mulf(m21, m21)), arith.negf(arith.mulf(m22, m22)))
+    true = arith.constant(ir.IntegerType.get_signless(1), 1)
+
+    def test() -> list[ir.Value]:
+        *cofactors, x, y = _mlir_compute_cofactors(*ms, mx, my, width=width, height=height)
+        corner, size = (_float(0.5), _float(0.5)), (width - 1.0, height - 1.0)
+        # With the slack of the culling in the rasterizers
+        slack = math_d.fma(t, _float(1.0 + _CULL2D_S2_REL), _float(_CULL2D_S2_ABS))
+        is_hit = _mlir_open_surfel_reaches_rect(cofactors, (x, y), slack, corner, size)
+        # The low-pass filter also shows the pixels around the mean.
+        radius = _ptx_sqrt_approx(arith.mulf(slack, _float(1.0 / FILTER_INV_SQUARE_2DGS)))
+        is_near = true
+        for m, n in ((mx, width), (my, height)):
+            for low, high in ((_float(0.0), arith.addf(m, radius)), (arith.subf(m, radius), n)):
+                high = _float(high) if isinstance(high, int) else high
+                is_near = arith.andi(is_near, _compare("OLT", low, high))
+        return [arith.ori(is_hit, is_near)]
+
+    return _if(_compare("UGE", d, _float(-1e-5)), test, [true], [true.type])[0]
+
+
 def _mlir_2dgs_ellipse(
     mx: ir.Value,
     my: ir.Value,
@@ -156,10 +198,11 @@ def _mlir_2dgs_ellipse(
     ms: Sequence[ir.Value],
     opa: ir.Value,
     *,
+    image_size: tuple[int, int],
     include_lp_pad: bool = True,
     tile_count_spec: tuple[int, int, int, float, bool] | None = None,
 ) -> tuple[list[ir.Value], ir.Value | None]:
-    """Center and conic of the ellipse around a visible surfel, or zeros below the alpha cutoff.
+    """Center and conic of the ellipse around a surfel, or zeros if no pixel can see it.
 
     With ``tile_count_spec = (tile_size, tile_width, tile_height, lp_filter_inv_sq, inline_meta)``,
     also the number of tiles (``int32``) that the ellipse or the low-pass disk touches.
@@ -181,7 +224,9 @@ def _mlir_2dgs_ellipse(
     with ir.InsertionPoint(if_op.then_block):
         t_raw = arith.mulf(arith.constant(f32, 2.0), math_d.log(arith.mulf(opa, c_inv_athr)))
         t = arith.select(arith.cmpf(arith.CmpFPredicate.OLT, t_raw, c_ext2), t_raw, c_ext2)
-        if_t = scf.IfOp(arith.cmpf(arith.CmpFPredicate.OGT, t, c0_f), types, has_else=True)
+        is_seen = arith.cmpf(arith.CmpFPredicate.OGT, t, c0_f)
+        is_seen = arith.andi(is_seen, _mlir_is_in_image(mx, my, ms, t, image_size))
+        if_t = scf.IfOp(is_seen, types, has_else=True)
         with ir.InsertionPoint(if_t.then_block):
             ellipse = _mlir_eval_2dgs_ell_conic(
                 mx, my, rx, ry, ms, t, include_lp_pad=include_lp_pad

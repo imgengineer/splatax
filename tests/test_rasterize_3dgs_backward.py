@@ -210,7 +210,7 @@ def test_gradient_rows(absgrad, deterministic):
 
 def test_long_lists(monkeypatch):
     """The forward kernel goes through long lists in segments, and saves the groups of each pair."""
-    from splatax._src.pallas import _rasterize_3dgs_aux as aux, _rasterize_3dgs_generic as generic
+    from splatax._src.pallas import _rasterize_3dgs_generic as generic, _tile_blocks
     from splatax._src.pallas._rasterize_3dgs_fused_bwd import gradient_row
     from splatax._src.pallas.rasterize import rasterize_3dgs_pallas
 
@@ -259,7 +259,7 @@ def test_long_lists(monkeypatch):
     assert joined and 0.1 < jnp.mean(is_opaque) < 0.9
     with monkeypatch.context() as patch:
         # More Gaussians need all bits of a pair, and the groups go to an array of their own.
-        patch.setattr(aux, "_INDEX_BITS", 0)
+        patch.setattr(_tile_blocks, "_INDEX_BITS", 0)
         for x, y in zip(run(), (rgb, alpha, grads), strict=True):
             np.testing.assert_array_equal(x, y)
     joined.clear()
@@ -272,10 +272,10 @@ def test_long_lists(monkeypatch):
 @pytest.mark.parametrize("bits", [24, 0], ids=["in_pairs", "in_array"])
 def test_pairs_without_a_gaussian(monkeypatch, bits):
     """The list of the last tile can end with -1 if nobody counts the pairs."""
-    from splatax._src.pallas import _rasterize_3dgs_aux as aux
+    from splatax._src.pallas import _tile_blocks
     from splatax._src.pallas.rasterize import rasterize_3dgs_pallas
 
-    monkeypatch.setattr(aux, "_INDEX_BITS", bits)
+    monkeypatch.setattr(_tile_blocks, "_INDEX_BITS", bits)
     arrays = [jnp.asarray(x[:1]) for x in _gaussians(100, 3)]
     offsets = jnp.arange(TH * TW, dtype=jnp.int32).reshape(1, TH, TW) * 100
     ids = np.tile(np.arange(100, dtype=np.int32), TH * TW)

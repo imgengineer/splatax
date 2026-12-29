@@ -571,6 +571,7 @@ def _proj_2dgs_fwd_pallas(
                             ry_i,
                             ms_v,
                             opa_v,
+                            image_size=(width, height),
                             include_lp_pad=ell_include_lp_pad,
                             tile_count_spec=count_spec,
                         )
@@ -676,6 +677,7 @@ def _proj_2dgs_fwd_pallas(
                             ry_i,
                             ms_v,
                             opa_v,
+                            image_size=(width, height),
                             include_lp_pad=ell_include_lp_pad,
                             tile_count_spec=count_spec,
                         )

@@ -48,18 +48,21 @@ from ._ptx import (
     _smem_addr_u32,
     _smem_base_u32,
 )
-from ._rasterize_2dgs_aux import _NEG_LOG2E, _mlir_2dgs_reaches_rect, _mlir_compute_cofactors
+from ._rasterize_2dgs_aux import _NEG_LOG2E, _mlir_compute_cofactors
 from ._splitk import _mlir_splitk_dispatch_bwd, _mlir_splitk_load_planes
+from ._tile_blocks import _INDEX_BITS, _pairs_have_groups
 
 #: Surfels that a warp tests at once, one per lane.
 _CHUNK: int = 32
 
-#: Lanes whose numbers fit into the shared memory at once, see ``reduce`` in the kernel. With 16, a
-#: block needs at most 15 KB, so that six of them fit into the shared memory of an SM.
+#: Lanes whose numbers fit into the shared memory at once, see ``reduce`` in the kernel.
 _COLUMNS: int = 16
 
-#: The warps take their tasks from a queue. More blocks than fit on the GPU find it empty.
-_MAX_BLOCKS: int = 2048
+#: The warps take their tasks from a queue. More of them than fit on the GPU find it empty.
+_MAX_WARPS: int = 8192
+
+#: Shared memory of the only block of an SM.
+_SMEM_BYTES: int = 96 * 1024
 
 #: Tiles with the longest lists that come before the inner segments of the split lists.
 _FIRST_TILES: int = 256
@@ -127,6 +130,7 @@ def _backward_2dgs_pallas_fused(
     packed_1d: Array,
     off_1d: Array,
     fid_1d: Array,
+    groups_1d: Array,
     bg_1d: Array,
     msk_1d: Array,
     ft_1d: Array,
@@ -169,10 +173,11 @@ def _backward_2dgs_pallas_fused(
     quadrants of a tile (or of a segment of its list), and goes through the list from the back, in
     chunks of 32 surfels:
 
-    1. Each lane loads one surfel and tests whether it reaches the quadrant. If it does, the surfel
-       goes to the shared memory of the warp.
-    2. For each of these surfels, each lane evaluates its two pixels, which are four rows apart, and
-       undoes the blending of those that the surfel covers.
+    1. Each lane loads one surfel into the shared memory of the warp if it reaches one of the two
+       groups of 8 x 4 pixels of the quadrant. ``fid_1d`` and ``groups_1d`` are the pairs and their
+       groups as the forward kernel returns them.
+    2. For each of these surfels, each lane evaluates its pixels in these groups and undoes the
+       blending of those that the surfel covers.
     3. Few lanes have a gradient, since most surfels only cover a few pixels. These lanes write it to
        the shared memory, where each lane then adds up one of the numbers and adds the sum to the
        gradients. These numbers are neighbors in the memory, so that few requests reach the cache.
@@ -220,6 +225,9 @@ def _backward_2dgs_pallas_fused(
         "v_rgb": v_rgb_1d,
         "surfels": packed_1d,
     }
+    in_pairs = _pairs_have_groups(packed_1d.size // aos_stride)
+    if not in_pairs:
+        arrays["groups"] = groups_1d
     if has_bg:
         arrays["bg"] = bg_1d
     if has_mask:
@@ -257,6 +265,9 @@ def _backward_2dgs_pallas_fused(
     # two numbers and two unused ones.
     n_sums = n_row + 4 + (4 if absgrad else 0)
     warp_floats = _CHUNK * slot + _COLUMNS * n_sums
+    # One block per SM. The compiler gives each thread at most the registers of an SM divided by
+    # the threads of a block.
+    n_warps = min(24, _SMEM_BYTES // (4 * warp_floats) // 4 * 4)
     names, n_ro, n_out = list(arrays), len(arrays), len(sizes)
 
     def kernel(*k_args):
@@ -496,6 +507,11 @@ def _backward_2dgs_pallas_fused(
 
             px = add(arith.sitofp(f32, px_i), _float(0.5))
             py = add(arith.sitofp(f32, py_i), _float(0.5))
+            # Of the 8 groups of 8 x 4 pixels of the tile, the quadrant has this one and the second
+            # one after it.
+            first_group = arith.addi(
+                arith.andi(quadrant, _int(1)), arith.shli(arith.shrui(quadrant, _int(1)), _int(2))
+            )
             last = _ptx_redux_max_s32(arith.maxsi(*lasts))
             step_max = arith.minsi(last, arith.subi(step_end, _int(1)))
 
@@ -504,10 +520,21 @@ def _backward_2dgs_pallas_fused(
                 lane = lane_here()
                 first = arith.subi(top, _int(_CHUNK - 1))
                 step = arith.addi(first, lane)
+                at = arith.index_cast(index, arith.addi(list_start, arith.maxsi(step, step_min)))
+                row = memref_d.load(ref["fid"], [at])
+                if in_pairs:
+                    bits = arith.shrui(row, _int(_INDEX_BITS))
+                    row = arith.andi(row, _int((1 << _INDEX_BITS) - 1))
+                else:
+                    bits = arith.extui(i32, memref_d.load(ref["groups"], [at]))
+                bits = arith.shrui(bits, first_group)
+                is_step = _compare("sge", step, step_min)
+                hits = [
+                    arith.andi(is_step, _compare("ne", arith.andi(bits, _int(1 << 2 * p)), none))
+                    for p in range(2)
+                ]
 
-                def test() -> list[ir.Value]:
-                    at = arith.addi(list_start, step)
-                    row = memref_d.load(ref["fid"], [arith.index_cast(index, at)])
+                def load_surfel() -> None:
                     v = surfel_row(row, 0, 1, 2)
                     *cof, mx, my = _mlir_compute_cofactors(*v[:11], width=width, height=height)
                     mean, opacity = (mx, my), v[11]
@@ -517,45 +544,35 @@ def _backward_2dgs_pallas_fused(
                         fours |= {slot - 8: (*v[:2], *v[3:5]), slot - 4: (*v[6:9], zero)}
                     for j, four in fours.items():
                         _ptx_st_shared_v4_f32(*four, to, 4 * j)
-                    is_live = true
-                    if aux._CULL_2DGS:
-                        cx, cy = (
-                            add(q, sub(_float(3.5), arith.sitofp(f32, in_quadrant)))
-                            for q, in_quadrant in (
-                                (px, arith.andi(lane, _int(7))),
-                                (py, arith.shrui(lane, _int(3))),
-                            )
-                        )
-                        is_live = _mlir_2dgs_reaches_rect(cof, *mean, opacity, cx, cy, 3.5, 3.5)
+                    w = surfel_row(row, 3, 4) if aos_stride > 16 else surfel_row(row, 3)
+                    normal, features = w[:3], [*w[3:7], *([zero] * 3)][:4]
+                    gid = arith.bitcast(f32, row) if gid_slot is None else w[gid_slot - 12]
+                    w = [*features, *normal, gid] if is_wide else [*features[:3], gid]
+                    for j in range(0, len(w), 4):
+                        _ptx_st_shared_v4_f32(*w[j : j + 4], to, 48 + 4 * j)
 
-                    def store_features() -> None:
-                        w = surfel_row(row, 3, 4) if aos_stride > 16 else surfel_row(row, 3)
-                        normal, features = w[:3], [*w[3:7], *([zero] * 3)][:4]
-                        gid = arith.bitcast(f32, row) if gid_slot is None else w[gid_slot - 12]
-                        w = [*features, *normal, gid] if is_wide else [*features[:3], gid]
-                        for j in range(0, len(w), 4):
-                            _ptx_st_shared_v4_f32(*w[j : j + 4], to, 48 + 4 * j)
-
-                    _if(is_live, store_features)
-                    return [is_live]
-
-                (is_live,) = _if(_compare("sge", step, step_min), test, [false], [i1])
+                _if(arith.ori(*hits), load_surfel)
+                masks = [_ptx_vote_ballot(hit) for hit in hits]
 
                 def next_surfel(bits: ir.Value, *state: ir.Value) -> list[ir.Value]:
                     k = arith.subi(_int(31), _ptx_clz(bits))
                     at = _smem_addr_u32(slots, arith.muli(k, _int(slot)))
-                    state = blend(arith.addi(first, k), at, list(state))
-                    return [arith.xori(bits, arith.shli(_int(1), k)), *state]
+                    bit = arith.shli(_int(1), k)
+                    is_reached = [_compare("ne", arith.andi(mask, bit), none) for mask in masks]
+                    state = blend(arith.addi(first, k), at, is_reached, list(state))
+                    return [arith.xori(bits, bit), *state]
 
                 _, *state = _while(
                     [i32, *([f32] * len(state))],
-                    [_ptx_vote_ballot(is_live), *state],
+                    [arith.ori(*masks), *state],
                     lambda bits, *_: _compare("ne", bits, none),
                     next_surfel,
                 )
                 return [arith.subi(top, _int(_CHUNK)), *state]
 
-            def blend(step: ir.Value, at: ir.Value, state: list[ir.Value]) -> list[ir.Value]:
+            def blend(
+                step: ir.Value, at: ir.Value, is_reached: list[ir.Value], state: list[ir.Value]
+            ) -> list[ir.Value]:
                 """Undo the blending of the surfel at the address ``at`` and add its gradients."""
                 c0x, c0y, c0z, c1x = _ptx_ld_shared_v4_f32(at, 0)
                 c1y, c1z, c2x, c2y = _ptx_ld_shared_v4_f32(at, 16)
@@ -570,86 +587,87 @@ def _backward_2dgs_pallas_fused(
                 new_state, weights, is_hit = [], [], false
                 for p in range(2):
                     old = state[p * n_state : (p + 1) * n_state]
-                    # The same operations as in the forward kernel, so that both find the same
-                    # pixels.
-                    row = py if p == 0 else add(py, _float(4.0))
-                    dy = sub(my, row)
-                    zx, zy, zz = (
-                        fma(neg(dy), c2, a) for c2, a in zip((c2x, c2y, c2z), line, strict=True)
-                    )
-                    inv_zz = _ptx_rcp_approx(zz)
-                    u, v = mul(zx, inv_zz), mul(zy, inv_zz)
-                    r2 = fma(u, u, mul(v, v))
-                    r2_filter = mul(_float(FILTER_INV_SQUARE_2DGS), fma(dy, dy, dx2))
-                    is_surfel = _compare("OLE", r2, r2_filter)
-                    exponent = arith.select(is_surfel, r2, r2_filter)
-                    falloff = _ptx_ex2_approx(mul(_float(0.5 * _NEG_LOG2E), exponent))
-                    raw = mul(opacity, falloff)
-                    is_covered = arith.andi(
-                        arith.andi(
-                            _compare("sle", step, lasts[p]),
-                            _compare("OGT", _ptx_abs(zz), _float(1e-12)),
-                        ),
-                        _compare("OGE", raw, _float(ALPHA_THRESHOLD)),
-                    )
+                    nothing = [false, *old, zero, *sums]
+                    types = [i1, *([f32] * (len(nothing) - 1))]
 
-                    def shade() -> list[ir.Value]:
-                        """New state, weight, and sums of a pixel that the surfel covers."""
-                        t, r, *distortion = old
-                        cot, new_sums, new = cots[p], list(sums), []
-                        is_free = _compare("OLE", raw, _float(MAX_ALPHA))
-                        alpha = arith.select(is_free, raw, _float(MAX_ALPHA))
-                        inv = _ptx_rcp_approx(
-                            arith.maxnumf(_float(MIN_ONE_MINUS_ALPHA), sub(one, alpha))
+                    def evaluate() -> list[ir.Value]:
+                        # The same operations as in the forward kernel, so that both find the same
+                        # pixels.
+                        row = py if p == 0 else add(py, _float(4.0))
+                        dy = sub(my, row)
+                        zx, zy, zz = (
+                            fma(neg(dy), c2, a) for c2, a in zip((c2x, c2y, c2z), line, strict=True)
                         )
-                        t = mul(t, inv)
-                        weight = mul(alpha, t)
-                        values = list(_ptx_ld_shared_v4_f32(at, 48)[:cdim])
-                        if has_normal_grad:
-                            values += _ptx_ld_shared_v4_f32(at, 64)[:3]
-                        g_weight = mul(values[0], cot[0])
-                        for a, b in zip(values[1:], cot[1:], strict=False):
-                            g_weight = fma(a, b, g_weight)
-                        if distloss:
-                            # The distortion is the sum of w_i w_j |z_i - z_j| over all i and j. The
-                            # surfels are sorted by depth.
-                            behind, d = distortion
-                            depth, v_dist = values[cdim - 1], cot[-1]
-                            before = sub(sub(one, t), behind)
-                            g_weight = fma(v_dist, fma(depth, add(before, weight), d), g_weight)
-                            new_sums[9] = fma(v_dist, mul(weight, before), new_sums[9])
-                            new = [add(behind, weight), fma(add(weight, weight), depth, d)]
-                        g_alpha = arith.select(is_free, fma(t, g_weight, mul(inv, r)), zero)
-                        g_exponent = neg(mul(raw, g_alpha))
-                        # Gradients of z = zz (u, v, 1), or of the filter around the 2D mean
-                        g_z = arith.select(is_surfel, mul(g_exponent, inv_zz), zero)
-                        g_mean = arith.select(
-                            is_surfel, zero, mul(g_exponent, _float(FILTER_INV_SQUARE_2DGS))
+                        inv_zz = _ptx_rcp_approx(zz)
+                        u, v = mul(zx, inv_zz), mul(zy, inv_zz)
+                        r2 = fma(u, u, mul(v, v))
+                        r2_filter = mul(_float(FILTER_INV_SQUARE_2DGS), fma(dy, dy, dx2))
+                        is_surfel = _compare("OLE", r2, r2_filter)
+                        exponent = arith.select(is_surfel, r2, r2_filter)
+                        falloff = _ptx_ex2_approx(mul(_float(0.5 * _NEG_LOG2E), exponent))
+                        raw = mul(opacity, falloff)
+                        is_covered = arith.andi(
+                            arith.andi(
+                                _compare("sle", step, lasts[p]),
+                                _compare("OGT", _ptx_abs(zz), _float(1e-12)),
+                            ),
+                            _compare("OGE", raw, _float(ALPHA_THRESHOLD)),
                         )
-                        g_zy = neg(mul(g_z, dy))
-                        for j, x in enumerate((u, v, neg(r2))):
-                            new_sums[j] = fma(g_z, x, new_sums[j])
-                            new_sums[3 + j] = fma(g_zy, x, new_sums[3 + j])
-                        new_sums[6] = add(new_sums[6], g_mean)
-                        new_sums[7] = fma(g_mean, dy, new_sums[7])
-                        new_sums[8] = fma(falloff, g_alpha, new_sums[8])
-                        if absgrad:
-                            # As in ``_from_gradient_rows``, but for one pixel
-                            m00, m01, m10, m11 = _ptx_ld_shared_v4_f32(at, 4 * (slot - 8))
-                            m20, m21, m22, _ = _ptx_ld_shared_v4_f32(at, 4 * (slot - 4))
-                            scale = _ptx_abs(mul(g_z, m22))
-                            for j, (a0, a1, q) in enumerate(((m10, m11, row), (m00, m01, px))):
-                                h0, h1 = fma(q, m20, neg(a0)), fma(q, m21, neg(a1))
-                                x = _ptx_abs(fma(h0, v, neg(mul(h1, u))))
-                                new_sums[10 + j] = fma(scale, x, new_sums[10 + j])
-                        return [true, t, fma(neg(weight), g_weight, r), *new, weight, *new_sums]
 
-                    is_covered, *values = _if(
-                        is_covered,
-                        shade,
-                        [false, *old, zero, *sums],
-                        [i1, *([f32] * (n_state + 1 + len(sums)))],
-                    )
+                        def shade() -> list[ir.Value]:
+                            """New state, weight, and sums of a pixel that the surfel covers."""
+                            t, r, *distortion = old
+                            cot, new_sums, new = cots[p], list(sums), []
+                            is_free = _compare("OLE", raw, _float(MAX_ALPHA))
+                            alpha = arith.select(is_free, raw, _float(MAX_ALPHA))
+                            inv = _ptx_rcp_approx(
+                                arith.maxnumf(_float(MIN_ONE_MINUS_ALPHA), sub(one, alpha))
+                            )
+                            t = mul(t, inv)
+                            weight = mul(alpha, t)
+                            values = list(_ptx_ld_shared_v4_f32(at, 48)[:cdim])
+                            if has_normal_grad:
+                                values += _ptx_ld_shared_v4_f32(at, 64)[:3]
+                            g_weight = mul(values[0], cot[0])
+                            for a, b in zip(values[1:], cot[1:], strict=False):
+                                g_weight = fma(a, b, g_weight)
+                            if distloss:
+                                # The distortion is the sum of w_i w_j |z_i - z_j| over all i and
+                                # j. The surfels are sorted by depth.
+                                behind, d = distortion
+                                depth, v_dist = values[cdim - 1], cot[-1]
+                                before = sub(sub(one, t), behind)
+                                g_weight = fma(v_dist, fma(depth, add(before, weight), d), g_weight)
+                                new_sums[9] = fma(v_dist, mul(weight, before), new_sums[9])
+                                new = [add(behind, weight), fma(add(weight, weight), depth, d)]
+                            g_alpha = arith.select(is_free, fma(t, g_weight, mul(inv, r)), zero)
+                            g_exponent = neg(mul(raw, g_alpha))
+                            # Gradients of z = zz (u, v, 1), or of the filter around the 2D mean
+                            g_z = arith.select(is_surfel, mul(g_exponent, inv_zz), zero)
+                            g_mean = arith.select(
+                                is_surfel, zero, mul(g_exponent, _float(FILTER_INV_SQUARE_2DGS))
+                            )
+                            g_zy = neg(mul(g_z, dy))
+                            for j, x in enumerate((u, v, neg(r2))):
+                                new_sums[j] = fma(g_z, x, new_sums[j])
+                                new_sums[3 + j] = fma(g_zy, x, new_sums[3 + j])
+                            new_sums[6] = add(new_sums[6], g_mean)
+                            new_sums[7] = fma(g_mean, dy, new_sums[7])
+                            new_sums[8] = fma(falloff, g_alpha, new_sums[8])
+                            if absgrad:
+                                # As in ``_from_gradient_rows``, but for one pixel
+                                m00, m01, m10, m11 = _ptx_ld_shared_v4_f32(at, 4 * (slot - 8))
+                                m20, m21, m22, _ = _ptx_ld_shared_v4_f32(at, 4 * (slot - 4))
+                                scale = _ptx_abs(mul(g_z, m22))
+                                for j, (a0, a1, q) in enumerate(((m10, m11, row), (m00, m01, px))):
+                                    h0, h1 = fma(q, m20, neg(a0)), fma(q, m21, neg(a1))
+                                    x = _ptx_abs(fma(h0, v, neg(mul(h1, u))))
+                                    new_sums[10 + j] = fma(scale, x, new_sums[10 + j])
+                            return [true, t, fma(neg(weight), g_weight, r), *new, weight, *new_sums]
+
+                        return _if(is_covered, shade, nothing, types)
+
+                    is_covered, *values = _if(is_reached[p], evaluate, nothing, types)
                     is_hit = arith.ori(is_hit, is_covered)
                     new_state += values[:n_state]
                     weights.append(values[n_state])
@@ -784,9 +802,10 @@ def _backward_2dgs_pallas_fused(
     res = mgpu_call(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct((n,), jnp.float32) for n in sizes.values()),
-        grid=(min(total_tiles + (split_max_ckpts if use_split else 0), _MAX_BLOCKS),),
+        grid=(_MAX_WARPS // n_warps,),
         input_output_aliases={n_ro + i: i for i in range(n_out)},
-        scratch_types=(plgpu.SMEM((4 * warp_floats,), jnp.int32),),
+        scratch_types=(plgpu.SMEM((n_warps * warp_floats,), jnp.int32),),
+        num_threads=n_warps // 4,
         pdl_wait=True,
         pdl_launch=True,
     )(*arrays.values(), *zeros)

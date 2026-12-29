@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -26,12 +26,14 @@ from jaxlib.mlir.dialects import (
 
 from ..constants import (
     ALPHA_THRESHOLD,
+    ELLIPSE_PADDING_2DGS,
     FILTER_INV_SQUARE_2DGS,
     REFERENCE_MARGIN_2DGS,
     TRANSMITTANCE_THRESHOLD,
 )
 from ._mgpu import _is_blackwell, mgpu_call, mgpu_program_id
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat
+from ._mlir_flow import _compare, _float, _if, _int
 from ._ptx import (
     _inline_ptx,
     _ptx_abs,
@@ -40,6 +42,7 @@ from ._ptx import (
     _ptx_ld_global_v2_i32,
     _ptx_lg2_approx,
     _ptx_rcp_approx,
+    _ptx_rsqrt_approx,
     _ptx_sqrt_approx,
     _ptx_st_global_v2_i32,
     _ptx_st_global_v4_f32,
@@ -47,6 +50,7 @@ from ._ptx import (
 )
 from ._sh_common import _mlir_sh_color, _mlir_view_sh_bases
 from ._splitk import _mlir_splitk_load_planes, _mlir_splitk_store_planes
+from ._tile_blocks import _mlir_blocks_of_box, _mlir_blocks_of_ellipse
 
 _NEG_LOG2E: float = -1.4426950408889634
 
@@ -131,6 +135,10 @@ _CULL2D_S2_REL: float = 1.0e-4
 
 
 _CULL2D_S2_ABS: float = 2.0e-3
+
+
+# Factor on the squared radii of the ellipse in `_mlir_blocks_of_surfel`, as in the tile lists.
+_CULL2D_ELLIPSE: float = 1.005
 
 
 def _mlir_2dgs_reaches_rect(
@@ -306,6 +314,110 @@ def _mlir_2dgs_reaches_rect(
     return if_ref.results[0]
 
 
+def _mlir_open_surfel_reaches_rect(
+    cofactors: Sequence[ir.Value],
+    mean: Sequence[ir.Value],
+    t: ir.Value,
+    corner: Sequence[ir.Value],
+    size: Sequence[float],
+) -> ir.Value:
+    """Whether a rectangle sees a surfel whose disk ``u^2 + v^2 <= t`` crosses the camera plane.
+
+    The image of such a disk has no end. If it reaches the rectangle, it therefore has a part of one
+    of the sides. ``corner`` is the one with the smallest coordinates. Along a side, the form
+    ``x^2 + y^2 - t w^2`` of the homogeneous coordinates of the intersection is a polynomial of the
+    second degree, which is at most 0 where a pixel sees the surfel. ``t`` needs some slack for the
+    rounding.
+    """
+    sub, mul, neg, fma = arith.subf, arith.mulf, arith.negf, math_d.fma
+    c0, c1, c2 = cofactors[:3], cofactors[3:6], cofactors[6:9]
+
+    def form(a: Sequence[ir.Value], b: Sequence[ir.Value]) -> ir.Value:
+        return fma(a[0], b[0], fma(a[1], b[1], neg(mul(t, mul(a[2], b[2])))))
+
+    dx, dy = (sub(m, x) for m, x in zip(mean, corner, strict=True))
+    point = [fma(neg(dy), z, fma(dx, y, x)) for x, y, z in zip(c0, c1, c2, strict=True)]
+    # Along x, the coordinates change by -c1 per pixel, and along y by c2.
+    along_x = [mul(_float(-size[0]), x) for x in c1]
+    along_y = [mul(_float(size[1]), x) for x in c2]
+    squares = form(along_x, along_x), form(along_y, along_y)
+    is_hit = arith.constant(ir.IntegerType.get_signless(1), 0)
+    # Once around the rectangle
+    for i in range(4):
+        side, a = (along_x, along_y)[i % 2], squares[i % 2]
+        start, b = form(point, point), form(point, side)
+        b = b if i > 1 else neg(b)
+        # The least value on this side is ``start - b^2 / a``, at ``b / a`` of its length.
+        is_between = arith.andi(_compare("OGT", b, _float(0.0)), _compare("OLT", b, a))
+        is_low = _compare("ULE", mul(start, a), mul(mul(b, _float(1.0 + 1e-5)), b))
+        is_hit = arith.ori(is_hit, _compare("ULE", start, _float(0.0)))
+        is_hit = arith.ori(is_hit, arith.andi(is_between, is_low))
+        step = arith.addf if i < 2 else arith.subf
+        point = [step(x, y) for x, y in zip(point, side, strict=True)]
+    return is_hit
+
+
+def _mlir_blocks_of_surfel(
+    transform: Sequence[ir.Value],
+    mean: Sequence[ir.Value],
+    opacity: ir.Value,
+    corner: Sequence[ir.Value],
+    load_cofactors: Callable[[], Sequence[ir.Value]],
+) -> ir.Value:
+    """Which blocks of 4 x 4 pixels of a tile see a surfel: 16 bits, from left to right first.
+
+    ``mean`` is the point that belongs to the cofactors, and ``corner`` the corner of the tile. The
+    cofactors are rarely needed, so that they do not have to stay in registers.
+    A pixel sees the surfel where ``u^2 + v^2 <= t`` for the intersection ``(u, v)`` of its ray, and
+    around the mean because of the low-pass filter. The image of the disk ``u^2 + v^2 <= t`` is an
+    ellipse, unless the disk crosses the plane of the camera.
+    """
+    add, sub, mul, neg, fma = arith.addf, arith.subf, arith.mulf, arith.negf, math_d.fma
+    mx, my = mean
+    m0, m1, m2 = transform[:3], transform[3:6], transform[6:9]
+    t = mul(
+        _float(2.0 * math.log(2.0)), _ptx_lg2_approx(mul(opacity, _float(1.0 / ALPHA_THRESHOLD)))
+    )
+    t = fma(t, _float(1.0 + _CULL2D_S2_REL), _float(_CULL2D_S2_ABS))
+
+    def form(a: Sequence[ir.Value], b: Sequence[ir.Value]) -> ir.Value:
+        return fma(t, fma(a[0], b[0], mul(a[1], b[1])), neg(mul(a[2], b[2])))
+
+    d = form(m2, m2)
+    is_other = _compare("UGE", d, mul(_float(-1e-4), mul(m2[2], m2[2])))
+    inverse = _ptx_rcp_approx(d)
+    # First relative to the mean, then to the center: large coordinates would lose the thickness of
+    # a surfel that is seen almost edge-on.
+    a = [fma(neg(mx), z, x) for x, z in zip(m0, m2, strict=True)]
+    b = [fma(neg(my), z, y) for y, z in zip(m1, m2, strict=True)]
+    ex, ey = mul(inverse, form(a, m2)), mul(inverse, form(b, m2))
+    a = [fma(neg(ex), z, x) for x, z in zip(a, m2, strict=True)]
+    b = [fma(neg(ey), z, y) for y, z in zip(b, m2, strict=True)]
+    scale = mul(_float(-_CULL2D_ELLIPSE), inverse)
+    s00, s01, s11 = (mul(scale, form(x, y)) for x, y in ((a, a), (a, b), (b, b)))
+    pad = fma(_float(ELLIPSE_PADDING_2DGS), add(s00, s11), _float(1e-4))
+    s00, s11 = add(s00, pad), add(s11, pad)
+    inverse = _ptx_rcp_approx(s11)
+    slope = neg(mul(s01, inverse))
+    size = fma(slope, s01, s00)
+    left, top = sub(mx, corner[0]), sub(my, corner[1])
+    center = add(left, ex), add(top, ey)
+    farthest = neg(mul(s01, _ptx_rsqrt_approx(s00)))
+    blocks = _mlir_blocks_of_ellipse(center, slope, mul(size, inverse), size, farthest)
+
+    def whole_tile() -> list[ir.Value]:
+        first = [add(x, _float(0.5)) for x in corner]
+        is_hit = _mlir_open_surfel_reaches_rect(load_cofactors(), mean, t, first, (15.0, 15.0))
+        return [arith.select(is_hit, _int((1 << 16) - 1), _int(0))]
+
+    (blocks,) = _if(is_other, whole_tile, [blocks], [blocks.type])
+
+    # The box around the disk of the filter
+    radius = _ptx_sqrt_approx(mul(t, _float(1.0 / FILTER_INV_SQUARE_2DGS)))
+    blocks = arith.ori(blocks, _mlir_blocks_of_box((left, top), radius))
+    return arith.select(_compare("OGT", t, _float(0.0)), blocks, _int(0))
+
+
 _L2_RADII_SKIP_MAX_BYTES: int = 32_000_000
 
 
@@ -349,7 +461,6 @@ def _pack_aos_2dgs_pallas(
     m_count: int,
     cdim: int,
     aos_stride: int,
-    cofactor_size: tuple[int, int] | None = None,
     vis_order_1d: Array | None = None,
     vis_count_1d: Array | None = None,
     radii_1d: Array | None = None,
@@ -359,8 +470,6 @@ def _pack_aos_2dgs_pallas(
 ) -> Array:
     """Pack SoA 2DGS attributes into 16B-aligned AoS tuples (16 or 20 f32s) via v4/v8 stores.
 
-    With ``cofactor_size``, the width and height of the images, the rows have the results of
-    :func:`_mlir_compute_cofactors` instead of the ray transforms and 2D means.
     With ``dep_1d``, ``col_1d`` holds the first ``cdim - 1`` channels and ``dep_1d`` the last.
     With ``sh3 = (means_1d, viewmat_1d, shn_1d, act_deg_1)``, evaluates degree-<=3 SH inline
     from ``col_1d`` (SH0) without a separate dense SH kernel.
@@ -456,10 +565,6 @@ def _pack_aos_2dgs_pallas(
                             for j in range(9)
                         ]
                         mean = _ptx_ld_global_v2_f32(m2d_ir, g2_i64)
-                        if cofactor_size is not None:
-                            w, h = cofactor_size
-                            values = _mlir_compute_cofactors(*transform, *mean, width=w, height=h)
-                            transform, mean = values[:9], values[9:]
                         row = _mlir_row_2dgs(transform, mean, memref_d.load(opa_ir, [gi]))
                         # These numbers do not have to stay in registers while the basis functions
                         # of the spherical harmonics are evaluated.

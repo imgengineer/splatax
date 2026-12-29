@@ -1001,16 +1001,16 @@ def test_3dgs_aos_forward_culling_is_exact(
         np.testing.assert_array_equal(alpha_aos, alpha_all)
 
 
-def _blocks_of_tile(gaussians: np.ndarray) -> np.ndarray:
-    """``_mlir_blocks_of_tile`` in a thread for each row: mean, conic, and opacity."""
+def _bits_of_rows(rows: np.ndarray, emit) -> np.ndarray:
+    """The ``int32`` that ``emit`` computes from the numbers of each row, in one thread per row."""
     from jax.pallas import mosaic_gpu as plgpu
     from jaxlib.mlir import ir
     from jaxlib.mlir.dialects import arith, gpu as gpu_d, memref as memref_d
 
-    from splatax._src.pallas import _rasterize_3dgs_aux as aux
-    from splatax._src.pallas._isect_accutile import _mlir_row_conic
     from splatax._src.pallas._mgpu import mgpu_call
     from splatax._src.pallas._mgpu_mem import _REF_RO, _REF_WO
+
+    n, size = rows.shape
 
     def kernel(*refs):
         @plgpu.inline_mgpu(arg_types=(_REF_RO, _REF_WO), return_type=())
@@ -1019,26 +1019,34 @@ def _blocks_of_tile(gaussians: np.ndarray) -> np.ndarray:
             index = ir.IndexType.get()
             block, lane = gpu_d.block_id(gpu_d.Dimension.x), gpu_d.thread_id(gpu_d.Dimension.x)
             at = arith.addi(arith.muli(block, arith.constant(index, 32)), lane)
-            first = arith.muli(at, arith.constant(index, 6))
-            mx, my, *conic, opacity = (
-                memref_d.load(rows, [arith.addi(first, arith.constant(index, k))]) for k in range(6)
-            )
-            limit = aux._mlir_cull_limit(*conic, opacity)
-            limit = arith.mulf(limit, arith.constant(ir.F32Type.get(), aux._NEG_LOG2E))
-            blocks = aux._mlir_blocks_of_tile((mx, my), _mlir_row_conic(conic), limit)
-            memref_d.store(blocks, out, [at])
+            first = arith.muli(at, arith.constant(index, size))
+            numbers = [
+                memref_d.load(rows, [arith.addi(first, arith.constant(index, k))])
+                for k in range(size)
+            ]
+            memref_d.store(emit(*numbers), out, [at])
 
         run(*refs)
 
-    shape = jax.ShapeDtypeStruct((len(gaussians),), jnp.int32)
-    call = mgpu_call(kernel, out_shape=shape, grid=(len(gaussians) // 32,))
-    return np.asarray(call(jnp.asarray(gaussians.ravel(), jnp.float32)))
+    call = mgpu_call(kernel, out_shape=jax.ShapeDtypeStruct((n,), jnp.int32), grid=(n // 32,))
+    return np.asarray(call(jnp.asarray(rows.ravel(), jnp.float32)))
 
 
 @pytest.mark.gpu
 @pytest.mark.pallas
 def test_3dgs_blocks_of_tile():
     """The blocks of 4 x 4 pixels for a Gaussian have all pixels that see it, and few others."""
+    from jaxlib.mlir.dialects import arith
+
+    from splatax._src.pallas import _rasterize_3dgs_aux as aux
+    from splatax._src.pallas._isect_accutile import _mlir_row_conic
+    from splatax._src.pallas._mlir_flow import _float
+
+    def blocks(mx, my, *numbers):
+        *conic, opacity = numbers
+        limit = arith.mulf(aux._mlir_cull_limit(*conic, opacity), _float(aux._NEG_LOG2E))
+        return aux._mlir_blocks_of_tile((mx, my), _mlir_row_conic(conic), limit)
+
     rng = np.random.default_rng(0)
     n = 32 * 1024
     # From a twentieth of a pixel to several tiles, up to a thousand times longer than wide
@@ -1053,7 +1061,7 @@ def test_3dgs_blocks_of_tile():
     conics = np.stack([c * c * a + s * s * b, c * s * (a - b), s * s * a + c * c * b], axis=-1)
     opacities = np.where(rng.random(n) < 0.5, rng.uniform(0.8, 3.0, n) / 255, rng.random(n))
     gaussians = np.concatenate([means, conics, opacities[:, None]], axis=-1).astype(np.float32)
-    found = (_blocks_of_tile(gaussians)[:, None] >> np.arange(16)) & 1
+    found = (_bits_of_rows(gaussians, blocks)[:, None] >> np.arange(16)) & 1
 
     mx, my, a, b, c, opacity = gaussians.astype(float).T[..., None, None]
     dx, dy = mx - (np.arange(16) + 0.5), my - (np.arange(16)[:, None] + 0.5)
@@ -1067,6 +1075,253 @@ def test_3dgs_blocks_of_tile():
     assert found[is_safe].sum() < 1.05 * is_seen[is_safe].sum()
     is_wide = is_safe & (minor > 1.0)
     assert found[is_wide].sum() < 1.01 * is_seen[is_wide].sum()
+
+
+def _surfels(rng: np.random.Generator, pixels: np.ndarray, depth: np.ndarray, focal: float):
+    """Ray transforms of surfels with centers at pixels, a third of them seen almost edge-on.
+
+    One standard deviation is a tenth of a pixel to 60 pixels long.
+    """
+    n = len(depth)
+
+    def unit(v: np.ndarray) -> np.ndarray:
+        return v / np.linalg.norm(v, axis=-1, keepdims=True)
+
+    view = np.concatenate([pixels / focal, np.ones((n, 1))], axis=1)
+    normal, tilt = unit(rng.normal(size=(n, 3))), rng.uniform(0.0, 0.03, n)[:, None]
+    in_plane = unit(np.cross(view, rng.normal(size=(n, 3))))
+    edge_on = np.cos(tilt) * in_plane + np.sin(tilt) * unit(view)
+    normal = np.where(rng.random((n, 1)) < 1 / 3, edge_on, normal)
+    u = unit(np.cross(normal, rng.normal(size=(n, 3))))
+    axes = np.stack([u, np.cross(normal, u)], axis=-1)
+    sizes = np.exp(rng.uniform(np.log(0.1), np.log(60.0), (n, 1, 2))) * depth[:, None, None] / focal
+    transform = np.concatenate([axes * sizes, (view * depth[:, None])[..., None]], axis=-1)
+    transform[:, :2] *= focal
+    return transform
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+def test_2dgs_blocks_of_tile():
+    """The blocks of 4 x 4 pixels for a surfel have all pixels that see it, and few others."""
+    from splatax._src.pallas import _rasterize_2dgs_aux as aux
+    from splatax._src.pallas._mlir_flow import _float
+
+    size, corner = 2048, np.array([1264.0, 880.0])
+
+    def blocks(*numbers):
+        *transform, mx, my, opacity = numbers
+        *cofactors, mx, my = aux._mlir_compute_cofactors(
+            *transform, mx, my, width=size, height=size
+        )
+        return aux._mlir_blocks_of_surfel(
+            transform, (mx, my), opacity, [_float(x) for x in corner], lambda: cofactors
+        )
+
+    rng = np.random.default_rng(0)
+    n = 32 * 1024
+    is_close = np.arange(n) % 8 == 0  # so close that parts of them are behind the camera
+    pixels = corner + rng.uniform(-40.0, 56.0, (n, 2))
+    pixels[is_close] = rng.uniform(-3000.0, 6000.0, (is_close.sum(), 2))
+    transform = _surfels(rng, pixels, rng.uniform(0.5, 9.0, n), focal=1500.0)
+    transform[is_close, :, :2] *= rng.uniform(10.0, 1000.0, (is_close.sum(), 1, 1))
+    opacities = np.where(rng.random(n) < 0.5, rng.uniform(1.0, 3.0, n) / 255, rng.random(n))
+    transform = transform.astype(np.float32)
+    means = transform[:, :2, 2] / transform[:, 2:, 2]
+    rows = np.concatenate([transform.reshape(n, 9), means, opacities[:, None]], axis=1)
+    found = (_bits_of_rows(rows, blocks)[:, None] >> np.arange(16)) & 1
+
+    # The intersection of each ray with the surfel, in units of its standard deviations
+    m0, m1, m2 = np.moveaxis(transform.astype(float), 0, -1)[..., None, None]
+    x = corner[0] + np.arange(16) + 0.5
+    y = corner[1] + np.arange(16)[:, None] + 0.5
+    (a0, a1, a2), (b0, b1, b2) = x * m2 - m0, y * m2 - m1
+    u, v, w = a1 * b2 - a2 * b1, a2 * b0 - a0 * b2, a0 * b1 - a1 * b0
+    r2 = (u * u + v * v) / (w * w)
+    r2_filter = 2.0 * ((means[:, :1, None] - x) ** 2 + (means[:, 1:, None] - y) ** 2)
+    alpha = np.float32(opacities)[:, None, None] * np.exp(-0.5 * np.minimum(r2, r2_filter))
+    is_seen = (alpha > (1 - 1e-6) / 255).reshape(n, 4, 4, 4, 4).any(axis=(2, 4)).reshape(n, 16)
+    assert is_seen[is_close].any(axis=1).sum() > 100 and is_seen[~is_close].sum() > 10_000
+    assert not np.any(is_seen & (found == 0))
+    assert found[~is_close].sum() < 1.1 * is_seen[~is_close].sum()
+    unseen = ~is_seen[is_close].any(axis=1)
+    assert np.mean(found[is_close][unseen].any(axis=1)) < 0.05
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+def test_2dgs_long_lists(monkeypatch: pytest.MonkeyPatch):
+    """The forward kernel goes through long lists in segments, and saves the groups of each pair."""
+    from splatax._src.pallas import _rasterize_2dgs_generic as generic, _tile_blocks
+    from splatax._src.pallas.rasterize_2dgs import rasterize_2dgs_pallas
+
+    n, tiles = 3000, 16
+    size = 16 * tiles
+    rng = np.random.default_rng(0)
+    transform = _surfels(rng, rng.uniform(70, 110, (n, 2)), rng.uniform(1, 4, n), focal=300.0)
+    arrays = [
+        jnp.asarray(x, jnp.float32)[None]
+        for x in (
+            transform[:, :2, 2] / transform[:, 2:, 2],
+            transform,
+            rng.random((n, 4)),
+            rng.uniform(0.004, 0.14, n),
+            rng.normal(size=(n, 3)),
+        )
+    ]
+    # Two tiles have long lists, and the pixels in the middle become opaque.
+    lists = [np.sort(rng.choice(n, 100, replace=False)) for _ in range(tiles * tiles)]
+    lists[5 * tiles + 5], lists[5 * tiles + 6] = np.arange(n), np.arange(2000)
+    offsets = np.cumsum([0, *map(len, lists)])[:-1].reshape(1, tiles, tiles)
+    weights = [jnp.asarray(rng.normal(size=(1, size, size, k)), jnp.float32) for k in (4, 1, 3, 1)]
+
+    def run():
+        def loss(arrays):
+            images = rasterize_2dgs_pallas(
+                *arrays,
+                jnp.zeros((1, n, 2)),
+                size,
+                size,
+                16,
+                jnp.asarray(offsets, jnp.int32),
+                jnp.asarray(np.concatenate(lists), jnp.int32),
+                distloss=True,
+                skip_median=True,
+            )[:4]
+            return sum(jnp.sum(w * x) for w, x in zip(weights, images, strict=True)), images
+
+        return jax.jit(jax.grad(loss, has_aux=True))(arrays)
+
+    join, joined = generic._combine_fwd_split_2dgs, []
+    monkeypatch.setattr(
+        generic, "_combine_fwd_split_2dgs", lambda *a, **k: joined.append(1) or join(*a, **k)
+    )
+    grads, images = run()
+    is_opaque = images[1][0, 80:96, 80:112] > 1 - 2e-4
+    assert joined and 0.1 < jnp.mean(is_opaque) < 0.9
+    with monkeypatch.context() as patch:
+        # More surfels need all bits of a pair, and the groups go to an array of their own.
+        patch.setattr(_tile_blocks, "_INDEX_BITS", 0)
+        other, same = run()
+        for x, y in zip(same, images, strict=True):
+            np.testing.assert_array_equal(x, y)
+        for x, y in zip(other, grads, strict=True):
+            np.testing.assert_allclose(x, y, rtol=1e-4, atol=1e-5 * float(jnp.abs(y).max()))
+    joined.clear()
+    monkeypatch.setattr(generic, "_FWD_SPLIT_MIN_LEN_2DGS", 1 << 28)
+    other, same = run()
+    assert not joined
+    # Pixels end when less than 1e-4 of the light is left, which can be in another place.
+    for x, y in zip(same, images, strict=True):
+        np.testing.assert_allclose(x, y, atol=1e-4)
+    for x, y in zip(other, grads, strict=True):
+        assert float(jnp.linalg.norm(x - y)) < 1e-3 * float(jnp.linalg.norm(y))
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+@pytest.mark.parametrize("bits", [24, 0], ids=["in_pairs", "in_array"])
+def test_2dgs_pairs_without_a_surfel(monkeypatch: pytest.MonkeyPatch, bits: int):
+    """The list of the last tile can end with -1 if nobody counts the pairs."""
+    from splatax._src.pallas import _tile_blocks
+    from splatax._src.pallas.rasterize_2dgs import rasterize_2dgs_pallas
+
+    monkeypatch.setattr(_tile_blocks, "_INDEX_BITS", bits)
+    rng = np.random.default_rng(0)
+    n, size = 100, 48
+    transform = _surfels(rng, rng.uniform(0, size, (n, 2)), rng.uniform(1, 4, n), focal=300.0)
+    arrays = [
+        jnp.asarray(x, jnp.float32)[None]
+        for x in (
+            transform[:, :2, 2] / transform[:, 2:, 2],
+            transform,
+            rng.random((n, 3)),
+            rng.uniform(0.01, 0.2, n),
+            rng.normal(size=(n, 3)),
+        )
+    ]
+    offsets = jnp.arange(9, dtype=jnp.int32).reshape(1, 3, 3) * n
+    ids = np.tile(np.arange(n, dtype=np.int32), 9)
+
+    def run(ids):
+        def loss(arrays):
+            carrier = jnp.zeros((1, n, 2))
+            images = rasterize_2dgs_pallas(
+                *arrays, carrier, size, size, 16, offsets, jnp.asarray(ids), distloss=True
+            )
+            return sum(jnp.sum(x**2) for x in images[:4])
+
+        return jax.jit(jax.grad(loss))(arrays)
+
+    for x, y in zip(run(np.pad(ids, (0, 700), constant_values=-1)), run(ids), strict=True):
+        assert float(jnp.abs(y).max()) > 0
+        np.testing.assert_allclose(x, y, rtol=1e-4, atol=1e-5 * float(jnp.abs(y).max()))
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+def test_2dgs_tile_lists_next_to_the_camera():
+    """Surfels that reach behind the camera are only in tiles if a pixel sees them.
+
+    As in the test above, all of this is about the tiles in the box of ``radii``.
+    """
+    rng = np.random.default_rng(0)
+    n, width, height, focal, ts = 4000, 1024, 512, 700.0, 16
+    quats = rng.normal(size=(n, 4)).astype(np.float32)
+    axes = Rotation.from_quat(quats, scalar_first=True).as_matrix()
+    depth = rng.uniform(0.25, 2.0, n)[:, None]
+    # Most centers are outside of the image.
+    pixels = rng.uniform(-3.0, 3.0, (n, 2)) * (width, height)
+    means = np.concatenate([pixels / focal, np.ones((n, 1))], axis=1) * depth
+    means, scales = (
+        means.astype(np.float32),
+        (depth * rng.uniform(0.2, 0.9, (n, 3))).astype(np.float32),
+    )
+    opacities = rng.uniform(0.02, 0.99, n).astype(np.float32)
+    k_mat = np.array([[focal, 0.0, width / 2], [0.0, focal, height / 2], [0.0, 0.0, 1.0]])
+    with _backend_env("pallas"):
+        info = render(
+            ActivatedGaussians(
+                *(jnp.asarray(a) for a in (means, quats, scales, opacities)),
+                jnp.zeros((n, 1, 3)),
+                jnp.zeros((n, 0, 3)),
+            ),
+            Cameras(jnp.eye(4)[None], jnp.asarray(k_mat[None], jnp.float32), width, height),
+            RenderConfig(method="2dgs", info=True, near=0.2),
+        ).info
+    num_pairs = int(info.tiles.num_pairs)
+    first = np.append(np.asarray(info.tiles.offsets).reshape(-1), num_pairs)
+    is_listed = np.zeros((n, len(first) - 1), bool)
+    ids = np.asarray(info.tiles.gaussian_ids)[:num_pairs]
+    is_listed[ids, np.repeat(np.arange(len(first) - 1), np.diff(first))] = True
+
+    transforms = k_mat @ np.concatenate(
+        [axes[:, :, :2] * scales[:, None, :2], means[:, :, None]], 2
+    )
+    m2 = transforms[:, 2]
+    t = 2 * np.log(opacities * 255)
+    is_open = t * (m2[:, 0] ** 2 + m2[:, 1] ** 2) > m2[:, 2] ** 2
+    means2d, radii = (np.asarray(a).reshape(n, 2) for a in (info.means2d, info.radii))
+    chosen = np.flatnonzero(is_open & np.all(radii > 0, axis=1))
+    py, px = np.mgrid[:height, :width] + 0.5
+    n_seen, is_extra = 0, []
+    for i in chosen[:300]:
+        m0, m1, m2 = transforms[i]
+        ray = np.cross(px[..., None] * m2 - m0, py[..., None] * m2 - m1)
+        r2 = (ray[..., 0] ** 2 + ray[..., 1] ** 2) / ray[..., 2] ** 2
+        seen = (r2 < 0.999 * t[i]).reshape(height // ts, ts, width // ts, ts).any(axis=(1, 3))
+        for axis in (0, 1):  # rows and columns
+            first_pixel = ts * np.arange(seen.shape[axis])
+            center, radius = means2d[i, 1 - axis], radii[i, 1 - axis]
+            is_in_box = (first_pixel < center + radius) & (first_pixel + ts > center - radius)
+            seen &= np.expand_dims(is_in_box, 1 - axis)
+        assert not np.any(seen.reshape(-1) & ~is_listed[i])
+        n_seen += seen.any()
+        if not np.any(r2 < 1.01 * t[i]):
+            is_extra.append(is_listed[i].any())
+    assert n_seen > 50 and len(is_extra) > 50
+    # Rounding errors keep the lists of a few that no pixel sees.
+    assert np.mean(is_extra) < 0.05
 
 
 @pytest.mark.gpu

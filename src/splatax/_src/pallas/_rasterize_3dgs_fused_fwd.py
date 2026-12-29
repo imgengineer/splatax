@@ -52,15 +52,14 @@ from ._rasterize_3dgs_aux import (
     _BWD_SPLIT_STRIDE,
     _FWD_FUSED_AOS_CHUNK,
     _FWD_FUSED_SOA_CHUNK,
-    _INDEX_BITS,
     _NEG_LOG2E,
     _aos_cull_slot_3dgs,
     _mlir_blocks_of_tile,
     _mlir_cull_limit,
     _mlir_reaches_rect,
-    _pairs_have_groups,
 )
 from ._splitk import _mlir_ckpt_doublings, _mlir_splitk_store_planes
+from ._tile_blocks import _INDEX_BITS, _mlir_groups_of_blocks, _pairs_have_groups
 from ._worklist import mgpu_planar_snake_2d
 
 #: Bits of the float that a pixel has as its ``y`` once it is opaque, about 1e18, plus the slot of
@@ -492,17 +491,8 @@ def _forward_3dgs_pallas_fused(
                             step = arith.addi(rel_base_v, arith.xori(tid_i32, _int(31)))
 
                             def save_groups() -> None:
-                                """Join the blocks that are next to each other, and then their bits."""
                                 assert groups_ir is not None
-                                bits = blocks
-                                for shift, mask in (
-                                    (1, 0x5555),
-                                    (1, 0x3333),
-                                    (2, 0x0F0F),
-                                    (4, 0x00FF),
-                                ):
-                                    bits = arith.ori(bits, arith.shrui(bits, _int(shift)))
-                                    bits = arith.andi(bits, _int(mask))
+                                bits = _mlir_groups_of_blocks(blocks)
                                 if in_pairs:
                                     # Pairs without a Gaussian, which have -1, reach no pixel.
                                     bits = arith.shli(bits, _int(_INDEX_BITS))

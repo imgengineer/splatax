@@ -159,7 +159,6 @@ def _rast2d_pallas_op(
                 m_count=m_count,
                 cdim=cdim,
                 aos_stride=aos_stride,
-                cofactor_size=(width, height),
                 vis_order_1d=vis_ord if has_compact_vis else None,
                 vis_count_1d=vis_cnt if has_compact_vis else None,
                 radii_1d=rad_a if has_radii else None,
@@ -216,7 +215,6 @@ def _rast2d_pallas_op(
         distloss=distloss,
         has_pair_count=has_pair_count,
         save_bwd_state=False,
-        precomputed_cofactors=use_aos and not has_rows,
         tile_order_1d=tile_order_1d,
         compute_aux=compute_aux,
         skip_median=skip_median,
@@ -389,7 +387,6 @@ def _rast2d_pallas_fwd(
         distloss=distloss,
         has_pair_count=has_pair_count,
         save_bwd_state=True,
-        precomputed_cofactors=False,
         tile_order_1d=tile_order_1d,
         split_max_ckpts=split_max_ckpts,
         split_stride=_BWD_SPLIT_STRIDE,
@@ -402,6 +399,10 @@ def _rast2d_pallas_fwd(
     z0_f32 = jnp.zeros((), dtype=jnp.float32)
     i32_dummy = jnp.zeros((1,), dtype=jnp.int32)
     to_res = tile_order_1d if tile_order_1d is not None else i32_dummy
+    groups = i32_dummy
+    if fused_16 and use_aos and n_isects > 0:
+        # The pairs, and which pixels the surfel of each pair reaches
+        fid_a, groups = fwd_out[-2:]
     if split_max_ckpts > 0:
         ckpt_cnt, ckpt_meta, ckpt_buf, tile_lseg = fwd_out[8:12]
         split_res = (
@@ -442,6 +443,7 @@ def _rast2d_pallas_fwd(
         bg,
         off_a,
         fid_a,
+        groups,
         msk_a,
         final_t,
         accum_wz,
@@ -493,6 +495,7 @@ def _rast2d_pallas_bwd(
         bg,
         off_a,
         fid_a,
+        groups,
         msk_a,
         final_t,
         accum_wz,
@@ -500,9 +503,9 @@ def _rast2d_pallas_bwd(
         vis_ord_v,
         vis_cnt_v,
         to_v,
-    ) = res[:16]
-    split_res = res[16:23]
-    zero_rad_v = res[23]
+    ) = res[:17]
+    split_res = res[17:24]
+    zero_rad_v = res[24]
     del vis_ord_v, vis_cnt_v
     total_tiles = n_imgs * tw * th
     use_lpt = (
@@ -570,6 +573,7 @@ def _rast2d_pallas_bwd(
             packed_1d,
             off_a,
             fid_a,
+            groups,
             bg,
             msk_a,
             final_t,

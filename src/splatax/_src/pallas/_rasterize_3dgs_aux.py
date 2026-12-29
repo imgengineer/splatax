@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
@@ -46,6 +46,7 @@ from ._ptx import (
 )
 from ._sh_common import _mlir_sh_color, _mlir_view_sh_bases
 from ._splitk import _mlir_splitk_load_planes, _mlir_splitk_store_planes
+from ._tile_blocks import _CULL_EXTENT_ABS, _mlir_blocks_of_ellipse
 
 _NEG_LOG2E: float = -1.4426950408889634
 
@@ -82,9 +83,6 @@ _CULL_SIGMA_ABS: float = 1.0e-3
 
 
 _CULL_EXTENT_REL: float = 2.0e-3
-
-
-_CULL_EXTENT_ABS: float = 1.0e-3
 
 
 def _mlir_cull_terms(
@@ -177,19 +175,6 @@ def _mlir_ellipse_min_sigma_le(
     return arith.ori(unbounded, arith.cmpf(arith.CmpFPredicate.OLE, s_min, limit))
 
 
-#: Lower bits of a pair with the index of its Gaussian, if the others say which pixels it reaches.
-_INDEX_BITS: int = 24
-
-
-def _pairs_have_groups(n_rows: int) -> bool:
-    """Whether the forward kernel for tiles of 16 pixels leaves its groups of pixels in the pairs.
-
-    The 8 upper bits of a pair say which of the 8 groups of 8 x 4 pixels of the tile the Gaussian
-    reaches. With more rows of Gaussians, their indices need these bits, and the groups an array.
-    """
-    return n_rows <= 1 << _INDEX_BITS
-
-
 def _mlir_blocks_of_tile(
     mean: Sequence[ir.Value], conic: Sequence[ir.Value], limit: ir.Value
 ) -> ir.Value:
@@ -197,42 +182,17 @@ def _mlir_blocks_of_tile(
 
     The mean is relative to the corner of the tile, and the conic that of ``_mlir_row_conic``, whose
     quadratic form ``c0 dx^2 + c1 dx dy + c2 dy^2`` is at least ``limit`` where a pixel can see the
-    Gaussian. That is the ellipse ``|dx + s dy| <= sqrt(size - k dy^2)``. For each row of blocks,
-    this function finds its range of ``x`` between the centers of the first and the last pixels.
+    Gaussian.
     """
-    add, sub, mul, fma = arith.addf, arith.subf, arith.mulf, math_d.fma
-    (mx, my), (c0, c1, c2) = mean, conic
+    mul, fma = arith.mulf, math_d.fma
+    c0, c1, c2 = conic
     inverse = _ptx_rcp_approx(c0)
     s = mul(_float(0.5), mul(c1, inverse))
     k = fma(arith.negf(s), s, mul(c2, inverse))
     size = mul(limit, inverse)
-    # ``dy`` at the end of the ellipse with the largest ``x``. At the other end, it is the negative.
     ratio = mul(size, _ptx_rcp_approx(k))
     farthest = mul(mul(s, ratio), _ptx_rsqrt_approx(fma(mul(s, s), ratio, size)))
-    blocks = _int(0)
-    for row in range(4):
-        low = sub(my, _float(4 * row + 3.5 + _CULL_EXTENT_ABS))
-        high = sub(my, _float(4 * row + 0.5 - _CULL_EXTENT_ABS))
-
-        def end_of_range(dy: ir.Value, combine: Callable[..., ir.Value]) -> ir.Value:
-            """Least or largest ``x`` in this row, NaN if the ellipse does not reach it."""
-            dy = arith.minnumf(arith.maxnumf(dy, low), high)
-            width = _ptx_sqrt_approx(fma(mul(arith.negf(k), dy), dy, size))
-            return combine(fma(s, dy, mx), width)
-
-        left = end_of_range(arith.negf(farthest), sub)
-        right = end_of_range(farthest, add)
-        # Columns of blocks, none if they are NaN
-        quarter, edge = _float(0.25), _CULL_EXTENT_ABS
-        first = arith.minnumf(fma(left, quarter, _float(-(3.5 + edge) / 4)), _float(8.0))
-        last = arith.maxnumf(fma(right, quarter, _float(-(0.5 - edge) / 4)), _float(-8.0))
-        i32 = blocks.type
-        first = arith.maxsi(arith.fptosi(i32, math_d.ceil(first)), _int(0))
-        last = arith.minsi(arith.fptosi(i32, math_d.floor(last)), _int(3))
-        columns = arith.andi(
-            arith.shli(_int(15), first), arith.shrui(_int(15), arith.subi(_int(3), last))
-        )
-        blocks = arith.ori(blocks, arith.shli(columns, _int(4 * row)))
+    blocks = _mlir_blocks_of_ellipse(mean, s, k, size, farthest)
     is_unsafe = _compare("OEQ", limit, _float(-math.inf))
     return arith.select(is_unsafe, _int((1 << 16) - 1), blocks)
 
