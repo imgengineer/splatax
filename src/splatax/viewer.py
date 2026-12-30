@@ -23,10 +23,11 @@ import viser.transforms as tf
 from ._src.cameras import Cameras
 from .data._colmap import ColmapDataset, ColmapParser, load_colmap_images
 from .data._loading import ColmapCamera
-from .gaussians import ActivatedGaussians, Gaussians
+from .gaussians import Gaussians
 from .io._ply import load_ply
-from .rendering import RenderConfig, render
+from .rendering import RenderConfig
 from .rendering._capacity import render_compiled
+from .rendering._render import render_view
 
 RESOLUTIONS: dict[str, tuple[int, int]] = {
     "640x360": (640, 360),
@@ -100,11 +101,9 @@ class _Screen(NamedTuple):
     required_intersections: jax.Array
 
 
-def _render_screen(
-    x: tuple[ActivatedGaussians, Cameras], config: RenderConfig, mode: str
-) -> _Screen:
+def _render_screen(x: tuple[Gaussians, Cameras], config: RenderConfig, mode: str) -> _Screen:
     """Render to uint8, with the largest depth in white."""
-    out = render(*x, config)
+    out = render_view(*x, config)
     images = {"RGB": out.rgb, "Expected Depth": out.depth, "Alpha": out.alpha}
     image = images[mode]
     assert image is not None
@@ -120,10 +119,9 @@ class SplatViewRenderer:
     """Renders a model for a :class:`ColmapCamera` to uint8 RGB."""
 
     def __init__(self, gaussians: Gaussians) -> None:
-        g = gaussians
-        self.gaussians = ActivatedGaussians(g.means, g.quats, g.scales, g.opacities, g.sh0, g.shN)
-        self.sh_degree = g.sh_degree
-        self.num_gaussians = g.num_gaussians
+        self.gaussians = gaussians
+        self.sh_degree = gaussians.sh_degree
+        self.num_gaussians = gaussians.num_gaussians
 
     def render(self, camera: ColmapCamera, mode: str = "RGB") -> np.ndarray:
         config = RenderConfig()

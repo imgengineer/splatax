@@ -17,8 +17,9 @@ import numpy as np
 import pytest
 
 from _pallas_helpers import _backend_env
-from splatax import ActivatedGaussians, Cameras, RenderConfig, render
+from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, render
 from splatax.nn import correct_poses
+from splatax.rendering._render import render_view
 
 W, H, N, C = 40, 24, 24, 2
 _GPU_BACKENDS = [
@@ -308,6 +309,88 @@ def test_render_runs_under_vmap(backend):
         np.testing.assert_allclose(images[i], image, atol=1e-5)
         for a, b in zip(jax.tree.leaves(grads), jax.tree.leaves(single), strict=True):
             np.testing.assert_allclose(a[i], b, rtol=1e-3, atol=1e-3)
+
+
+_VIEWS = {
+    "colors": {},
+    "lower degree": {"sh_degree": 1},
+    "antialiased": {"antialiased": True},
+    "with depth": {"depth": "expected"},
+    "only depth": {"depth": "accumulated", "color": False},
+    "small tiles": {"tile_size": 8},
+    "surfels": {"method": "2dgs"},
+    "surfels with all": {
+        "method": "2dgs",
+        "depth": "expected",
+        "normals": True,
+        "distortion": True,
+        "median_depth": True,
+    },
+}
+
+
+def _model(n: int) -> tuple[Gaussians, Cameras]:
+    rng = np.random.default_rng(n)
+    points = rng.uniform(-1.0, 1.0, (n, 3)) * [1.6, 1.0, 1.0]
+    gaussians = Gaussians.from_points(points, rng.uniform(0.0, 1.0, (n, 3)), sh_degree=3)
+    size = 0.12 if n < 1000 else 0.03
+    normal = {"quats": (n, 4), "logit_opacities": (n,), "shN": (n, 15, 3)}
+    arrays = {name: rng.normal(size=shape) for name, shape in normal.items()}
+    arrays["shN"] *= 0.15
+    arrays["log_scales"] = np.log(size * rng.uniform(0.3, 1.6, (n, 3)))
+    arrays = {name: jnp.asarray(x, dtype=jnp.float32) for name, x in arrays.items()}
+    viewmat = np.eye(4, dtype=np.float32)
+    viewmat[:3, 3] = 0.05, -0.04, 3.2
+    K = np.array([[200.0, 0.0, 130.0], [0.0, 200.0, 85.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    return gaussians.replace(**arrays), Cameras(viewmat[None], K[None], 260, 170)
+
+
+@pytest.mark.parametrize("backend_name", _GPU_BACKENDS)
+@pytest.mark.parametrize(
+    ("view", "n"), [("colors", 100), ("surfels", 100), *((name, 20_011) for name in _VIEWS)]
+)
+def test_views_without_a_gradient_are_the_same(backend_name, view, n):
+    """Then the projection kernel activates the parameters and evaluates the colors."""
+    config = RenderConfig(**_VIEWS[view], max_intersections=1 << 18)
+    gaussians, cameras = _model(n)
+    background = jnp.array([0.2, 0.5, 0.9]) if config.color else None
+    with _backend_env(backend_name):
+        expected, _ = jax.vjp(
+            lambda g: render(g, cameras, config, background=background), gaussians
+        )
+        out = render(gaussians, cameras, config, background=background)
+        operations = str(jax.make_jaxpr(lambda g: render_view(g, cameras, config))(gaussians))
+    assert ("logistic" in operations) == (backend_name == "cute" and config.method == "2dgs")
+    assert float(expected.alpha.max()) > 0.5
+    for name in ("rgb", "alpha", "depth", "median_depth", "normals", "distortion"):
+        image, reference = getattr(out, name), getattr(expected, name)
+        assert (image is None) == (reference is None)
+        if image is not None:
+            np.testing.assert_allclose(image, reference, atol=1e-4, err_msg=name)
+    assert not out.overflow
+    assert out.required_intersections == expected.required_intersections
+
+
+@pytest.mark.parametrize("backend_name", _GPU_BACKENDS)
+@pytest.mark.parametrize("kind", ["half precision", "degree 0", "fisheye", "two cameras"])
+def test_views_that_the_projection_kernel_cannot_shade(backend_name, kind):
+    gaussians, cameras = _model(100)
+    if kind == "half precision":
+        gaussians = gaussians.replace(sh0=gaussians.sh0.astype(jnp.float16))
+    elif kind == "degree 0":
+        gaussians = gaussians.replace(shN=gaussians.shN[:, :0])
+    elif kind == "fisheye":
+        cameras = cameras.replace(model="fisheye")
+    else:
+        cameras = cameras.replace(
+            viewmats=jnp.tile(cameras.viewmats, (2, 1, 1)), Ks=jnp.tile(cameras.Ks, (2, 1, 1))
+        )
+    names = ("means", "quats", "scales", "opacities", "sh0", "shN")
+    activated = ActivatedGaussians(*(getattr(gaussians, name) for name in names))
+    with _backend_env(backend_name):
+        rgb, expected = (render(g, cameras).rgb for g in (gaussians, activated))
+    assert float(expected.max()) > 0.5
+    np.testing.assert_allclose(rgb, expected, atol=1e-5)
 
 
 def test_views_that_need_more_memory_are_rendered_again(backend):

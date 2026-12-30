@@ -29,7 +29,7 @@ from ..densify._ops_mcmc import _inject_noise_means
 from ..gaussians import ActivatedGaussians
 from ..nn import correct_poses
 from ..optim._selective_adam import _rmsprop_row
-from ..rendering._common import Rendered, StepOptions
+from ..rendering._common import Rendered, StepOptions, projection_carriers
 from ..rendering._config import RenderConfig
 from ..rendering._gaussians_2d import render_2d
 from ..rendering._gaussians_3d import render_3d
@@ -325,20 +325,6 @@ class _FusedInputs(NamedTuple):
     projection: tuple[Array, ...] | None
 
 
-def _projection_zeros(spec: StepSpec) -> tuple[Array, ...]:
-    """Zeros for ``StepOptions.projection_carriers``."""
-    trailing: tuple[tuple[int, ...], ...] = ((3,), (), *(((2,),) if spec.render.absgrad else ()))
-    if spec.render.method == "2dgs":
-        from .._src.pallas._rasterize_2dgs_fused_bwd import gradient_row
-
-        trailing = ((gradient_row(spec.render.depth is not None),), ())
-    elif spec.backend == "pallas":
-        from .._src.pallas._rasterize_3dgs_fused_bwd import gradient_row as gaussian_row
-
-        trailing = ((gaussian_row(3, spec.render.absgrad, spec.render.deterministic),),)
-    return tuple(jnp.zeros((1, spec.capacity, *shape), dtype=jnp.float32) for shape in trailing)
-
-
 def _fused_update(
     spec: StepSpec, state: StepState, batch: Batch, inputs: StepInputs, is_active: Array | None
 ) -> tuple[Array, StepState, Array, _AuxGrads]:
@@ -420,7 +406,9 @@ def _fused_update(
         colors=jnp.zeros((*size, 3), dtype=jnp.float32) if fuses_sh else None,
         pose_embeds=inputs.aux.pose_embeds,
         post_params=inputs.aux.post_params,
-        projection=_projection_zeros(spec) if raw and fuses_sh else None,
+        projection=projection_carriers(config, spec.backend, spec.capacity)
+        if raw and fuses_sh
+        else None,
     )
     (loss, aux), grads = jax.value_and_grad(loss_fn, has_aux=True)(args)
     record, offsets, radii, sh_colors, projected, vis_words = aux

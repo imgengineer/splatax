@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Performance
+- **Rendering**: on a GPU, `render` without gradients and outside `jax.jit` now projects like a training step. One kernel activates the parameters, projects the Gaussians, and evaluates the spherical harmonics of the visible ones. Activation, projection, and colors used to be one pass each over all Gaussians. The GPU time of a view goes from 0.97 to 0.67 ms on Garden (4.3M Gaussians) and from 0.47 to 0.43 ms on Counter (1.2M). With 2DGS, it goes from 0.71 to 0.46 ms on Garden (2.4M) and from 0.43 to 0.37 ms on Counter (0.7M). Besides the model itself, rendering Garden needs 405 instead of 517 MB of GPU memory at the peak. The images stay the same but for rounding: 201 of 206 test images are bitwise equal, and single pixels of the others change by at most 0.0015. `evaluate` and `splatax-view` get faster as well. This applies to one camera per call and to `Gaussians`, not to `ActivatedGaussians`. With the CuTe backend, only 3DGS gets faster, by 10 % on Garden, and single pixels change by at most 0.005.
+
 ### Documentation & Benchmarks
 - The evaluation page, the READMEs, and the front page of the documentation show the 70 runs of `v0.2.1` on Mip-NeRF 360. On the same idle RTX 5090, they take 44 min instead of 81 min with `v0.1.8` and 449 min with `gsplat 1.6.0`. The peak memory of each configuration is 37 to 56 % lower than with `v0.1.8`. The microbenchmarks and the comparison of the inference renderers are still those of `v0.1.7` and `v0.1.8`.
 

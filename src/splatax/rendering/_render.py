@@ -15,9 +15,11 @@ from .._src.cameras import Cameras
 from ..gaussians import ActivatedGaussians, Gaussians
 from ..profile import capture_inputs
 from ._capacity import compile_render, render_compiled
+from ._common import StepOptions, projection_carriers, sh_degree_of
 from ._config import RenderConfig, RenderOutput
 from ._gaussians_2d import render_2d
 from ._gaussians_3d import render_3d
+from ._tiles import tile_backend
 
 
 class _Inputs(NamedTuple):
@@ -80,8 +82,61 @@ def _for_each_scene(cameras: Cameras, scenes: tuple[int, ...]) -> Cameras:
     )
 
 
+def _without_grad(
+    x: _Inputs, cameras: Cameras, config: RenderConfig
+) -> tuple[ActivatedGaussians, dict[str, Any]]:
+    """Gaussians and further arguments of the renderers for a view that nothing differentiates.
+
+    The projection kernel then does the same as in a training step. It activates the parameters
+    itself, and where possible, it evaluates the colors, only those of visible Gaussians.
+    """
+    g = x.gaussians
+    backend = tile_backend(g.means)
+    methods = {"pallas": ("3dgs", "2dgs"), "cute": ("3dgs",)}
+    if not (
+        type(g) is Gaussians  # Others can have other activations.
+        and backend is not None
+        and config.method in methods[backend]
+        and not config.uses_ut
+        and not config.info
+        and config.axis_name is None
+        and all(a.dtype == jnp.float32 for a in jax.tree.leaves(g))
+        and g.means.ndim == 2
+        and g.means.shape[0] > 0
+        and cameras.viewmats.shape[:-2] == (1,)
+        and cameras.model in ("pinhole", "ortho")
+        and x.covariances is None
+        and x.means2d_perturbation is None
+    ):
+        return x.splats(), {}
+    n, sh0, shN = g.means.shape[0], g.sh0, g.shN
+    options = StepOptions(
+        camera_grad=False, direction_grad=False, alpha_grad=False, raw_activations=True
+    )
+    raw = ActivatedGaussians(g.means, g.quats, g.log_scales, g.logit_opacities, sh0, shN)
+    arguments: dict[str, Any] = {}
+    if (
+        config.color
+        and x.colors is None
+        and sh0 is not None
+        and sh0.shape[1:] == (1, 3)
+        and shN is not None
+        and shN.size > 0
+    ):
+        # Nobody asks for the gradients of these zeros, so XLA leaves them out.
+        arguments["means2d_perturbation"] = jnp.zeros((1, n, 2), dtype=jnp.float32)
+        options = options._replace(
+            visible_only=True,
+            projection_carriers=projection_carriers(config, backend, n),
+            color_carrier=jnp.zeros((1, n, 3), dtype=jnp.float32),
+            active_sh_degree=jnp.int32(sh_degree_of(raw, config)),
+            num_gaussians=jnp.int32(n),
+        )
+    return raw, arguments | {"options": options}
+
+
 @jax.named_scope("render")
-def _render(x: _Inputs, config: RenderConfig) -> RenderOutput:
+def _render(x: _Inputs, config: RenderConfig, is_differentiated: bool = True) -> RenderOutput:
     _validate(x, config)
     x = jax.tree.map(jnp.asarray, x)
     cameras = _for_each_scene(x.cameras, x.gaussians.means.shape[:-2])
@@ -90,11 +145,13 @@ def _render(x: _Inputs, config: RenderConfig) -> RenderOutput:
         "background": x.background,
         "means2d_perturbation": x.means2d_perturbation,
     }
+    splats, arguments = (x.splats(), {}) if is_differentiated else _without_grad(x, cameras, config)
+    common |= arguments
     if config.method == "2dgs":
-        out = render_2d(x.splats(), cameras, config, **common)
+        out = render_2d(splats, cameras, config, **common)
     else:
         out = render_3d(
-            x.splats(),
+            splats,
             cameras,
             config,
             extras=x.extras,
@@ -142,6 +199,8 @@ def render(
         gaussians: :class:`~splatax.Gaussians`, or another pytree with the attributes ``means``,
             ``quats``, ``scales``, ``opacities``, ``sh0`` and ``shN`` of
             :class:`~splatax.ActivatedGaussians`. Leading dimensions ``...`` are a batch of scenes.
+            On a GPU, images without gradients are rendered fastest from ``Gaussians``, for one
+            camera at a time and outside ``jax.jit``.
         cameras: Cameras of each scene, with the same leading dimensions. Without them, all scenes
             are seen from the same cameras.
         config: Static settings.
@@ -163,7 +222,15 @@ def render(
         The rendered images.
     """
     x = _Inputs(gaussians, cameras, colors, extras, covariances, background, means2d_perturbation)
-    return render_compiled(_render, x, config)
+    # Inside jax.jit, there is no way to tell.
+    is_differentiated = any(isinstance(a, jax.core.Tracer) for a in jax.tree.leaves(x))
+    return render_compiled(_render, x, config, is_differentiated)
+
+
+def render_view(gaussians: Gaussians, cameras: Cameras, config: RenderConfig) -> RenderOutput:
+    """:func:`render` for compiled functions that only need the images, not their gradients."""
+    x = _Inputs(gaussians, cameras, None, None, None, None, None)
+    return _render(x, config, is_differentiated=False)
 
 
 def compile_view(
@@ -174,7 +241,7 @@ def compile_view(
     For the threads of ``compile_soon``. The arrays are ``jax.ShapeDtypeStruct``.
     """
     x = _Inputs(gaussians, cameras, None, None, None, None, None)
-    return compile_render(_render, x, config, required)
+    return compile_render(_render, x, config, required, False)
 
 
 __all__ = ["render"]

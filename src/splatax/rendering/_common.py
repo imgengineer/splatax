@@ -67,6 +67,20 @@ class StepOptions(NamedTuple):
     raw_depth: bool = False
 
 
+def projection_carriers(config: RenderConfig, backend: str, n: int) -> tuple[Array, ...]:
+    """Zeros for ``StepOptions.projection_carriers`` of ``n`` Gaussians."""
+    trailing: tuple[tuple[int, ...], ...] = ((3,), (), *(((2,),) if config.absgrad else ()))
+    if config.method == "2dgs":
+        from .._src.pallas._rasterize_2dgs_fused_bwd import gradient_row
+
+        trailing = ((gradient_row(config.depth is not None),), ())
+    elif backend == "pallas":
+        from .._src.pallas._rasterize_3dgs_fused_bwd import gradient_row as gaussian_row
+
+        trailing = ((gaussian_row(3, config.absgrad, config.deterministic),),)
+    return tuple(jnp.zeros((1, n, *shape), dtype=jnp.float32) for shape in trailing)
+
+
 class Rendered(NamedTuple):
     """Result of a renderer.
 
