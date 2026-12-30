@@ -17,7 +17,7 @@ import splatax._src.ops as ops
 from _training import run_steps, state_arrays
 from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, render
 from splatax._src.backend import use_pallas
-from splatax._src.numerics import REPRODUCIBLE, _take_fixed_order
+from splatax._src.numerics import NO_AUTOTUNING, REPRODUCIBLE, _take_fixed_order
 from splatax._src.ops.projection import project_3dgs
 from splatax._src.ops.rasterization import rasterize_3dgs
 from splatax.data import pinned_host_sharding
@@ -327,8 +327,8 @@ def test_large_deterministic_runs_are_bitwise_identical(monkeypatch):
         np.testing.assert_array_equal(_bits(a[k]), _bits(b[k]), err_msg=k)
 
 
-def test_deterministic_programs_are_compiled_without_measurements(monkeypatch):
-    """XLA otherwise keeps the fastest of several implementations, which round differently."""
+def test_programs_are_compiled_without_measurements(monkeypatch):
+    """XLA otherwise times several implementations on the GPU, which round differently."""
     options, jit = [], jax.jit
 
     def recorded_jit(function, **kwargs):
@@ -341,7 +341,7 @@ def test_deterministic_programs_are_compiled_without_measurements(monkeypatch):
         spec = _step.StepSpec("jax", config, None, 1, False, 1, 1, 1)
         _step.compiled_step.__wrapped__(spec)
         _capacity._compiled.__wrapped__(render, deterministic=deterministic)
-    assert options == [None, None, REPRODUCIBLE, REPRODUCIBLE]
+    assert options == [NO_AUTOTUNING, NO_AUTOTUNING, REPRODUCIBLE, REPRODUCIBLE]
 
 
 @pytest.mark.gpu

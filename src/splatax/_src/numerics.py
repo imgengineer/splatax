@@ -21,7 +21,8 @@ _FIXED_SUM_BARRIER_STRIDE = 3
 
 # Compiler options for results that do not depend on the load of the GPU. While XLA compiles, it
 # times its implementations of small sums and matrix products and keeps the fastest, but they round
-# differently. The second option also gives scatters a fixed order.
+# differently, and the measurements take up to 288 MiB of GPU memory. The second option also gives
+# scatters a fixed order.
 NO_AUTOTUNING = {"xla_gpu_autotune_level": 0}
 REPRODUCIBLE = {"xla_gpu_deterministic_ops": True}
 

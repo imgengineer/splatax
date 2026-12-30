@@ -16,7 +16,7 @@ from jax import Array
 from .._src.backend import get_backend
 from .._src.compilation import compile_in_threads, jit
 from .._src.kernel_utils import _check_isects, round_up_isects
-from .._src.numerics import REPRODUCIBLE
+from .._src.numerics import NO_AUTOTUNING, REPRODUCIBLE
 from ._config import RenderConfig
 
 # Settings with enough memory, for further calls with the same settings and shapes.
@@ -35,7 +35,7 @@ def _compiled(
         return out.required_intersections if count else out
 
     call.__name__ = "count" if count else "render"
-    options = REPRODUCIBLE if deterministic else None
+    options = REPRODUCIBLE if deterministic else NO_AUTOTUNING
     return jit(call, static_argnames=("config", "static", "backend"), compiler_options=options)
 
 
