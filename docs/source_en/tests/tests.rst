@@ -56,11 +56,11 @@ Statement and branch coverage (combined per ``coverage.py``) is measured with ``
    XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q --cov=splatax --cov-branch
    JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q --cov=splatax --cov-branch
 
-For ``v0.2.1``, the full test suite (1195 tests: 1188 passed, 7 skipped) passes on an RTX 5090 with
-**94.14%** combined coverage (95.69% statements, 85.02% branches). The CPU test subset
-(530 passed, 19 skipped automatically, mostly GPU-only regression tests) reaches **31.39%** combined
-coverage (31.37% statements, 31.49% branches); the difference comes mainly from ``splatax._src.pallas`` and ``splatax._src.cute``
-(67.8% of all statements), whose kernels run only on a GPU. Every
+For ``v0.2.2``, the full test suite (1223 tests: 1216 passed, 7 skipped) passes on an RTX 5090 with
+**94.15%** combined coverage (95.70% statements, 85.04% branches). The CPU test subset
+(530 passed, 19 skipped automatically, mostly GPU-only regression tests) reaches **31.40%** combined
+coverage (31.39% statements, 31.49% branches); the difference comes mainly from ``splatax._src.pallas`` and ``splatax._src.cute``
+(67.7% of all statements), whose kernels run only on a GPU. Every
 `GitHub Actions CI <https://github.com/imgengineer/splatax/actions/workflows/ci.yml>`_ run reports
 the CPU coverage for Python 3.12 and 3.13 in the job summary and uploads ``coverage.xml`` and an
 HTML report as artifacts.

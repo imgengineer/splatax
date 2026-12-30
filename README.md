@@ -30,6 +30,12 @@
 
 ## 更新动态
 
+### v0.2.2
+
+- **渲染更快**：在 GPU 上，不求梯度时，`render` 由一个核函数激活、投影并只为可见的高斯着色。Mip-NeRF 360 七个场景的验证图像平均每张由 0.95 ms 降为 0.82 ms，2DGS 由 0.91 ms 降为 0.71 ms，占用的显存也更少。训练中的评测与 `splatax-view` 同样变快。
+
+其余与 `v0.2.1` 相同。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+
 ### v0.2.1
 
 - **修正一处内存越界**：在 GPU 上，用 `state.replace(step=...)` 反复执行同一步时，`train_step` 会写到数组之外，可能损坏数据或崩溃。正常训练不受影响。
@@ -423,10 +429,10 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 # 安装完整测试依赖（CuTe 及跨后端对照测试需要 cute）
 uv sync --extra cute --group dev
 
-# 完整测试套件（v0.2.1 共 1195 项，包含 GPU、CuTe DSL 与 Pallas Mosaic GPU 测试，以及多步收敛、端到端示例冒烟测试与分布式 / vmap / shard_map 回归测试）
+# 完整测试套件（v0.2.2 共 1223 项，包含 GPU、CuTe DSL 与 Pallas Mosaic GPU 测试，以及多步收敛、端到端示例冒烟测试与分布式 / vmap / shard_map 回归测试）
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
-# CPU 测试子集（v0.2.1 共 549 项，由 GitHub Actions CI 在 Linux 上以 Python 3.12 与 3.13 运行；其中 19 项在 CPU 上自动跳过，主要是 GPU 核函数回归测试）
+# CPU 测试子集（v0.2.2 共 549 项，由 GitHub Actions CI 在 Linux 上以 Python 3.12 与 3.13 运行；其中 19 项在 CPU 上自动跳过，主要是 GPU 核函数回归测试）
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # 完整测试套件的语句与分支覆盖率（CPU 测试子集可附加相同参数）
@@ -436,7 +442,7 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q --cov=splatax --cov-b
 uv run ruff check src tests examples && uv run ruff format --check src tests examples
 ```
 
-测试覆盖率由 `pytest-cov` 统计，总覆盖率按 coverage.py 的口径合并计算语句与分支。在 `v0.2.1` 上，完整测试套件（1195 项，其中 7 项不适用而跳过）在 RTX 5090 上全部通过，总覆盖率为 94.14%（语句 95.69%，分支 85.02%）；CPU 测试子集（549 项，其中 530 项通过、19 项自动跳过）的总覆盖率为 31.39%（语句 31.37%，分支 31.49%）。两者的差距主要来自 `splatax._src.pallas` 与 `splatax._src.cute`：这两个包约占全部语句的 67.8%，其核函数只能在 GPU 上执行。[GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) 每次运行时将 CPU 测试子集的覆盖率写入作业摘要（job summary），并以 artifact 形式上传 `coverage.xml` 与 HTML 报告。
+测试覆盖率由 `pytest-cov` 统计，总覆盖率按 coverage.py 的口径合并计算语句与分支。在 `v0.2.2` 上，完整测试套件（1223 项，其中 7 项不适用而跳过）在 RTX 5090 上全部通过，总覆盖率为 94.15%（语句 95.70%，分支 85.04%）；CPU 测试子集（549 项，其中 530 项通过、19 项自动跳过）的总覆盖率为 31.40%（语句 31.39%，分支 31.49%）。两者的差距主要来自 `splatax._src.pallas` 与 `splatax._src.cute`：这两个包约占全部语句的 67.7%，其核函数只能在 GPU 上执行。[GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) 每次运行时将 CPU 测试子集的覆盖率写入作业摘要（job summary），并以 artifact 形式上传 `coverage.xml` 与 HTML 报告。
 
 ## 文档、社区与开源许可
 
