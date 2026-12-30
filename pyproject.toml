@@ -38,12 +38,12 @@ classifiers = [
 ]
 dependencies = [
     "chex>=0.1.92",
-    "flax>=0.12.12",
+    # The main branch, because flax 0.12.12, the latest release, cannot be imported under jax 0.12.2.
+    "flax @ git+https://github.com/google/flax@0cd5f1fae8df4b72833ecb2d3d8ab966ac62a811",
     "grain>=0.2.19",
-    # flax 0.12.12, the latest release, cannot be imported under jax 0.12.2.
-    "jax[cuda13]>=0.12.1,<0.12.2; sys_platform == 'linux'",
-    "jax>=0.12.1,<0.12.2; sys_platform != 'linux'",
-    "jaxlib>=0.12.1,<0.12.2",
+    "jax[cuda13]>=0.12.2,<0.12.3; sys_platform == 'linux'",
+    "jax>=0.12.2,<0.12.3; sys_platform != 'linux'",
+    "jaxlib>=0.12.2,<0.12.3",
     "numpy>=2.2",
     "optax>=0.2.8",
     "orbax-checkpoint>=0.12.12",

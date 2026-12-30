@@ -633,7 +633,7 @@ def mgpu_call(
         ]
         return results[0] if is_single_out else tuple(results)
 
-    # pl.run_state (used for input_output_aliases) has no vmap batching rule in JAX 0.12.1;
+    # pl.run_state (used for input_output_aliases) has no vmap batching rule in JAX 0.12.2;
     # non-aliased plgpu.kernel calls batch natively without a custom_vmap wrapper.
     dispatch = jax.custom_batching.sequential_vmap(caller) if aliases else caller
 

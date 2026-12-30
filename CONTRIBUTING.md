@@ -27,7 +27,7 @@ CUDA 13 needs NVIDIA driver 580 or newer. The `cute` extra installs `nvidia-cutl
 
 ```bash
 uv venv --python 3.12
-uv pip install chex flax grain "jax>=0.12.1,<0.12.2" optax orbax-checkpoint pillow plyfile scipy viser pytest pytest-cov pytest-xdist ruff
+uv pip install chex "flax @ git+https://github.com/google/flax@0cd5f1fae8df4b72833ecb2d3d8ab966ac62a811" grain "jax>=0.12.2,<0.12.3" optax orbax-checkpoint pillow plyfile scipy viser pytest pytest-cov pytest-xdist ruff
 uv pip install --no-deps -e .
 ```
 

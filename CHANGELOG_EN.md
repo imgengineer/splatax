@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- **JAX 0.12.2**: the requirement is now `jax[cuda13]>=0.12.2,<0.12.3`. `flax 0.12.12`, the latest release, cannot be imported with it, so a fixed commit of the main branch of flax (`0cd5f1f`) is installed instead, which needs `git`. The total time of the kernels in a training step, the peak memory, and the compile times show no measurable difference from JAX 0.12.1.
+
 ### Performance
 - **Rendering**: on a GPU, `render` without gradients and outside `jax.jit` now projects like a training step. One kernel activates the parameters, projects the Gaussians, and evaluates the spherical harmonics of the visible ones. Activation, projection, and colors used to be one pass each over all Gaussians. The GPU time of a view goes from 0.97 to 0.67 ms on Garden (4.3M Gaussians) and from 0.47 to 0.43 ms on Counter (1.2M). With 2DGS, it goes from 0.71 to 0.46 ms on Garden (2.4M) and from 0.43 to 0.37 ms on Counter (0.7M). Besides the model itself, rendering Garden needs 405 instead of 517 MB of GPU memory at the peak. The images stay the same but for rounding: 201 of 206 test images are bitwise equal, and single pixels of the others change by at most 0.0015. `evaluate` and `splatax-view` get faster as well. This applies to one camera per call and to `Gaussians`, not to `ActivatedGaussians`. With the CuTe backend, only 3DGS gets faster, by 10 % on Garden, and single pixels change by at most 0.005.
 

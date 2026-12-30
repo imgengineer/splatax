@@ -10,7 +10,7 @@
 
 <p>
   <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-2E5A84?style=flat-square&labelColor=0F172A">
-  <img alt="JAX 0.12.1" src="https://img.shields.io/badge/JAX-0.12.1-334155?style=flat-square&labelColor=0F172A">
+  <img alt="JAX 0.12.2" src="https://img.shields.io/badge/JAX-0.12.2-334155?style=flat-square&labelColor=0F172A">
   <img alt="CuTe DSL 4.9+" src="https://img.shields.io/badge/CuTe%20DSL-4.9%2B%20(CUDA%2013)-2E5A84?style=flat-square&labelColor=0F172A">
   <img alt="Pallas Mosaic GPU" src="https://img.shields.io/badge/Pallas-Mosaic%20GPU-334155?style=flat-square&labelColor=0F172A">
   <a href="https://github.com/imgengineer/splatax/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/imgengineer/splatax/actions/workflows/ci.yml/badge.svg"></a>
@@ -165,7 +165,7 @@
 
 **环境要求**：
 - **Python**：`>= 3.12`
-- **默认 GPU 加速环境（Linux + CUDA 13）**：默认安装 `jax[cuda13]>=0.12.1,<0.12.2`（启用 Pallas Mosaic GPU 后端），以及 `flax>=0.12.12`、`grain>=0.2.19`、`orbax-checkpoint>=0.12.12` 等组件；CUDA 13 需要 580 或更新版本的 NVIDIA 驱动。GPU 测试与评测均在 RTX 5090 上进行
+- **默认 GPU 加速环境（Linux + CUDA 13）**：默认安装 `jax[cuda13]>=0.12.2,<0.12.3`（启用 Pallas Mosaic GPU 后端），以及 flax 主分支的一个固定提交、`grain>=0.2.19`、`orbax-checkpoint>=0.12.12` 等组件；CUDA 13 需要 580 或更新版本的 NVIDIA 驱动。GPU 测试与评测均在 RTX 5090 上进行
 - **CuTe DSL 后端（可选）**：由 `cute` 附加依赖安装 `nvidia-cutlass-dsl[cu13]>=4.9.0`（NVIDIA 专有许可）；早于 `sm_90` 的 GPU 以及 `SPLATAX_BACKEND=cute` 需要安装
 - **无 GPU 环境（CPU / macOS）**：在 macOS 上自动安装 CPU 版 `jax` 并使用 Pure JAX 后端；无 GPU 的 Linux 主机可按下文说明以 `--no-deps` 方式安装 CPU 版本，或通过 `JAX_PLATFORMS=cpu` 强制在 CPU 上运行
 
@@ -194,9 +194,9 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 ```
 
 > **无 GPU 的 Linux 环境**：如需跳过 CUDA 13 相关依赖，可仅安装 CPU 版核心依赖：
-> `pip install chex flax grain "jax>=0.12.1,<0.12.2" optax orbax-checkpoint pillow plyfile scipy viser && pip install --no-deps -e .`
+> `pip install chex "flax @ git+https://github.com/google/flax@0cd5f1fae8df4b72833ecb2d3d8ab966ac62a811" grain "jax>=0.12.2,<0.12.3" optax orbax-checkpoint pillow plyfile scipy viser && pip install --no-deps -e .`
 
-> **JAX 版本**：暂不支持 JAX 0.12.2。目前最新的 `flax 0.12.12` 在 JAX 0.12.2 下无法导入。
+> **flax 版本**：最新的发布版 `flax 0.12.12` 在 JAX 0.12.2 下无法导入，因此安装 flax 主分支上已经修正的一个提交。安装时需要 `git`。
 
 运行时后端由环境变量 `SPLATAX_BACKEND` 控制。Pallas Mosaic GPU 与 CuTe DSL 均完整覆盖全部算子；`auto` 模式按设备架构互斥选择其一，不会在两套 GPU 后端之间逐算子回退：
 - `auto` *（默认）*：在 Hopper/Blackwell（`sm_90+`）及更新架构的 GPU 上统一使用 Pallas Mosaic GPU；在 Ampere/Ada（`sm_8x`）GPU 上统一使用 CuTe DSL（未安装 `cute` 附加依赖时给出警告并使用 Pure JAX）；在更早架构的 GPU 与 CPU 上、`float64` 精度下，以及 GPU 核函数不支持的参数组合（如 `tile_size > 16`）下使用 Pure JAX。
