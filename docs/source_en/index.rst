@@ -35,17 +35,15 @@ a port of *gsplat* :cite:p:`ye2025gsplat`, and since v0.2.0 its API follows JAX 
   on Hopper and Blackwell (``sm_90+``), on **CuTe DSL** kernels on older NVIDIA GPUs, and in pure
   JAX on CPUs and for ``float64``. Both GPU backends have all operators. See :ref:`backends`.
 
-* **Memory & Training Efficiency**: On the same NVIDIA RTX 5090 (Mip-NeRF 360, 7 scenes,
-  30k steps, lossless PNG), ``splatax v0.1.8`` (Pallas backend, default warm compilation
-  cache) trains **5.58× faster overall** than ``gsplat 1.6.0`` (with ``fused-ssim`` and fused Adam;
-  **1.34 h vs. 7.49 h** across all 70 runs; **1.19 h vs. 6.52 h** / **5.48×** across the 63-run
-  subset). The default 3DGS configuration reaches **29.21 dB PSNR / 0.878 SSIM** in **1m02s**
-  (**6.40×**) at **3.07 GB** peak VRAM (**33.3% less** than ``gsplat 1.6.0``'s 4.61 GB, **65.7%
-  less** than Inria 3DGS's 8.95 GB), 2DGS takes **1m03s** (**7.05×**) unregularized and
-  **1m19s** (**6.35×**, **28.14 dB**) regularized, and ``mcmc (3M)`` reaches **29.97 dB / 0.894
-  SSIM**. See :doc:`tests/eval` for the complete 140-run same-GPU benchmark tables. ``v0.2.0`` is
-  faster: with an empty compilation cache, the default 3DGS configuration takes only **35 s** and
-  **1.8 GB** on average at the same quality.
+* **Memory & Training Efficiency**: On the same NVIDIA RTX 5090 (Mip-NeRF 360, 7 scenes, 30k steps,
+  lossless PNG), ``splatax v0.2.1`` (Pallas backend, default warm compilation cache) trains **10.20×
+  faster overall** than ``gsplat 1.6.0`` (with ``fused-ssim`` and fused Adam; **0.73 h vs. 7.49 h**
+  across all 70 runs; **0.65 h vs. 6.52 h** / **10.00×** across the 63-run subset). The default 3DGS
+  configuration reaches **29.09 dB PSNR / 0.877 SSIM** in **0m32s** (**12.60×**) at **1.77 GB** peak
+  VRAM (**61.7% less** than ``gsplat 1.6.0``'s 4.61 GB, **80.3% less** than Inria 3DGS's 8.95 GB),
+  2DGS takes **0m35s** (**12.83×**) unregularized and **0m42s** (**11.81×**, **28.13 dB**)
+  regularized, and ``mcmc (3M)`` reaches **29.96 dB / 0.894 SSIM**. See :doc:`tests/eval` for the
+  complete 140-run same-GPU benchmark tables.
 
 * **Compressed Inference (2,000–2,168 FPS 7-Scene Mean)**: :func:`splatax.inference.render` decodes
   Gaussians in ``float16``, or with 32 or 16 bytes for the spherical harmonics, in GPU registers.

@@ -35,5 +35,5 @@ What the original rasterizer returns besides the image is in ``out.info`` with
 its radii are positive. The gradient of ``viewspace_points`` is that of ``means2d_perturbation``, see
 :doc:`migration_gsplat`.
 
-On the Mip-NeRF 360 benchmark, the mean peak GPU memory of ``splatax v0.1.7`` with default settings is
-**3.07 GB**, **65.7% lower** than that of Inria 3DGS (8.95 GB), see :doc:`../tests/eval`.
+On the Mip-NeRF 360 benchmark, the mean peak GPU memory of ``splatax v0.2.1`` with default settings is
+**1.77 GB**, **80.3% lower** than that of Inria 3DGS (8.95 GB), see :doc:`../tests/eval`.
