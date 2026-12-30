@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-29
+
 ### Fixed
 - On a GPU, `train_step` wrote beyond the end of an array if the number of the step was changed by hand so that more than ten steps passed without a multiple of ten (0.2.0), for example by repeating one step with `state.replace(step=...)`. This damaged other arrays or ended the program with `CUDA_ERROR_ILLEGAL_ADDRESS`. A normal training counts its steps one by one and was not affected.
 - `examples/benchmarks/bench_throughput.py` repeated one step in this way, so the command on the performance page crashed (0.2.0). It now times ten consecutive steps that always start from the same state. The result therefore also contains the updates of the higher spherical harmonics, which happen in every tenth step.

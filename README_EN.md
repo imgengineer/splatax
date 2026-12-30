@@ -30,6 +30,13 @@
 
 ## News
 
+### v0.2.1
+
+- **Corrected an Out-of-Bounds Write**: On a GPU, `train_step` wrote beyond the end of an array if one step was repeated with `state.replace(step=...)`, which could damage data or crash. Normal trainings were not affected.
+- **The Benchmark of Training Steps Works Again**: `examples/benchmarks/bench_throughput.py` crashed for this reason. It now times ten consecutive steps, so that its result also contains the updates of the higher spherical harmonics, which happen in every tenth step.
+
+Everything else is the same as in `v0.2.0`. See [CHANGELOG_EN.md](https://github.com/imgengineer/splatax/blob/main/CHANGELOG_EN.md) for all changes.
+
 ### v0.2.0
 
 - **Before You Upgrade**: The API follows JAX and Flax instead of `gsplat`, and the old names are gone. [Migrate from splatax v0.1](https://imgengineer.github.io/splatax/en/migration/migration_v02.html) lists what replaces them. Programs that need them can stay on `v0.1.11`. PLY files and the checkpoints and options of `splatax-train` still work, except for `--shN-moment-dtype`, which is now `--storage`. An existing installation needs `uv sync` again.
@@ -416,10 +423,10 @@ uv run python examples/simple_viewer.py --ply /path/to/splats.ply --mode inferen
 # Install the full test dependencies (CuTe and cross-backend comparisons need the cute extra)
 uv sync --extra cute --group dev
 
-# Full test suite (1193 tests in v0.2.0, including GPU, CuTe DSL, and Pallas Mosaic GPU tests, multi-step convergence, end-to-end example smoke tests, and distributed / vmap / shard_map regression tests)
+# Full test suite (1195 tests in v0.2.1, including GPU, CuTe DSL, and Pallas Mosaic GPU tests, multi-step convergence, end-to-end example smoke tests, and distributed / vmap / shard_map regression tests)
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q
 
-# CPU test subset (549 tests in v0.2.0, run by GitHub Actions CI on Linux with Python 3.12 and 3.13; 19 of them, mostly GPU kernel regression tests, are skipped automatically on CPU)
+# CPU test subset (549 tests in v0.2.1, run by GitHub Actions CI on Linux with Python 3.12 and 3.13; 19 of them, mostly GPU kernel regression tests, are skipped automatically on CPU)
 JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q
 
 # Statement and branch coverage of the full test suite (the same options apply to the CPU test subset)
@@ -429,7 +436,7 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q --cov=splatax --cov-b
 uv run ruff check src tests examples && uv run ruff format --check src tests examples
 ```
 
-Test coverage is measured with `pytest-cov`; the total follows coverage.py and combines statements and branches. For `v0.2.0`, the full test suite (1193 tests: 1186 passed, 7 skipped) passes on an RTX 5090 with a total coverage of 94.14% (statements 95.69%, branches 85.02%), and the CPU test subset (549 tests: 530 passed, 19 skipped automatically on CPU) reaches a total of 31.39% (statements 31.37%, branches 31.49%). The gap comes mainly from `splatax._src.pallas` and `splatax._src.cute`: these two packages hold about 67.8% of all statements, and their kernels run only on a GPU. Every [GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) run writes the coverage of the CPU test subset to the job summary and uploads `coverage.xml` and an HTML report as an artifact.
+Test coverage is measured with `pytest-cov`; the total follows coverage.py and combines statements and branches. For `v0.2.1`, the full test suite (1195 tests: 1188 passed, 7 skipped) passes on an RTX 5090 with a total coverage of 94.14% (statements 95.69%, branches 85.02%), and the CPU test subset (549 tests: 530 passed, 19 skipped automatically on CPU) reaches a total of 31.39% (statements 31.37%, branches 31.49%). The gap comes mainly from `splatax._src.pallas` and `splatax._src.cute`: these two packages hold about 67.8% of all statements, and their kernels run only on a GPU. Every [GitHub Actions CI](https://github.com/imgengineer/splatax/actions/workflows/ci.yml) run writes the coverage of the CPU test subset to the job summary and uploads `coverage.xml` and an HTML report as an artifact.
 
 ## Documentation, Contributing & License
 

@@ -49,7 +49,8 @@ Training Step (1280×720)
 One call of :func:`splatax.train.train_step` (projection, spherical harmonics, AccuTile intersection
 and radix sort, forward and backward rasterization, fused L1+SSIM loss, fused update of all six
 parameters including the backward pass of the spherical harmonics, and the statistics of the
-strategy) with ``tile_size=16`` and ``use_bucketing=True``:
+strategy) with ``tile_size=16`` and ``use_bucketing=True``. The script times ten consecutive steps,
+because one in ten applies the updates of the higher spherical harmonics:
 
 .. code-block:: bash
 

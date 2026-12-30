@@ -30,7 +30,7 @@
 训练步（1280×720）
 ------------------
 
-一次 :func:`splatax.train.train_step` 调用（投影、球谐函数、AccuTile 相交与基数排序、前向与反向光栅化、融合 L1+SSIM 损失、六个参数的融合更新及其中的球谐函数反向传播、策略的统计量），``tile_size=16``、``use_bucketing=True``：
+一次 :func:`splatax.train.train_step` 调用（投影、球谐函数、AccuTile 相交与基数排序、前向与反向光栅化、融合 L1+SSIM 损失、六个参数的融合更新及其中的球谐函数反向传播、策略的统计量），``tile_size=16``、``use_bucketing=True``。脚本计时连续十步，因为每十步才应用一次高阶球谐的更新：
 
 .. code-block:: bash
 

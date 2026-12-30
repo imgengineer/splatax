@@ -56,7 +56,7 @@ Statement and branch coverage (combined per ``coverage.py``) is measured with ``
    XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests -q --cov=splatax --cov-branch
    JAX_PLATFORMS=cpu uv run pytest tests -m "not gpu and not cute" -q --cov=splatax --cov-branch
 
-For ``v0.2.0``, the full test suite (1193 tests: 1186 passed, 7 skipped) passes on an RTX 5090 with
+For ``v0.2.1``, the full test suite (1195 tests: 1188 passed, 7 skipped) passes on an RTX 5090 with
 **94.14%** combined coverage (95.69% statements, 85.02% branches). The CPU test subset
 (530 passed, 19 skipped automatically, mostly GPU-only regression tests) reaches **31.39%** combined
 coverage (31.37% statements, 31.49% branches); the difference comes mainly from ``splatax._src.pallas`` and ``splatax._src.cute``
