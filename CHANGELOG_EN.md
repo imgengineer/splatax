@@ -13,6 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Documentation & Benchmarks
 - The evaluation page, the READMEs, and the front page of the documentation show the 70 runs of `v0.2.1` on Mip-NeRF 360. On the same idle RTX 5090, they take 44 min instead of 81 min with `v0.1.8` and 449 min with `gsplat 1.6.0`. The peak memory of each configuration is 37 to 56 % lower than with `v0.1.8`. The microbenchmarks and the comparison of the inference renderers are still those of `v0.1.7` and `v0.1.8`.
+- The render times of validation views on the evaluation page and in the READMEs are those of this version: 0.82 instead of 0.95 ms on average with the default 3DGS settings (`gsplat 1.6.0`: 6.52 ms), and 0.71–0.81 instead of 0.91–1.01 ms with 2DGS. The training programs are the same as in `v0.2.1`, so the training times, the memory, and the quality are still those of the 70 runs.
 
 ## [0.2.1] - 2026-12-29
 
