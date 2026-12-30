@@ -17,6 +17,7 @@ from jax import Array
 
 from .._src.compilation import CONCURRENT, jit
 from .._src.numerics import (
+    NO_AUTOTUNING,
     REPRODUCIBLE,
     _f32_to_bf16_sr,
     _f32_to_f16_sr,
@@ -146,11 +147,11 @@ class StepOutput(NamedTuple):
 @functools.lru_cache(maxsize=32)
 def compiled_step(spec: StepSpec) -> Callable[[StepState, Batch, StepInputs], StepOutput]:
     """The step for ``spec``, which JAX compiles at the first call or in ``compile_soon``."""
-    options: dict[str, Any] = dict(REPRODUCIBLE) if spec.render.deterministic else {}
+    options: dict[str, Any] = dict(REPRODUCIBLE if spec.render.deterministic else NO_AUTOTUNING)
     if spec.copies_images:
         options |= CONCURRENT  # The copy runs next to other kernels.
     step = functools.partial(_compiled_step, spec)
-    return jit(step, donate_argnums=(0,), compiler_options=options or None)
+    return jit(step, donate_argnums=(0,), compiler_options=options)
 
 
 def _compiled_step(
