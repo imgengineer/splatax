@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- **JAX 0.12.2**: the requirement is now `jax[cuda13]>=0.12.2,<0.12.3`. `flax 0.12.12`, the latest release, cannot be imported with it, so a fixed commit of the main branch of flax (`0cd5f1f`) is installed instead, which needs `git`. The total time of the kernels in a training step, the peak memory, and the compile times show no measurable difference from JAX 0.12.1.
+
 ## [0.2.2] - 2026-12-30
 
 ### Performance

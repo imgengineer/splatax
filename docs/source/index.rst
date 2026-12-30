@@ -36,7 +36,7 @@ splatax
 安装
 ----
 
-*splatax* 需要 **Python >= 3.12**。在配置 CUDA 13 的 Linux 环境中，使用 `uv <https://docs.astral.sh/uv/>`_ 会自动安装 ``jax[cuda13]>=0.12.1,<0.12.2``、``flax>=0.12.12``、``grain>=0.2.19`` 与 ``orbax-checkpoint>=0.12.12``。CUDA 13 需要 580 或更新版本的 NVIDIA 驱动；GPU 测试与评测均在 RTX 5090 上进行。
+*splatax* 需要 **Python >= 3.12**。在配置 CUDA 13 的 Linux 环境中，使用 `uv <https://docs.astral.sh/uv/>`_ 会自动安装 ``jax[cuda13]>=0.12.2,<0.12.3``、flax 主分支的一个固定提交、``grain>=0.2.19`` 与 ``orbax-checkpoint>=0.12.12``。CUDA 13 需要 580 或更新版本的 NVIDIA 驱动；GPU 测试与评测均在 RTX 5090 上进行。
 
 CuTe DSL 后端是可选的，由 ``cute`` 附加依赖安装 ``nvidia-cutlass-dsl[cu13]>=4.9.0``\ （NVIDIA 专有许可）。早于 ``sm_90`` 的 GPU 以及 ``SPLATAX_BACKEND=cute`` 需要它。
 
@@ -70,10 +70,10 @@ CuTe DSL 后端是可选的，由 ``cute`` 附加依赖安装 ``nvidia-cutlass-d
 
    .. code-block:: bash
 
-      pip install chex flax grain "jax>=0.12.1,<0.12.2" optax orbax-checkpoint pillow plyfile scipy viser
+      pip install chex "flax @ git+https://github.com/google/flax@0cd5f1fae8df4b72833ecb2d3d8ab966ac62a811" grain "jax>=0.12.2,<0.12.3" optax orbax-checkpoint pillow plyfile scipy viser
       pip install --no-deps -e .
 
-   **JAX 版本**：暂不支持 JAX 0.12.2。目前最新的 ``flax 0.12.12`` 在 JAX 0.12.2 下无法导入。
+   **flax 版本**：最新的发布版 ``flax 0.12.12`` 在 JAX 0.12.2 下无法导入，因此安装 flax 主分支上已经修正的一个提交。安装时需要 ``git``。
 
 快速上手
 --------
