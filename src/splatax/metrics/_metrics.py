@@ -21,7 +21,6 @@ import functools
 import math
 import os
 import warnings
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -78,22 +77,9 @@ class _LPIPSStage(struct.PyTreeNode):
     lin_weight: Array | np.ndarray  # [C_out]
 
 
-def _compiled_outside_jit(fn: Callable[..., Array], **jit_options: Any) -> Callable[..., Array]:
-    """``fn(image, ...)``, which compiles itself when it is called outside of ``jax.jit``.
-
-    XLA would try several algorithms for each convolution, which takes seconds and up to 1 GB of
-    memory. The option against it is only allowed for the outermost ``jax.jit``.
-    """
-    compiled = jax.jit(fn, compiler_options=NO_AUTOTUNING, **jit_options)
-
-    @functools.wraps(fn)
-    def call(image: Array, *args: Any) -> Array:
-        # Inside of jax.jit, this is a tracer even for a constant. Under differentiation alone, it
-        # is the value.
-        is_inside_jit = isinstance(jax.lax.stop_gradient(image), jax.core.Tracer)
-        return (fn if is_inside_jit else compiled)(image, *args)
-
-    return call
+# XLA would otherwise try several algorithms for each convolution, which takes seconds and up to 1 GB
+# of memory. Inside of another jax.jit, that one's options count.
+_jit = functools.partial(jax.jit, compiler_options=NO_AUTOTUNING)
 
 
 @jax.jit
@@ -156,7 +142,7 @@ def ssim(
     return _mean_ssim(p, t, window_size)
 
 
-@functools.partial(_compiled_outside_jit, static_argnums=2)
+@functools.partial(_jit, static_argnums=2)
 def _mean_ssim(p: Array, t: Array, window_size: int) -> Array:
     pad = window_size // 2
     widths = ((0, 0), (pad, pad), (pad, pad), (0, 0))
@@ -489,7 +475,7 @@ def _conv2d_relu_nchw(x: Array, op: _ConvOp) -> Array:
     )
 
 
-@_compiled_outside_jit
+@_jit
 def _lpips_forward(
     pred_nchw: Array,
     target_nchw: Array,

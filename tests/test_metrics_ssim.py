@@ -46,7 +46,7 @@ def test_ssim_rejects_images_too_small_for_reflection_padding() -> None:
 @pytest.mark.parametrize("name", ["psnr", "ssim", "lpips"])
 @jax.default_matmul_precision("highest")
 def test_metrics_inside_and_outside_of_jit(name: str) -> None:
-    """Outside of ``jax.jit``, SSIM and LPIPS compile themselves with an option it does not nest."""
+    """SSIM and LPIPS compile themselves with an option that another ``jax.jit`` ignores."""
     metric = {"psnr": psnr, "ssim": ssim, "lpips": LPIPS(backend="gabor")}[name]
     a, b = (jnp.asarray(_pattern(29, 41, 3, phase)) for phase in (0.0, 0.4))
     value, grad = jax.value_and_grad(metric)(a, b)
