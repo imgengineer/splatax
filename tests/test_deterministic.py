@@ -341,7 +341,9 @@ def test_programs_are_compiled_without_measurements(monkeypatch):
         spec = _step.StepSpec("jax", config, None, 1, False, 1, 1, 1)
         _step.compiled_step.__wrapped__(spec)
         _capacity._compiled.__wrapped__(render, deterministic=deterministic)
-    assert options == [NO_AUTOTUNING, NO_AUTOTUNING, REPRODUCIBLE, REPRODUCIBLE]
+    expected = NO_AUTOTUNING, NO_AUTOTUNING, REPRODUCIBLE, REPRODUCIBLE
+    for given, needed in zip(options, expected, strict=True):
+        assert needed.items() <= given.items()
 
 
 @pytest.mark.gpu

@@ -14,7 +14,7 @@ from jax import Array
 from .._src.cameras import Cameras
 from ..gaussians import ActivatedGaussians, Gaussians
 from ..profile import capture_inputs
-from ._capacity import compile_render, render_compiled
+from ._capacity import compile_render, has_tracers, render_compiled
 from ._common import StepOptions, projection_carriers, sh_degree_of
 from ._config import RenderConfig, RenderOutput
 from ._gaussians_2d import render_2d
@@ -191,9 +191,9 @@ def render(
     except on a GPU ``Cameras.Ks`` of ``"3dgs"`` and ``"2dgs"``.
     Outside ``jax.jit``, it runs a compiled function, which is kept for further calls with the
     same settings and shapes. The first call counts the (tile, Gaussian) pairs and reserves memory
-    for 1.5 times as many. A view that needs more is rendered again with more memory. Inside
-    ``jax.jit``, ``config.max_intersections`` has to be large enough; ``overflow`` of the result
-    tells.
+    for 1.5 times as many. A view that needs more is rendered again with more memory. As usual in
+    JAX, the function can return before the images are ready. Inside ``jax.jit``,
+    ``config.max_intersections`` has to be large enough; ``overflow`` of the result tells.
 
     Args:
         gaussians: :class:`~splatax.Gaussians`, or another pytree with the attributes ``means``,
@@ -222,9 +222,8 @@ def render(
         The rendered images.
     """
     x = _Inputs(gaussians, cameras, colors, extras, covariances, background, means2d_perturbation)
-    # Inside jax.jit, there is no way to tell.
-    is_differentiated = any(isinstance(a, jax.core.Tracer) for a in jax.tree.leaves(x))
-    return render_compiled(_render, x, config, is_differentiated)
+    # Inside jax.jit, there is no way to tell whether it is differentiated.
+    return render_compiled(_render, x, config, has_tracers(x))
 
 
 def render_view(gaussians: Gaussians, cameras: Cameras, config: RenderConfig) -> RenderOutput:

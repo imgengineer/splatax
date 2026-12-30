@@ -27,7 +27,7 @@
 连续移动的相机
 --------------
 
-与 :ref:`splatax.render <jit-contract>` 一样，``inference.render`` 会等待每张图像算完，以确认没有缺少（瓦片，高斯）相交对。如果希望移动相机的各帧在设备上连续排队执行，可以用 ``RenderConfig.max_intersections`` 固定显存，再一次检查若干帧：
+与 :ref:`splatax.render <jit-contract>` 一样，``inference.render`` 会确认每张图像没有缺少（瓦片，高斯）相交对。使用 Pallas 后端时，它只等到相交对数完，因此移动相机的各帧会在设备上首尾相接。CuTe 后端会等待每张图像算完。如果希望那里的各帧也连续排队执行，可以用 ``RenderConfig.max_intersections`` 固定显存，再一次检查若干帧：
 
 .. code-block:: python
 

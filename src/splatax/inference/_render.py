@@ -260,10 +260,10 @@ def render(
     """Render packed Gaussians as fast as possible, without gradients.
 
     Outside ``jax.jit``, it runs a compiled function, which is kept for further calls with the
-    same settings and shapes. It then waits for each image to check that no (tile, Gaussian) pair
-    was dropped, and repeats the call with more memory if necessary. With
-    ``config.max_intersections`` it returns at once, and ``overflow`` of the result tells whether
-    the image is complete.
+    same settings and shapes. It waits until the (tile, Gaussian) pairs are counted, with the CuTe
+    backend until the image is ready, and repeats the call with more memory if some were dropped.
+    With ``config.max_intersections`` it returns at once, and ``overflow`` of the result tells
+    whether the image is complete.
 
     Args:
         gaussians: Result of :func:`~splatax.inference.pack`.

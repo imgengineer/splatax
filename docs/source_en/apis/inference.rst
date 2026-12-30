@@ -32,10 +32,11 @@ in registers. The design follows
 Moving Cameras
 --------------
 
-As :ref:`explained for splatax.render <jit-contract>`, ``inference.render`` waits for each image to
-check that no (tile, Gaussian) pair is missing. When the frames of a moving camera shall overlap on
-the device, fix the memory with ``RenderConfig.max_intersections``, and check several frames at
-once:
+As :ref:`explained for splatax.render <jit-contract>`, ``inference.render`` checks that no
+(tile, Gaussian) pair of an image is missing. With the Pallas backend, it waits only until the pairs
+are counted, so the frames of a moving camera overlap on the device. The CuTe backend waits for each
+image. For frames that overlap there as well, fix the memory with ``RenderConfig.max_intersections``,
+and check several frames at once:
 
 .. code-block:: python
 

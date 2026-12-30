@@ -14,6 +14,7 @@ from jax import Array
 from ..backend import use_cute, use_pallas
 from ..kernel_utils import _check_isects, _isect_end_offsets
 from ..lidar import SpinningLidar
+from ..pair_report import report_pairs
 from ..pure_jax.isect import (
     _isect_offset_encode,
     _isect_tiles,
@@ -154,6 +155,9 @@ def intersect_tiles(
         comp = None
         if _return_compact_vis:
             *res, comp = res
+        if _return_overflow:
+            *lists, stored, required = res
+            res = (*lists, report_pairs(stored, required), required)
         out = (*res, res[4] > res[3]) if _return_overflow else tuple(res)
         return (*out, comp) if _return_compact_vis else out
     if use_cute(depths.dtype):

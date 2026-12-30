@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import jax
 import jax.numpy as jnp
@@ -18,6 +19,8 @@ import pytest
 
 from _pallas_helpers import _backend_env
 from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, render
+from splatax._src.ops import intersection
+from splatax._src.pair_report import PairReports
 from splatax.nn import correct_poses
 from splatax.rendering._render import render_view
 
@@ -391,6 +394,51 @@ def test_views_that_the_projection_kernel_cannot_shade(backend_name, kind):
         rgb, expected = (render(g, cameras).rgb for g in (gaussians, activated))
     assert float(expected.max()) > 0.5
     np.testing.assert_allclose(rgb, expected, atol=1e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+@pytest.mark.parametrize("kind", ["3dgs", "surfels", "activated", "3dgut", "none", "silent"])
+def test_kernel_reports_the_pairs(monkeypatch, kind):
+    """``render`` learns the number of pairs from a kernel, or from the results without one."""
+    reports, wait = [], PairReports.wait
+
+    def recorded(*args):
+        reports.append(wait(*args))
+        return reports[-1]
+
+    monkeypatch.setattr(PairReports, "wait", recorded)
+    gaussians, cameras = _model(101)
+    if kind == "activated":
+        names = ("means", "quats", "scales", "opacities", "sh0", "shN")
+        gaussians = ActivatedGaussians(*(getattr(gaussians, name) for name in names))
+    elif kind == "none":
+        gaussians = jax.tree.map(lambda x: x[:0], gaussians)
+    elif kind == "silent":
+        monkeypatch.setattr(intersection, "report_pairs", lambda count, required: count)
+        cameras = cameras.replace(width=264)  # another program than that of "3dgs"
+    config = RenderConfig(method={"surfels": "2dgs", "3dgut": "3dgut"}.get(kind, "3dgs"))
+    with _backend_env("pallas"):
+        out = render(gaussians, cameras, config)
+    pairs = int(out.required_intersections)
+    assert reports == [None if kind == "silent" else pairs]
+    assert not out.overflow and (pairs > 0) == (kind != "none")
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+def test_threads_render_at_the_same_time():
+    gaussians, cameras = _model(20_011)
+    viewmats = jnp.asarray(cameras.viewmats)
+    views = [cameras.replace(viewmats=viewmats.at[0, 2, 3].set(2.4 + 0.2 * i)) for i in range(12)]
+    with _backend_env("pallas"):
+        expected = [render(gaussians, view) for view in views]
+        with ThreadPoolExecutor(4) as pool:
+            for _ in range(5):
+                outs = list(pool.map(lambda view: render(gaussians, view), views))
+    for out, reference in zip(outs, expected, strict=True):
+        assert out.required_intersections == reference.required_intersections
+        np.testing.assert_array_equal(out.rgb, reference.rgb)
 
 
 def test_views_that_need_more_memory_are_rendered_again(backend):

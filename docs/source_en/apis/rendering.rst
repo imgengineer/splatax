@@ -172,6 +172,11 @@ pairs and reserves memory for at least 1.5 times as many, so that similar views 
 function. A later view that needs more is rendered again with more memory, so no pairs are missing
 from the result.
 
+With the Pallas backend, the function waits only until the pairs are counted, not until the image is
+ready. The next view can then start while the GPU still renders this one. As with other functions of
+JAX, use ``jax.block_until_ready`` to measure the time of a view. The other backends wait for the
+image.
+
 Inside ``jax.jit``, the values are unknown, and ``RenderConfig.max_intersections`` fixes the memory
 in advance. ``None`` reserves 32 pairs for each Gaussian and camera, 64 with tiles of 4 or 8 pixels,
 but at least 8192 and at most the number of all possible pairs. Pairs beyond that are dropped, which
