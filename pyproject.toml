@@ -1,6 +1,6 @@
 [project]
 name = "splatax"
-version = "0.2.2"
+version = "0.2.3"
 description = "Differentiable Gaussian Splatting in JAX with Pallas Mosaic GPU and CuTe DSL kernels (2DGS, 3DGS, 3DGUT, 4DGS, LiDAR)"
 readme = "README_EN.md"
 license = "Apache-2.0"
