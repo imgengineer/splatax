@@ -28,6 +28,7 @@ from ._config import (
     random_seed,
 )
 from ._loss import loss_config
+from ._pending import UpdateNumbers
 from ._refine import refines_at
 from ._render import render_config
 from ._state import (
@@ -245,6 +246,15 @@ def step_arguments(
         record=state.pairs.record,
     )
     return arrays, batches, inputs
+
+
+def update_numbers(
+    config: TrainConfig, step: int, slot: int, numbers: StepNumbers, device: jax.Device
+) -> UpdateNumbers:
+    """What step ``step`` tells the later update of ``shN``."""
+    scalar = functools.partial(_scalar, dtype="int32", device=device)
+    degree = scalar(current_sh_degree(config, step))
+    return UpdateNumbers(scalar(slot), numbers.learning_rates, degree, numbers.rounding_seed)
 
 
 def _tile_keep_ratio(config: TrainConfig, step: int) -> float:

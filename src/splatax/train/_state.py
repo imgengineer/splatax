@@ -148,21 +148,12 @@ def up_to_date(state: TrainState, *, donate: bool = False) -> TrainState:
     if state.pending.num_steps == 0:
         return state
     params, exp_avgs, exp_avg_sqs = map(to_dict, (state.params, state.exp_avg, state.exp_avg_sq))
-    apply_updates(
-        state.pending,
-        state.config,
-        state.step,
-        params,
-        exp_avgs,
-        exp_avg_sqs,
-        state.shn_threshold,
-        donate=donate,
-    )
+    apply_updates(state.pending, params, exp_avgs, exp_avg_sqs, state.shn_threshold, donate=donate)
     return state.replace(
         params=from_dict(params),
         exp_avg=from_dict(exp_avgs),
         exp_avg_sq=from_dict(exp_avg_sqs),
-        pending=state.pending._replace(num_steps=0) if donate else PendingUpdates(),
+        pending=state.pending._replace(numbers=()) if donate else PendingUpdates(),
     )
 
 

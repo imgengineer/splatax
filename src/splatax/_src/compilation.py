@@ -11,6 +11,7 @@ import gc
 import inspect
 import io
 import os
+import sys
 import threading
 import time
 from collections import deque
@@ -37,18 +38,16 @@ _thread = threading.local()
 _jobs: dict[Hashable, Future[Any]] = {}
 #: Compilations of the programs that these jobs have traced
 _compilations: deque[Future[Any]] = deque(maxlen=64)
-#: For the threads of :func:`compile_soon`. Only one thread can run Python at a time, and each one
-#: that traces leaves less time for the training loop.
-_tracing = threading.Lock()
 #: Results of the last steps that the training loop has sent to the device
 _sent: deque[Array] = deque(maxlen=16)
-#: Number of threads that compile, and whether the garbage collector ran before.
-_compiling = [0, False]
-_compiling_lock = threading.Lock()
+#: Number of threads that trace, and the settings of the interpreter before: whether the garbage
+#: collector runs, and the time after which a thread gives way to the others
+_tracing: tuple[int, bool, float] = (0, True, 0.005)
+_tracing_lock = threading.Lock()
 
 
 def jit(function: Callable[..., Any] | None = None, **options: Any) -> Callable[..., Any]:
-    """``jax.jit``, but in the threads of :func:`compile_soon`, a call only compiles the function.
+    """``jax.jit``, but in the thread of :func:`compile_soon`, a call only compiles the function.
 
     It then takes ``jax.ShapeDtypeStruct`` instead of arrays and returns those of the results,
     without waiting for the compilation, so that a job can go on with the next function. A later
@@ -70,7 +69,7 @@ class _Jitted:
         self._out_sharding = options.get("out_shardings")
         #: Programs that some thread traces or compiles
         self._running: dict[Hashable, threading.Event] = {}
-        #: What the calls in the threads of :func:`compile_soon` have returned
+        #: What the calls in the thread of :func:`compile_soon` have returned
         self._results: dict[Hashable, Any] = {}
         self._was_called = False
 
@@ -95,7 +94,7 @@ class _Jitted:
             if only_compiles:
                 return self._results[program]
             self._was_called = True
-            with _paused_collector():
+            with _settings_for_tracing():
                 return self._jitted(*args, **kwargs)
         finally:
             self._finish(program)
@@ -109,7 +108,7 @@ class _Jitted:
                     (device,) = x.sharding.device_set
                     sharding = jax.sharding.make_single_device_sharding(device)
                     break
-            with _tracing, _paused_collector():
+            with _settings_for_tracing():
                 lowered = self._jitted.lower(*args, **kwargs)
             self._results[program] = results = jax.tree.map(
                 lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sharding),
@@ -129,24 +128,31 @@ class _Jitted:
 
 
 @contextlib.contextmanager
-def _paused_collector() -> Iterator[None]:
-    """Without the garbage collector of Python.
+def _settings_for_tracing() -> Iterator[None]:
+    """Without the garbage collector of Python, and with short turns of the threads.
 
     Tracing makes so many objects that the collector would look at all those of the process several
-    times. This takes about 0.1 s each time, in which no other thread can go on.
+    times. This takes about 0.1 s each time, in which no other thread can go on. And every time that
+    another thread has released the lock of the interpreter, for example to read a file or to copy an
+    array, it would wait 5 ms to get it back. A training would start one second later.
     """
-    with _compiling_lock:
-        if _compiling[0] == 0:
-            _compiling[1] = gc.isenabled()
+    global _tracing
+    with _tracing_lock:
+        if _tracing[0] == 0:
+            _tracing = 0, gc.isenabled(), sys.getswitchinterval()
             gc.disable()
-        _compiling[0] += 1
+            sys.setswitchinterval(1e-4)
+        num, collects, interval = _tracing
+        _tracing = num + 1, collects, interval
     try:
         yield
     finally:
-        with _compiling_lock:
-            _compiling[0] -= 1
-            if _compiling[0] == 0 and _compiling[1]:
-                gc.enable()
+        with _tracing_lock:
+            _tracing = _tracing[0] - 1, collects, interval
+            if _tracing[0] == 0:
+                sys.setswitchinterval(interval)
+                if collects:
+                    gc.enable()
 
 
 def step_sent(result: Array) -> None:
@@ -155,7 +161,7 @@ def step_sent(result: Array) -> None:
 
 
 def let_loop_go_on() -> None:
-    """In the threads of :func:`compile_soon`, wait until the device has 16 steps to do.
+    """In the thread of :func:`compile_soon`, wait until the device has 16 steps to do.
 
     Calls into JAX release the lock of the interpreter, some 30 times in each step of the training
     loop. A thread that traces then keeps it for up to 5 ms, longer than the device takes for several
@@ -172,7 +178,7 @@ def let_loop_go_on() -> None:
 
 def compile_in_threads(jitted: Any, *args: Any) -> None:
     """Compile a function of :func:`jit` faster than its first call with these arguments would."""
-    with _paused_collector():
+    with _settings_for_tracing():
         lowered = jitted._jitted.lower(*args)
     _compiled(lowered)
 
@@ -250,6 +256,7 @@ def _compilers() -> ThreadPoolExecutor:
 def compile_soon(key: Hashable, function: Callable[..., Any], *args: Any) -> None:
     """Call ``function`` in another thread, where the functions of :func:`jit` only compile.
 
+    It traces one function after the other, so the programs that are needed first should come first.
     Only the first call for each ``key`` does something. An error has no effect: it occurs again
     when the program is needed.
     """
@@ -264,7 +271,8 @@ def _executor() -> ThreadPoolExecutor:
     def start() -> None:
         _thread.only_compiles = True
 
-    return ThreadPoolExecutor(2, "splatax-compile", start)
+    # Only one thread can run Python at a time, and others leave less time for the training loop.
+    return ThreadPoolExecutor(1, "splatax-compile", start)
 
 
 def shapes(tree: Any, num_rows: int | None = None) -> Any:

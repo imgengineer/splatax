@@ -18,7 +18,13 @@ from ..gaussians import Gaussians
 from ._batch import Batch, num_cameras, prepared
 from ._config import TrainConfig, downsampling, num_images
 from ._eval import compile_evaluation
-from ._inputs import compile_numbers, numbers_shapes, step_arguments, step_spec
+from ._inputs import (
+    compile_numbers,
+    numbers_shapes,
+    step_arguments,
+    step_spec,
+    update_numbers,
+)
 from ._pairs import expected_size, pair_limits
 from ._pending import PendingUpdates, empty_updates
 from ._refine import Arrays, compile_refinement, refines_at
@@ -94,7 +100,7 @@ def compile_first_steps(
         # Apart from the number of rows, any state has the right shapes.
         state = create_state(
             Gaussians.from_points(point, point, sh_degree=config.sh_degree),
-            dataclasses.replace(config, bucket_min_size=1),
+            dataclasses.replace(config, use_bucketing=False),
             scene_scale=scene_scale,
             num_views=num_views,
             num_cameras=num_cameras,
@@ -102,8 +108,8 @@ def compile_first_steps(
     state = _shapes_at(state, 0, first_capacity(config, n, 0, device))
     stats = state.stats.replace(num_initial=n)
     state = state.replace(config=config, num_gaussians=n, stats=stats)
-    compile_ahead(state, phases[0])
     compile_soon(("numbers", config), compile_numbers, config, device)
+    compile_ahead(state, phases[0])
     compile_phases(state, phases)
 
 
@@ -153,13 +159,22 @@ def compile_ahead(state: TrainState, batch: Batch | Sequence[Batch]) -> None:
 
 def compile_evaluations(state: TrainState, frames: Sequence[Frame], steps: Sequence[int]) -> None:
     """Compile what an evaluation with ``frames`` after one of ``steps`` in the next 1,000 needs."""
-    step, means = int(state.step), state.params.means
+    config, step, means = state.config, int(state.step), state.params.means
     if step % 100 != 0 or not frames or not any(step < s <= step + _NUM_STEPS for s in steps):
         return
-    if state.pairs.required > 0 and _looks_ahead(state.config, array_device(means)):
+    # `required` is about the last 100 steps, and tells nothing about larger images than theirs.
+    before = max(step - 100, 0)
+    required = state.pairs.required // num_images(config, before)
+    if (
+        required > 0
+        and downsampling(config, before) == 1
+        and _looks_ahead(config, array_device(means))
+    ):
         # The other images usually have the same size.
-        key = ("evaluation", state.config, means.shape[0])
-        compile_soon(key, compile_evaluation, _shapes_at(state, step, means.shape[0]), frames[0])
+        later = _shapes_at(state, step, means.shape[0])
+        compile_soon(
+            ("evaluation", config, means.shape[0]), compile_evaluation, later, frames[0], required
+        )
 
 
 def _compile_step_soon(
@@ -206,11 +221,11 @@ def _compile_step(state: TrainState, batches: tuple[Batch, ...], spec: StepSpec)
 
 
 def _compile_updates(state: TrainState, num_cameras: int) -> None:
-    device, capacity = array_device(state.params.means), state.params.means.shape[0]
-    pending = empty_updates(state.config, capacity, num_cameras, device)
-    num_steps = pending.slots[0]
-    state = state.replace(step=num_steps, pending=pending._replace(num_steps=num_steps))
-    up_to_date(state, donate=True)
+    config, device = state.config, array_device(state.params.means)
+    pending = empty_updates(config, state.params.means.shape[0], num_cameras, device)
+    numbers = update_numbers(config, 0, 0, numbers_shapes(config, device), device)
+    pending = pending._replace(numbers=(numbers,) * pending.slots[0])
+    up_to_date(state.replace(pending=pending), donate=True)
 
 
 def _compile_refinements(state: TrainState, capacity: int) -> None:

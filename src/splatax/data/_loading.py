@@ -9,6 +9,7 @@ import contextlib
 import ctypes
 import ctypes.util
 import functools
+import itertools
 import math
 import struct
 from collections.abc import Iterable, Iterator, Sequence
@@ -290,20 +291,7 @@ class ColmapCamera:
 
     def to_cameras(self) -> Cameras:
         """:class:`~splatax.Cameras` with this camera only, ``C = 1``."""
-
-        def batch(x: np.ndarray) -> Array:
-            return jnp.asarray(x[None], dtype=jnp.float32)
-
-        radial, tangential = self.radial_coeffs, self.tangential_coeffs
-        return Cameras(
-            viewmats=batch(self.world_to_camera),
-            Ks=batch(self.K),
-            width=self.width,
-            height=self.height,
-            model=self.camera_model,
-            radial_coeffs=None if radial is None else batch(radial),
-            tangential_coeffs=None if tangential is None else batch(tangential),
-        )
+        return cameras_on_device([self])[0]
 
     def replace(self, **kwargs) -> ColmapCamera:
         """Return a copy with the given fields replaced, as with :func:`dataclasses.replace`."""
@@ -312,6 +300,34 @@ class ColmapCamera:
 
 #: Alias of :class:`ColmapCamera`.
 Camera = ColmapCamera
+
+
+def cameras_on_device(cameras: Iterable[Camera]) -> list[Cameras]:
+    """``to_cameras`` of all ``cameras``, with one transfer, which takes much less time.
+
+    Images of the same camera share the array of its intrinsics.
+    """
+
+    def batch(x: np.ndarray | None) -> Any:
+        return None if x is None else np.asarray(x[None], dtype=np.float32)
+
+    on_host = [
+        Cameras(
+            viewmats=batch(x.world_to_camera),
+            Ks=batch(x.K),
+            width=x.width,
+            height=x.height,
+            model=x.camera_model,
+            radial_coeffs=batch(x.radial_coeffs),
+            tangential_coeffs=batch(x.tangential_coeffs),
+        )
+        for x in cameras
+    ]
+    leaves, structure = jax.tree.flatten(on_host)
+    keys = [(x.shape, x.tobytes()) for x in leaves]
+    unique = dict(zip(keys, leaves, strict=True))
+    arrays = dict(zip(unique, jax.device_put(list(unique.values())), strict=True))
+    return jax.tree.unflatten(structure, [arrays[key] for key in keys])
 
 
 @dataclass(frozen=True)
@@ -733,11 +749,11 @@ def training_images(
             return images if pinned is None else jax.device_put(images, pinned)
 
         pool = ThreadPoolExecutor(_NUM_THREADS * max(num_workers, 1), "splatax-images")
+        indices = _indices(sampler, num_images, pool)
         # After the rest of a pass, the next one uses every frame.
-        num_first = min(num_images, -start_step % len(frames) + len(frames))
-        first = dict.fromkeys(sampler[i].record_key for i in range(num_first))
-        loaded = {index: pool.submit(load, index) for index in first}
-        order = ((sampler[i].record_key, factor) for i, factor in enumerate(factors))
+        first = list(itertools.islice(indices, -start_step % len(frames) + len(frames)))
+        loaded = {index: pool.submit(load, index) for index in dict.fromkeys(first)}
+        order = zip(itertools.chain(first, indices), factors, strict=True)
         try:
             yield _copied_early(
                 ((index, loaded[index].result()[factor]) for index, factor in order), sharding
@@ -764,6 +780,21 @@ def training_images(
         )
     finally:
         close_dataloader_iterator(loader)
+
+
+def _indices(sampler: Any, num: int, pool: ThreadPoolExecutor) -> Iterator[int]:
+    """The indices of the first ``num`` images of ``sampler``, which ``pool`` computes in advance.
+
+    Each takes 0.1 ms for a few hundred images, and waits for the lock of the interpreter then.
+    """
+
+    def part(start: int) -> list[int]:
+        return [sampler[i].record_key for i in range(start, min(start + 256, num))]
+
+    ahead = pool.submit(part, 0)
+    for start in range(256, num + 256, 256):
+        current, ahead = ahead, pool.submit(part, start)
+        yield from current.result()
 
 
 def _downsampled(image: np.ndarray, factor: int) -> np.ndarray:

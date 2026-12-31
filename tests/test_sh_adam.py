@@ -34,6 +34,7 @@ from splatax.train import (
     save_checkpoint,
     train_step,
 )
+from splatax.train._inputs import step_numbers, update_numbers
 
 _BACKENDS = [
     pytest.param("pallas", marks=pytest.mark.pallas),
@@ -211,7 +212,12 @@ def _state_with_waiting_updates(gaussians: Gaussians, config: TrainConfig) -> Tr
     state = create_state(gaussians, config)
     args, is_visible = _inputs("float32", state.params.means.shape[0], config.shN_update_every, 2)
     assert not np.any(is_visible[:, state.num_gaussians :])
-    pending = PendingUpdates(3, args["color_grads"], args["visible"], args["offsets"])
+    device = jax.devices()[0]
+    numbers = [
+        update_numbers(config, step, slot, step_numbers(config, 1.0, step, device), device)
+        for slot, step in enumerate((4, 5, 6))
+    ]
+    pending = PendingUpdates(tuple(numbers), args["color_grads"], args["visible"], args["offsets"])
     return state.replace(step=7, pending=pending)
 
 

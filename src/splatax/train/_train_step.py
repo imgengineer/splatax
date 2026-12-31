@@ -17,7 +17,7 @@ from ..densify._ops_common import KeySequence
 from ._ahead import compile_ahead, planned_capacity
 from ._batch import Batch, prepared
 from ._config import TrainConfig, means_learning_rate
-from ._inputs import step_arguments, step_numbers, step_spec
+from ._inputs import step_arguments, step_numbers, step_spec, update_numbers
 from ._pairs import check_pairs, pair_limits
 from ._pending import PendingUpdates, apply_updates, empty_updates, num_merged_steps
 from ._refine import Arrays, refine, refines_at, shrink, sort, sorts_at, start_refinement
@@ -91,7 +91,8 @@ def train_step(state: TrainState, batch: Batch | Sequence[Batch]) -> tuple[Train
     stats = DefaultStats(new.grad2d, new.count, new.radii, state.stats.num_initial)
     arrays = Arrays(new.params, new.exp_avgs, new.exp_avg_sqs, dict(state.extras))
     if new.pending is not None:
-        pending = PendingUpdates(pending.num_steps + 1, *new.pending)
+        waits = update_numbers(config, step, pending.num_steps, numbers, device)
+        pending = PendingUpdates((*pending.numbers, waits), *new.pending)
     del new
     refines, ends_stats = refines_at(config, step), _ends_stats_at(config, step)
     keys = KeySequence(state.key if key is None else key)
@@ -100,9 +101,9 @@ def train_step(state: TrainState, batch: Batch | Sequence[Batch]) -> tuple[Train
         refines or ends_stats or sorts_at(config, step, arrays, n, state.sorted_at, refined=False)
     )
     if moves_rows or (step + 1) % num_merged == 0 or step + 1 == config.max_steps:
-        apply_updates(pending, config, step + 1, *arrays[:3], threshold, donate=True)
+        apply_updates(pending, *arrays[:3], threshold, donate=True)
         # A refinement needs memory for new arrays, so it should not find the old ones.
-        pending = PendingUpdates() if moves_rows else pending._replace(num_steps=0)
+        pending = PendingUpdates() if moves_rows else pending._replace(numbers=())
     num_before = n
     stats, n, sorted_at = refine(
         config,

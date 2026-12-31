@@ -43,7 +43,7 @@ from splatax.data import (
     resolve_cache_images,
     training_images,
 )
-from splatax.data._loading import _copied_early
+from splatax.data._loading import _copied_early, cameras_on_device
 from splatax.densify import DefaultStats, DefaultStrategy, MCMCStrategy, add_noise
 from splatax.metrics import LPIPS
 from splatax.nn import apply_ppisp
@@ -541,11 +541,36 @@ def test_training_images(tmp_path: Path):
         assert [index for index, _ in got] == order[start:]
         for (_, image), (_, want) in zip(got, expected[start:], strict=True):
             np.testing.assert_array_equal(image, want)
-    # A longer training starts with the same images.
-    assert [index for index, _ in loaded(steps=40)][:17] == order
+    # A longer training starts with the same images. Other threads compute parts of the order.
+    long = [index for index, _ in loaded(steps=600)]
+    assert long[:17] == order and long == [sampler[i].record_key for i in range(600)]
+    assert [index for index, _ in loaded(steps=600, start_step=300)] == long[300:]
     assert [index for index, _ in loaded(steps=9, shuffle=False)] == [*range(7), 0, 1]
     with pytest.raises(ValueError, match="non-empty"), training_images([], steps=1):
         pass
+
+
+def test_cameras_of_all_images_come_in_one_transfer():
+    """They are those of ``to_cameras``, and the images of a camera share its intrinsics."""
+    rng = np.random.default_rng(0)
+    distortion = np.array([0.1, -0.02, 0.0, 0.0])
+    cameras = [
+        ColmapCamera(rng.normal(size=(4, 4)), 50.0 + i % 2, 60.0, 8.0, 7.0, 16, 14)
+        for i in range(4)
+    ]
+    cameras.append(cameras[0].replace(camera_model="fisheye", radial_coeffs=distortion))
+    placed = cameras_on_device(iter(cameras))
+    for camera, x in zip(cameras, placed, strict=True):
+        assert (x.width, x.height, x.model) == (16, 14, camera.camera_model)
+        np.testing.assert_array_equal(x.viewmats, camera.viewmat[None].astype(np.float32))
+        np.testing.assert_array_equal(x.Ks, camera.K[None])
+        alone = camera.to_cameras()
+        assert jax.tree.structure(alone) == jax.tree.structure(x)
+        jax.tree.map(np.testing.assert_array_equal, alone, x)
+    np.testing.assert_array_equal(placed[4].radial_coeffs, distortion[None].astype(np.float32))
+    assert placed[0].Ks is placed[2].Ks is placed[4].Ks and placed[1].Ks is placed[3].Ks
+    assert placed[0].viewmats is not placed[2].viewmats
+    assert cameras_on_device([]) == []
 
 
 def test_memory_of_training_images(tmp_path: Path):

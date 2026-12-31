@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import functools
 import math
 from typing import Any, Literal, NamedTuple
 
@@ -17,10 +16,26 @@ from jax import Array
 from .._src.backend import use_cute, use_pallas
 from .._src.compilation import jit, zeros
 from .._src.ops.adam import merged_sh_adam
-from ._config import B1, B2, EPS, TrainConfig, current_sh_degree, learning_rates, random_seed
+from ._config import B1, B2, EPS, TrainConfig
 
 #: The kernels keep the factors of the gradients of all images in shared memory.
 _MAX_IMAGES = 32
+
+
+class UpdateNumbers(NamedTuple):
+    """What a step tells the later update of ``shN``. All of it is on the device already.
+
+    Attributes:
+        slot: Position of the step in the arrays of ``PendingUpdates``.
+        learning_rates: Learning rates of the parameters. That of ``shN`` is the last one.
+        sh_degree: Degree of the spherical harmonics.
+        rounding_seed: Seed of the stochastic rounding, or ``None`` for float32 parameters.
+    """
+
+    slot: Array
+    learning_rates: Array
+    sh_degree: Array
+    rounding_seed: Array | None
 
 
 class PendingUpdates(NamedTuple):
@@ -31,16 +46,22 @@ class PendingUpdates(NamedTuple):
     The arrays have room for ``K`` steps with ``C`` cameras.
 
     Attributes:
-        num_steps: Number of steps that they come from, which are the last ones.
+        numbers: Learning rates, degree of the spherical harmonics, and seed of each step that they
+            come from. These are the last steps.
         color_grads: Gradients of the colors, ``(K, C, N, 3)`` as bfloat16.
         visible: Bits of the Gaussians that each camera sees, ``(K, C, ceil(N / 32))`` as int32.
         offsets: Minus the camera positions, ``(K, C, 3)``.
     """
 
-    num_steps: int = 0
+    numbers: tuple[UpdateNumbers, ...] = ()
     color_grads: Array | None = None
     visible: Array | None = None
     offsets: Array | None = None
+
+    @property
+    def num_steps(self) -> int:
+        """Number of steps that the gradients come from."""
+        return len(self.numbers)
 
     @property
     def slots(self) -> tuple[int, int]:
@@ -61,13 +82,11 @@ def empty_updates(
     color_grads = (*slots, capacity, 3), jnp.bfloat16
     visible = (*slots, -(-capacity // 32)), jnp.int32
     offsets = (*slots, 3), jnp.float32
-    return PendingUpdates(0, *zeros(device, color_grads, visible, offsets))
+    return PendingUpdates((), *zeros(device, color_grads, visible, offsets))
 
 
 def apply_updates(
     pending: PendingUpdates,
-    config: TrainConfig,
-    step: int,
     params: dict[str, Array],
     exp_avgs: dict[str, Array],
     exp_avg_sqs: dict[str, Array],
@@ -75,17 +94,14 @@ def apply_updates(
     *,
     donate: bool,
 ) -> None:
-    """Replace ``shN`` and its moments by those after the updates that wait after ``step`` steps.
+    """Replace ``shN`` and its moments by those after the updates that wait.
 
     ``threshold`` is ``TrainState.shn_threshold``. With ``donate``, the new arrays take over the
     memory of the old ones.
     """
     if pending.num_steps == 0:
         return
-    num_steps, num_slots, sharding = pending.num_steps, pending.slots[0], params["means"].sharding
-    numbers = _numbers(config, step - num_steps, num_steps, num_slots, sharding)
-    # The next update then finds its numbers on the device, see `step_numbers`.
-    _numbers(config, step, num_slots, num_slots, sharding)
+    numbers, num_unused = pending.numbers, pending.slots[0] - pending.num_steps
     backend: Literal["pallas", "cute", "jax"] = "jax"
     if use_pallas(jnp.float32):
         backend = "pallas"
@@ -99,24 +115,11 @@ def apply_updates(
         pending.color_grads,
         pending.visible,
         pending.offsets,
-        *numbers,
+        (*numbers, *numbers[-1:] * num_unused),
         np.float32(threshold) if threshold >= 0.0 else None,
     )
     for group, x in zip(groups, updated, strict=True):
         group["shN"] = x
-
-
-@functools.lru_cache(maxsize=16)
-def _numbers(
-    config: TrainConfig, start: int, num_steps: int, num_slots: int, sharding: jax.sharding.Sharding
-) -> tuple[Array, Array, Array, Array]:
-    """Degrees and learning rates of the steps from ``start`` on, their number, and a seed."""
-    steps = [max(s, 0) for s in range(start, start + num_steps)]
-    degrees, rates = np.zeros(num_slots, dtype=np.int32), np.zeros(num_slots, dtype=np.float32)
-    degrees[:num_steps] = [current_sh_degree(config, s) for s in steps]
-    rates[:num_steps] = [learning_rates(config, 0.0, s)[-1] for s in steps]
-    seed = random_seed(config, steps[-1], 0x9E3779B9)
-    return jax.device_put((degrees, rates, np.int32(num_steps), seed), sharding)
 
 
 def _update(
@@ -124,8 +127,12 @@ def _update(
     old: tuple[Array, Array, Array],
     means: Array,
     color_grads: Array,
-    *args: Any,
+    visible: Array,
+    offsets: Array,
+    numbers: tuple[UpdateNumbers, ...],
+    threshold: Array | None,
 ) -> tuple[Array, Array, Array]:
+    """``numbers`` repeats the last one for unused slots."""
     update: Any = merged_sh_adam
     if math.prod(color_grads.shape[:2]) > _MAX_IMAGES:
         backend = "jax"
@@ -133,7 +140,22 @@ def _update(
         from .._src.pallas._sh_adam import merged_sh_adam_pallas as update
     elif backend == "cute":
         from .._src.cute._sh_adam import merged_sh_adam_cute as update
-    return update(*old, means, color_grads, *args, b1=B1, b2=B2, eps=EPS)
+    last = numbers[-1]
+    return update(
+        *old,
+        means,
+        color_grads,
+        visible,
+        offsets,
+        degrees=jnp.stack([x.sh_degree for x in numbers]),
+        rates=jnp.stack([x.learning_rates[-1] for x in numbers]),
+        count=last.slot + 1,
+        rounding_seed=jnp.int32(0) if last.rounding_seed is None else last.rounding_seed,
+        threshold=threshold,
+        b1=B1,
+        b2=B2,
+        eps=EPS,
+    )
 
 
 _updated = jit(_update, static_argnames=("backend",))

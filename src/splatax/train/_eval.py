@@ -43,16 +43,16 @@ def _final_images(
     return images
 
 
-def compile_evaluation(state: TrainState, frame: Frame) -> None:
+def compile_evaluation(state: TrainState, frame: Frame, required: int) -> None:
     """Compile what :func:`evaluate` needs for images like ``frame``, in ``compile_soon``.
 
-    The arrays of ``state`` are ``jax.ShapeDtypeStruct``. ``PairBuffer.required`` tells how many
-    pairs the views of the training need.
+    The arrays of ``state`` are ``jax.ShapeDtypeStruct``. ``required`` is the number of pairs that
+    the views of the training need.
     """
     config, cameras = state.config, frame.camera.to_cameras()
     gaussians = jax.tree.map(lambda x: x.update(dtype=jnp.float32), state.params)
     settings = render_config(config, cameras, config.sh_degree)
-    out = compile_view(gaussians, cameras, settings, state.pairs.required)
+    out = compile_view(gaussians, cameras, settings, required)
     mask = None if frame.mask is None else shapes(jnp.asarray(frame.mask[..., None]))
     pred, target = _final_images(out.rgb, image_shape([frame]), mask, None)
     image_metrics(pred, target, lpips_shapes(config.lpips_net), config.eval_color_correct)

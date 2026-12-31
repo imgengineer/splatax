@@ -9,6 +9,7 @@ import dataclasses
 import functools
 import gc
 import re
+import sys
 import threading
 import time
 from collections import deque
@@ -34,7 +35,6 @@ from splatax.train import (
     TrainState,
     _ahead,
     _loop,
-    _pending,
     create_state,
     train_and_evaluate,
     train_step,
@@ -191,11 +191,15 @@ def test_programs_for_the_same_shapes_with_other_names():
 
 
 def test_programs_that_are_known_do_not_wait():
-    traced = []
+    """The other thread traces in the order of the jobs, and each program once."""
+    traced, tracing, finish = [], threading.Event(), threading.Event()
 
     @jit
     def function(x):
         traced.append(x.shape)
+        if x.shape == (4,):
+            tracing.set()
+            assert finish.wait(30)
         return x + 1
 
     def compiled(n):
@@ -203,14 +207,13 @@ def test_programs_that_are_known_do_not_wait():
         return next(reversed(compilation._jobs.values()))
 
     assert compiled(3).result().shape == (3,)
-    with compilation._tracing:  # as if another thread was tracing a large function
-        waiting = compiled(4)
-        while not function._running:
-            time.sleep(0.001)
-        assert compiled(3).result(30).shape == (3,)
-        np.testing.assert_array_equal(function(jnp.zeros(3, jnp.float32)), 1.0)
-        assert not waiting.done() and traced == [(3,)]
-    assert waiting.result().shape == (4,) and traced == [(3,), (4,)]
+    jobs = [compiled(n) for n in (4, 3, 5)]
+    assert tracing.wait(30)
+    np.testing.assert_array_equal(function(jnp.zeros(3, jnp.float32)), 1.0)
+    assert not any(job.done() for job in jobs) and traced == [(3,), (4,)]
+    finish.set()
+    assert [job.result(30).shape for job in jobs] == [(4,), (3,), (5,)]
+    assert traced == [(3,), (4,), (5,)]
     finish_compilations()
     assert not function._running
 
@@ -263,13 +266,14 @@ def test_errors_of_other_threads_occur_again():
         wrong(jnp.zeros(3))
 
 
-def test_the_garbage_collector_pauses_while_a_function_is_traced():
-    ran = []
+def test_settings_of_the_interpreter_while_a_function_is_traced():
+    """The garbage collector pauses, and the threads take short turns."""
+    ran, interval = [], sys.getswitchinterval()
 
     def compiled(fails=False):
         @jit
         def traced(x):
-            ran.append(gc.isenabled())
+            ran.append((gc.isenabled(), sys.getswitchinterval()))
             if fails:
                 raise ValueError("wrong shape")
             return x + 1
@@ -282,7 +286,8 @@ def test_the_garbage_collector_pauses_while_a_function_is_traced():
     next(reversed(compilation._jobs.values())).result()
     with pytest.raises(ValueError, match="wrong shape"):
         compiled(fails=True)(jnp.zeros(3))
-    assert ran == [False] * 3 and gc.isenabled()
+    assert ran == [(False, pytest.approx(1e-4))] * 3
+    assert gc.isenabled() and sys.getswitchinterval() == interval
     gc.disable()
     try:
         compiled()(jnp.zeros(3))
@@ -562,29 +567,55 @@ def test_steps_transfer_nothing_from_the_host(backend):
     config = TrainConfig(sh_degree=2, sh_degree_interval=1, strategy=strategy, max_steps=1_000)
     with _backend_env(backend):
         state = create_state(gaussians, config)
-        # After step 20, not every step reads the number of pairs. The updates of the higher
-        # harmonics wait for step 30, and the numbers of step 64 and later come in step 32.
+        # After step 20, not every step reads the number of pairs. The higher harmonics are updated
+        # after the steps 19 and 29, and the numbers of step 64 and later come in step 32.
         for _ in range(21):
             state, _ = train_step(state, batch)
         with jax.transfer_guard_host_to_device("disallow_explicit"):
-            for _ in range(8):
+            for _ in range(11):
                 state, metrics = train_step(state, batch)
-    assert state.step == 29 and np.isfinite(float(metrics.loss))
+    assert state.step == 32 and np.isfinite(float(metrics.loss))
 
 
-@pytest.mark.gpu
-@pytest.mark.pallas
-def test_numbers_of_merged_updates_come_one_update_early():
-    gaussians, batch = small_scene(120, sh_degree=2)
-    transfers = []
-    with _backend_env("pallas"):
-        state = create_state(gaussians, TrainConfig(sh_degree=2, shN_update_every=4))
-        for _ in range(3):
-            for _ in range(4):
-                state, _ = train_step(state, batch)
-            transfers.append(_pending._numbers.cache_info().misses)
-    # Each update finds its own numbers and only asks for the next ones.
-    assert np.diff(transfers).tolist() == [1, 1]
+def test_the_evaluation_is_compiled_for_images_of_its_size(monkeypatch):
+    """The number of pairs of smaller images, or of several images, tells nothing about it."""
+    jobs = []
+    monkeypatch.setattr(_ahead, "_PLATFORMS", ("cpu", "gpu"))
+    monkeypatch.setattr(_ahead, "compile_soon", lambda key, _, *args: jobs.append(args[-1]))
+    gaussians, _ = small_scene(100, sh_degree=0)
+    config = TrainConfig.fast(1000, sh_degree=0, strategy=FastStrategy(cap_max=1000))
+    state = create_state(gaussians, config)
+    state = state.replace(pairs=state.pairs._replace(required=1_000_003))
+    for step in (100, 600, 650):  # The images have their full size from step 600 on.
+        _ahead.compile_evaluations(state.replace(step=step), [object()], [1000])
+    assert not jobs
+    for step in (700, 900):  # These numbers belong to steps with 4 images, and with 2.
+        _ahead.compile_evaluations(state.replace(step=step), [object()], [1000])
+    assert jobs == [250_000, 500_001]
+    _ahead.compile_evaluations(state.replace(step=900), [object()], [900, 2000])
+    assert len(jobs) == 2
+
+
+def test_the_first_steps_are_compiled_without_memory_for_the_gaussians(monkeypatch):
+    """Only the shapes of the state matter, and its arrays can take most of the memory."""
+    sizes, states = [], []
+
+    def small_state(*args, **options):
+        state = create_state(*args, **options)
+        sizes.append(state.params.means.shape[0])
+        return state
+
+    monkeypatch.setattr(_ahead, "_PLATFORMS", ("cpu", "gpu"))
+    monkeypatch.setattr(_ahead, "create_state", small_state)
+    monkeypatch.setattr(_ahead, "compile_soon", lambda *args: None)
+    monkeypatch.setattr(_ahead, "compile_ahead", lambda state, batch: states.append(state))
+    config, batch = TrainConfig.fast(), small_scene(8)[1]
+    options = {"scene_scale": 1.0, "num_views": 3, "num_cameras": 1}
+    _ahead.compile_first_steps(config, 5000, {0: batch}, **options)
+    (state,) = states
+    capacity = first_capacity(config, 5000, 0, jax.devices()[0])
+    assert sizes == [1] and state.params.means.shape == (capacity, 3)
+    assert state.config == config and state.num_gaussians == state.stats.num_initial == 5000
 
 
 @pytest.mark.parametrize(

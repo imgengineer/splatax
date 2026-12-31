@@ -18,7 +18,7 @@ import numpy as np
 from jax import Array
 
 from .. import io
-from ..data._loading import Frame, image_shape, training_images
+from ..data._loading import Frame, cameras_on_device, image_shape, training_images
 from ..gaussians import Gaussians
 from ._ahead import Phases, compile_evaluations, compile_first_steps, compile_phases
 from ._batch import MIN_SIZE, Batch, downsample_mask
@@ -204,7 +204,8 @@ def _batches(
     ) as images:
         for num, factor in schedule[start:]:
             batches = [
-                makers[factor](i, jnp.asarray(image)) for i, image in itertools.islice(images, num)
+                makers[factor](i, image if isinstance(image, Array) else jnp.asarray(image))
+                for i, image in itertools.islice(images, num)
             ]
             yield batches[0] if num == 1 else batches
 
@@ -216,7 +217,7 @@ def _batch_maker(frames: list[Frame], config: TrainConfig, factor: int) -> _Batc
     """
     if factor > 1:
         frames = _downsampled_frames(frames, factor)
-    cameras = [f.camera.to_cameras() for f in frames]
+    cameras = cameras_on_device(f.camera for f in frames)
     ids: list[tuple[Array | None, Array | None]] = [(None, None)] * len(frames)
     if config.pose_opt or config.post_processing != "none":
         numbers = [np.array([[i], [f.camera_idx]], np.int32) for i, f in enumerate(frames)]
