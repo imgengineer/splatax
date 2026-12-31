@@ -83,7 +83,8 @@ def _proj_3dgs_bwd_pallas(
     needs_screen_grad: bool = False,
 ):
     # With ``adam = (moments, lrs, n_active, rounding_seed, b1, b2, eps)``, the kernel updates the
-    # quaternions, scales and means itself. ``moments`` are the first and second ones of each.
+    # quaternions, scales and means itself, with the sum of the gradients from all cameras.
+    # ``moments`` are the first and second ones of each.
     # ``grad_rows``, those of ``GaussianGradients``, then replace the four cotangents. With
     # ``needs_screen_grad``, the gradients of the 2D means take the place of their first two
     # numbers, and the rows are the last output.
@@ -111,7 +112,7 @@ def _proj_3dgs_bwd_pallas(
     fuse_adam = adam is not None
     moment_types: dict[str, Any] = {}
     has_rows = grad_rows is not None
-    row_size = 0 if grad_rows is None else grad_rows.size // bn_count
+    row_size = 0 if grad_rows is None else grad_rows.size // (bn_count * C)
     # The kernel with ``adam`` leaves the gradient of the opacities to the end of the step.
     fuse_comp_opa = bool(calc_comp and fuse_activations and has_cmp_grad and adam is None)
     if fuse_comp_opa:
@@ -119,7 +120,7 @@ def _proj_3dgs_bwd_pallas(
         out_specs.append(("gop", bn_count))
     opa_inputs = (opa_1d,) if fuse_comp_opa else ()
     if adam is not None:
-        assert B == 1 and single_cam and visible_only and fuse_activations
+        assert B == 1 and visible_only and fuse_activations
         assert not (compute_cam_grad or use_covars or is_ortho) and grad_rows is not None
         moments, lrs, n_active, rounding_seed, b1, b2, eps = adam
         names = ("mq", "vq", "ms", "vs", "mm", "vm")
@@ -319,12 +320,19 @@ def _proj_3dgs_bwd_pallas(
                 return [math_d.fma(x, p, arith.mulf(y, q)) for p, q in zip(a, b, strict=True)]
 
             # Keep only R (9) + fx, fy (2) hoisted; load t (3) & frustum limits (4) locally to stay <=64 regs.
-            u_cam = _load_cam_rot_f(bc_grid)
+            loops_cameras = fuse_adam and not single_cam
+            u_cam = None if loops_cameras else _load_cam_rot_f(bc_grid)
 
             cam_res_tys = [f32] * 12 if compute_cam_grad else []
             if_in = scf.IfOp(in_b, cam_res_tys, has_else=compute_cam_grad)
             with ir.InsertionPoint(if_in.then_block):
                 bc = bc_grid
+                per_camera = contextlib.ExitStack()
+                if loops_cameras:
+                    # Whether a camera has seen the Gaussian, and the sums of its gradients
+                    loop = scf.ForOp(c0_i32, arith.constant(i32, C), c1_i32, [c0_i1, *[c0_f] * 10])
+                    per_camera.enter_context(ir.InsertionPoint(loop.body))
+                    bc = loop.induction_variable
                 n_i32 = elem_i32
                 b_idx = arith.divui(bc, arith.constant(i32, C))
                 idx_i32 = arith.addi(arith.muli(bc, arith.constant(i32, N)), n_i32)
@@ -395,7 +403,8 @@ def _proj_3dgs_bwd_pallas(
                 # Return the ten gradients in registers to a common Adam epilogue, and with
                 # ``needs_screen_grad`` also that of the 2D mean.
                 act_tys = [f32] * (10 + 2 * needs_screen_grad) if fuse_adam else cam_res_tys
-                if_act = scf.IfOp(act, act_tys, has_else=(single_cam or compute_cam_grad))
+                has_else = single_cam or fuse_adam or compute_cam_grad
+                if_act = scf.IfOp(act, act_tys, has_else=has_else)
                 with ir.InsertionPoint(if_act.then_block):
                     camera = _load_cam_rot_f(bc) if u_cam is None else u_cam
                     R00, R01, R02, R10, R11, R12, R20, R21, R22, fx, fy = camera
@@ -647,7 +656,7 @@ def _proj_3dgs_bwd_pallas(
                         memref_d.store(vmx, gm_ir, [bn3])
                         memref_d.store(vmy, gm_ir, [arith.addi(bn3, c1_idx)])
                         memref_d.store(vmz, gm_ir, [arith.addi(bn3, c2_idx)])
-                    elif not single_cam:
+                    elif not fuse_adam:
                         bn3_i32 = arith.muli(bn_i32, arith.constant(i32, 3))
                         _emit_atomic_add_elem(gm_ir, bn3_i32, vmx, True)
                         _emit_atomic_add_elem(gm_ir, arith.addi(bn3_i32, c1_i32), vmy, True)
@@ -728,7 +737,7 @@ def _proj_3dgs_bwd_pallas(
                             memref_d.store(gsz, gs_ir, [arith.addi(bn3, c2_idx)])
                             bn4_i64 = arith.muli(arith.extsi(i64, bn_i32), arith.constant(i64, 4))
                             _ptx_st_global_v4_f32(gqw, gqx, gqy, gqz, gq_ir, bn4_i64)
-                        elif not single_cam:
+                        elif not fuse_adam:
                             bn3_i32 = arith.muli(bn_i32, arith.constant(i32, 3))
                             _emit_atomic_add_elem(gs_ir, bn3_i32, gsx, True)
                             _emit_atomic_add_elem(gs_ir, arith.addi(bn3_i32, c1_i32), gsy, True)
@@ -761,7 +770,7 @@ def _proj_3dgs_bwd_pallas(
                         scf.yield_([gqw, gqx, gqy, gqz, gsx, gsy, gsz, vmx, vmy, vmz, *screen])
                     else:
                         scf.yield_([])
-                if single_cam or compute_cam_grad:
+                if has_else:
                     with contextlib.ExitStack() as zero_stack:
                         zero_stack.enter_context(ir.InsertionPoint(if_act.else_block))
                         zero_stack.callback(scf.yield_, [c0_f] * len(act_tys))
@@ -802,6 +811,25 @@ def _proj_3dgs_bwd_pallas(
                                     arith.extsi(i64, bn_i32), arith.constant(i64, 4)
                                 )
                                 _ptx_st_global_v4_f32(c0_f, c0_f, c0_f, c0_f, gq_ir, bn4_i64)
+
+                def store_screen_grad() -> None:
+                    # Even if it is zero, because integers can have been in the rows.
+                    if_seen = scf.IfOp(vis)
+                    with ir.InsertionPoint(if_seen.then_block):
+                        at = arith.muli(idx_i, arith.constant(idx_ty, row_size))
+                        for i, x in enumerate(if_act.results[10:]):
+                            memref_d.store(x, rows_ir, [arith.addi(at, arith.constant(idx_ty, i))])
+                        scf.yield_([])
+
+                is_seen, gradients = vis, if_act.results[:10]
+                if loops_cameras:
+                    if needs_screen_grad:
+                        store_screen_grad()
+                    was_seen, *sums = loop.inner_iter_args
+                    sums = [arith.addf(a, b) for a, b in zip(sums, gradients, strict=True)]
+                    scf.yield_([arith.ori(was_seen, vis), *sums])
+                    per_camera.close()
+                    is_seen, *gradients = loop.results
                 if fuse_adam:
                     _mlir_update_gaussian(
                         {
@@ -809,25 +837,17 @@ def _proj_3dgs_bwd_pallas(
                             "scales": (s_ir, out_map["ms"], out_map["vs"]),
                             "means": (m_ir, out_map["mm"], out_map["vm"]),
                         },
-                        bn_i32,
-                        tuple(if_act.results[:10]),
-                        vis,
+                        elem_i32,
+                        tuple(gradients),
+                        is_seen,
                         lr_ir,
                         *(arith.constant(f32, x) for x in (b1, 1.0 - b1, b2, 1.0 - b2, eps)),
                         seed=seed,
                         # Every row before ``n_act`` has a gradient from the regularization.
                         scale_reg=s_reg_c,
                     )
-                    if needs_screen_grad:
-                        # Even if it is zero, because integers can have been in the rows.
-                        if_seen = scf.IfOp(vis)
-                        with ir.InsertionPoint(if_seen.then_block):
-                            at = arith.muli(idx_i, arith.constant(idx_ty, row_size))
-                            for i, x in enumerate(if_act.results[10:]):
-                                memref_d.store(
-                                    x, rows_ir, [arith.addi(at, arith.constant(idx_ty, i))]
-                                )
-                            scf.yield_([])
+                    if needs_screen_grad and not loops_cameras:
+                        store_screen_grad()
                 scf.yield_(list(if_act.results) if compute_cam_grad else [])
             if compute_cam_grad:
                 with ir.InsertionPoint(if_in.else_block):
@@ -895,7 +915,7 @@ def _proj_3dgs_bwd_pallas(
             jax.ShapeDtypeStruct((sz,), moment_types.get(name, jnp.float32))
             for name, sz in out_specs
         ),
-        grid=(B * C, cdiv(N, block)),
+        grid=(1 if fuse_adam else B * C, cdiv(N, block)),
         input_output_aliases=aliases,
         scratch_types=(plgpu.SMEM((8 * 12,), jnp.float32),) if compute_cam_grad else (),
         num_threads=2,

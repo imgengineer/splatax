@@ -4,6 +4,8 @@
 """CuTe DSL kernels for the L1 + SSIM loss and the geometry losses of 2DGS."""
 
 import functools
+import math
+from collections.abc import Sequence
 
 import chex
 import cuda.bindings.driver as cuda
@@ -17,17 +19,17 @@ from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.memory import SmemAllocator
 
 from ..loss_tiles import (
-    _GAUSS,
     _OUTPUTS,
     _PAIRS,
-    _RADIUS,
     _ROWS,
-    _TAPS,
     _THREADS,
     _VECTORS,
+    LOSS_3DGS,
+    LossTerms,
     _cdiv,
     _shared_memory,
     _tile_size,
+    _window,
 )
 from . import half2 as h
 from ._common import _warp_sum, install_cutlass_jax_rules
@@ -37,7 +39,6 @@ from ._common import _warp_sum, install_cutlass_jax_rules
 # kernel modules install them by importing helpers from _common; this one imports none.
 install_cutlass_jax_rules()
 
-_INPUTS = _OUTPUTS + _TAPS - 1  # Neighboring pixels in a row that the means of a thread add up
 _SLOTS = 3 * _ROWS  # Rows of all channels in a step
 
 
@@ -117,6 +118,11 @@ def _store_vector(address, offset, a, b, c, d, *, loc=None, ip=None):
 
 
 @cute.jit
+def _part(x: cute.Tensor, start, size: cutlass.Constexpr) -> cute.Tensor:
+    return cute.make_tensor(x.iterator + start, cute.make_layout(size))
+
+
+@cute.jit
 def _load_pixels(
     image: cute.Tensor,
     target: cute.Tensor,
@@ -171,6 +177,7 @@ def _load_rows(
     last_row: cutlass.Uint32,
     width: cutlass.Constexpr,
     input_w: cutlass.Constexpr,
+    radius: cutlass.Constexpr,
     channels: cutlass.Constexpr,
     uint8_target: cutlass.Constexpr,
 ):
@@ -180,7 +187,7 @@ def _load_rows(
     """
     parts = []
     thread = _copy(tid)
-    y = y0 + step * _ROWS - 2 * _RADIUS
+    y = y0 + step * _ROWS - 2 * radius
     for k in cutlass.range_constexpr(_cdiv(3 * input_w, _THREADS)):
         if cutlass.const_expr(k == 0):
             row, i, num_rows = cutlass.Uint32(0), thread, _ROWS
@@ -191,7 +198,7 @@ def _load_rows(
             is_mine = i < 3 * input_w and row < _ROWS
         column = i // 3
         channel = i - column * 3
-        x, y_k = x0 + column - 2 * _RADIUS, y + row
+        x, y_k = x0 + column - 2 * radius, y + row
         is_inside = is_mine and x < width
         exists = []
         for r in cutlass.range_constexpr(num_rows):
@@ -214,28 +221,38 @@ def _store_rows(parts, uint8_target: cutlass.Constexpr):
 
 
 @cute.jit
-def _add_to_means(means: cute.Tensor, i: cutlass.Constexpr, values, num_values: cutlass.Constexpr):
-    """Add input ``i`` of a row to the weighted means of 11 neighbors, for each value and output."""
+def _add_to_means(
+    means: cute.Tensor,
+    i: cutlass.Constexpr,
+    values,
+    num_values: cutlass.Constexpr,
+    taps: cutlass.Constexpr,
+):
+    """Add input ``i`` of a row to the means of ``taps`` neighbors, for each value and output."""
+    window = _window(taps)
     for o in cutlass.range_constexpr(_OUTPUTS):
-        if cutlass.const_expr(0 <= i - o < _TAPS):
+        if cutlass.const_expr(0 <= i - o < taps):
             for q in cutlass.range_constexpr(num_values):
                 if cutlass.const_expr(i == o):
-                    means[q, o] = h.fmul(values[q], _GAUSS[0])
+                    means[q, o] = h.fmul(values[q], window[0])
                 else:
-                    means[q, o] = h.ffma(values[q], _GAUSS[i - o], means[q, o])
+                    means[q, o] = h.ffma(values[q], window[i - o], means[q, o])
 
 
 @cute.jit
-def _add_row(sums: cute.Tensor, q: cutlass.Constexpr, value: cute.Float32) -> cute.Float32:
+def _add_row(
+    sums: cute.Tensor, q: cutlass.Constexpr, value: cute.Float32, taps: cutlass.Constexpr
+) -> cute.Float32:
     """Add a row to the sums ``q`` along the columns, and return the one that is complete.
 
     ``sums[q, k]`` is the sum so far around the row ``k`` rows after the next one that becomes
     complete.
     """
-    complete = h.ffma(value, _GAUSS[0], sums[q, 0])
-    for k in cutlass.range_constexpr(1, _TAPS - 1):
-        sums[q, k - 1] = h.ffma(value, _GAUSS[k], sums[q, k])
-    sums[q, _TAPS - 2] = h.fmul(value, _GAUSS[0])
+    window = _window(taps)
+    complete = h.ffma(value, window[0], sums[q, 0])
+    for k in cutlass.range_constexpr(1, taps - 1):
+        sums[q, k - 1] = h.ffma(value, window[k], sums[q, k])
+    sums[q, taps - 2] = h.fmul(value, window[0])
     return complete
 
 
@@ -251,21 +268,38 @@ def _loss(
     tile_h: cutlass.Constexpr,
     channels: cutlass.Constexpr,
     uint8_target: cutlass.Constexpr,
+    num_images: cutlass.Constexpr,
+    l1: cutlass.Constexpr,
+    ssim_weight: cutlass.Constexpr,
+    l2: cutlass.Constexpr,
+    taps: cutlass.Constexpr,
 ):
-    """Mean 0.8 * L1 + 0.2 * (1 - SSIM) of a tile and its gradient, in one pass.
+    """Weighted mean of L1, 1 - SSIM and L2 of a tile and its gradient, in one pass.
 
     The steps and phases are those of ``_single_pass_fused_loss_pallas``, which describes them.
     """
-    stats_w: cutlass.Constexpr = tile_w + 2 * _RADIUS
-    input_w: cutlass.Constexpr = tile_w + 4 * _RADIUS
-    size: cutlass.Constexpr = float(width * height * 3)
-    vectors_at, num_bytes = _shared_memory(tile_w)
+    radius: cutlass.Constexpr = taps // 2
+    stats_w: cutlass.Constexpr = tile_w + 2 * radius
+    input_w: cutlass.Constexpr = tile_w + 4 * radius
+    size: cutlass.Constexpr = float(num_images * width * height * 3)
+    rows: cutlass.Constexpr = _cdiv(height, tile_h)
+    vectors_at, num_bytes = _shared_memory(tile_w, radius)
     tid = cutlass.Uint32(cute.arch.thread_idx()[0])
     tile_x, tile_y, _ = cute.arch.block_idx()
+    if cutlass.const_expr(num_images > 1):
+        # The images are below each other. The rest of the kernel works on one of them.
+        index = tile_y // rows
+        tile_y -= index * rows
+        image = _part(image, index * (height * width * channels), height * width * channels)
+        gradient = _part(gradient, index * (height * width * channels), height * width * channels)
+        target = _part(target, index * (height * width * 3), height * width * 3)
+        tile_loss = _part(
+            tile_loss, index * (rows * _cdiv(width, tile_w)), rows * _cdiv(width, tile_w)
+        )
     x0, y0 = cutlass.Uint32(tile_x) * tile_w, cutlass.Uint32(tile_y) * tile_h
     tile_rows = cute.min(cutlass.Uint32(tile_h), cutlass.Uint32(height) - y0)
-    last_row = cute.min(y0 + tile_rows + 2 * _RADIUS, cutlass.Uint32(height))
-    num_steps = (tile_rows + 4 * _RADIUS + _ROWS - 1) // _ROWS
+    last_row = cute.min(y0 + tile_rows + 2 * radius, cutlass.Uint32(height))
+    num_steps = (tile_rows + 4 * radius + _ROWS - 1) // _ROWS
     buffer = SmemAllocator().allocate_tensor(
         cutlass.Float32, cute.make_layout(num_bytes // 4), byte_alignment=16
     )
@@ -282,16 +316,16 @@ def _loss(
     channel = at_column // stats_w
     column = at_column - channel * stats_w
     vectors_c = smem + (column * _VECTORS + channel * _ROWS) * 16
-    in_image = is_column and x0 + column - _RADIUS < width
-    in_tile = in_image and column - _RADIUS < tile_w
+    in_image = is_column and x0 + column - radius < width
+    in_tile = in_image and column - radius < tile_w
 
     # The sums along the columns of the four means and of the three derivatives of the SSIM
-    sums = cute.make_rmem_tensor((7, _TAPS - 1), cutlass.Float32)
+    sums = cute.make_rmem_tensor((7, taps - 1), cutlass.Float32)
     sums.fill(0)
     loss = cute.Float32(0)
     first_rows = _load_rows(
         *(image, target, smem, cutlass.Uint32(0), tid, x0, y0, last_row),
-        *(width, input_w, channels, uint8_target),
+        *(width, input_w, radius, channels, uint8_target),
     )
     _store_rows(first_rows, uint8_target)
     cute.arch.sync_threads()
@@ -299,16 +333,16 @@ def _loss(
     while step < num_steps:
         next_rows = _load_rows(
             *(image, target, smem, step + 1, tid, x0, y0, last_row),
-            *(width, input_w, channels, uint8_target),
+            *(width, input_w, radius, channels, uint8_target),
         )
 
         # 1. The means of x, y, x^2 + y^2 and x y along the rows.
         if group < _cdiv(stats_w, _OUTPUTS):
             means = cute.make_rmem_tensor((4, _OUTPUTS), cutlass.Float32)
-            for i in cutlass.range_constexpr(_INPUTS):
+            for i in cutlass.range_constexpr(_OUTPUTS + taps - 1):
                 x, y = _load_pair(pairs_r, i * _PAIRS * 8)
                 products = (x, y, h.ffma(x, x, h.fmul(y, y)), h.fmul(x, y))
-                _add_to_means(means, i, products, 4)
+                _add_to_means(means, i, products, 4, taps)
             for o in cutlass.range_constexpr(_OUTPUTS):
                 _store_vector(
                     *(vectors_r, vectors_at + o * _VECTORS * 16),
@@ -321,7 +355,7 @@ def _loss(
         out_group = thread // _SLOTS
         out_slot = thread - out_group * _SLOTS
         out_channel = out_slot // _ROWS
-        out_row = step * _ROWS + (out_slot - out_channel * _ROWS) - 4 * _RADIUS
+        out_row = step * _ROWS + (out_slot - out_channel * _ROWS) - 4 * radius
         first = out_group * _OUTPUTS
         left = cute.min(
             cutlass.Int32(tile_w) - cutlass.Int32(first),
@@ -334,16 +368,16 @@ def _loss(
         pixels = _load_pixels(
             image, target, out_pixel, out_channel, exists, 1, channels, uint8_target
         )
-        has_ssim = step >= _cdiv(2 * _RADIUS + 1 - _ROWS, _ROWS)
+        has_ssim = step >= _cdiv(2 * radius + 1 - _ROWS, _ROWS)
         for j in cutlass.range_constexpr(_ROWS):
             offset: cutlass.Constexpr = vectors_at + 16 * j
             values = _load_vector(vectors_c, offset)
-            mx = _add_row(sums, 0, values[0])
-            my = _add_row(sums, 1, values[1])
-            squares = _add_row(sums, 2, values[2])
-            xy = _add_row(sums, 3, values[3])
+            mx = _add_row(sums, 0, values[0], taps)
+            my = _add_row(sums, 1, values[1], taps)
+            squares = _add_row(sums, 2, values[2], taps)
+            xy = _add_row(sums, 3, values[3], taps)
             if has_ssim:
-                row = step * _ROWS + j - 3 * _RADIUS
+                row = step * _ROWS + j - 3 * radius
                 # The derivatives of the SSIM by the means of x and x y lack a factor 2. That by
                 # the mean of x^2 + y^2 gets the same factor from the derivative of x^2, so the
                 # gradient is multiplied by it at the end.
@@ -360,34 +394,38 @@ def _loss(
                 by_x = h.ffma(h.fmul(my, d - c), inv_ab, h.fmul(h.fmul(mx, ssim), inv_b - inv_a))
                 by_squares = -h.fmul(ssim, inv_b)
                 weight = cutlass.select_(
-                    in_tile and row < tile_rows, cute.Float32(0.2), cute.Float32(0)
+                    in_tile and row < tile_rows, cute.Float32(ssim_weight), cute.Float32(0)
                 )
                 loss = h.ffma(weight, 1.0 - ssim, loss)
-                by_x = _add_row(sums, 4, by_x)
-                by_squares = _add_row(sums, 5, by_squares)
-                by_xy = _add_row(sums, 6, by_xy)
+                by_x = _add_row(sums, 4, by_x, taps)
+                by_squares = _add_row(sums, 5, by_squares, taps)
+                by_xy = _add_row(sums, 6, by_xy, taps)
                 if is_column:
                     _store_vector(vectors_c, offset, by_x, by_squares, by_xy, cute.Float32(0))
         _store_rows(next_rows, uint8_target)
         cute.arch.sync_threads()
 
         # 3. The derivatives along the rows, and the gradient.
-        has_outputs = step >= _cdiv(4 * _RADIUS + 1 - _ROWS, _ROWS)
+        has_outputs = step >= _cdiv(4 * radius + 1 - _ROWS, _ROWS)
         if has_outputs and group < _cdiv(tile_w, _OUTPUTS):
             means = cute.make_rmem_tensor((3, _OUTPUTS), cutlass.Float32)
-            for i in cutlass.range_constexpr(_INPUTS):
-                _add_to_means(means, i, _load_vector(vectors_r, vectors_at + i * _VECTORS * 16), 3)
+            for i in cutlass.range_constexpr(_OUTPUTS + taps - 1):
+                values = _load_vector(vectors_r, vectors_at + i * _VECTORS * 16)
+                _add_to_means(means, i, values, 3, taps)
             for o in cutlass.range_constexpr(_OUTPUTS):
                 x, y = pixels[o][0], _to_float(pixels[o][1], uint8_target)
                 difference = x - y
-                loss = h.ffma(0.8, cute.abs(difference), loss)
-                # 0.8 / size with the sign of the difference, and 0 without a difference.
-                l1 = cute.max(h.fmul(difference, 1e30), cute.Float32(-0.8 / size))
-                l1 = cute.min(l1, cute.Float32(0.8 / size))
+                loss = h.ffma(l1, cute.abs(difference), loss)
+                # The weight with the sign of the difference, and 0 without a difference.
+                direct = cute.max(h.fmul(difference, 1e30), cute.Float32(-l1 / size))
+                direct = cute.min(direct, cute.Float32(l1 / size))
+                if cutlass.const_expr(l2 > 0):
+                    loss = h.ffma(h.fmul(l2, difference), difference, loss)
+                    direct = h.ffma(2.0 * l2 / size, difference, direct)
                 by_x = h.ffma(y, means[2, o], h.ffma(x, means[1, o], means[0, o]))
                 if exists[o]:
                     at = (out_pixel + o) * channels + out_channel
-                    gradient[at] = h.ffma(-0.4 / size, by_x, l1)
+                    gradient[at] = h.ffma(-2.0 * ssim_weight / size, by_x, direct)
                     if cutlass.const_expr(channels == 4):
                         if out_channel == 0:
                             gradient[at + 3] = cute.Float32(0)
@@ -420,12 +458,18 @@ def _launch(
     tile_h: cutlass.Constexpr,
     channels: cutlass.Constexpr,
     uint8_target: cutlass.Constexpr,
+    num_images: cutlass.Constexpr,
+    l1: cutlass.Constexpr,
+    ssim_weight: cutlass.Constexpr,
+    l2: cutlass.Constexpr,
+    taps: cutlass.Constexpr,
 ):
     _loss(
         *(image, target, tile_loss, gradient),
-        *(width, height, tile_w, tile_h, channels, uint8_target),
+        *(width, height, tile_w, tile_h, channels, uint8_target, num_images),
+        *(l1, ssim_weight, l2, taps),
     ).launch(
-        grid=[_cdiv(width, tile_w), _cdiv(height, tile_h), 1],
+        grid=[_cdiv(width, tile_w), _cdiv(height, tile_h) * num_images, 1],
         block=[_THREADS, 1, 1],
         stream=stream,
     )
@@ -433,7 +477,14 @@ def _launch(
 
 @functools.lru_cache(maxsize=128)
 def _get_fused_loss_call(
-    width: int, height: int, tile_w: int, tile_h: int, channels: int, uint8_target: bool
+    width: int,
+    height: int,
+    tile_w: int,
+    tile_h: int,
+    channels: int,
+    uint8_target: bool,
+    num_images: int,
+    terms: LossTerms,
 ):
     from cutlass.jax import cutlass_call
 
@@ -441,8 +492,10 @@ def _get_fused_loss_call(
         _launch,
         compile_key=_launch,
         output_shape_dtype=(
-            jax.ShapeDtypeStruct((_cdiv(width, tile_w) * _cdiv(height, tile_h),), jnp.float32),
-            jax.ShapeDtypeStruct((width * height * channels,), jnp.float32),
+            jax.ShapeDtypeStruct(
+                (_cdiv(width, tile_w) * _cdiv(height, tile_h) * num_images,), jnp.float32
+            ),
+            jax.ShapeDtypeStruct((width * height * channels * num_images,), jnp.float32),
         ),
         use_static_tensors=True,
         vmap_method="sequential",
@@ -452,27 +505,40 @@ def _get_fused_loss_call(
         tile_h=tile_h,
         channels=channels,
         uint8_target=uint8_target,
+        num_images=num_images,
+        l1=terms.l1,
+        ssim_weight=terms.ssim,
+        l2=terms.l2,
+        taps=terms.window_size,
     )
 
 
 def fused_loss_and_grad(
-    prediction: chex.Array, target: chex.Array
+    prediction: chex.Array,
+    target: chex.Array | Sequence[chex.Array],
+    terms: LossTerms = LOSS_3DGS,
 ) -> tuple[chex.Array, chex.Array]:
-    """Mean 0.8 * L1 + 0.2 * (1 - SSIM) of two images, and its gradient by the prediction.
+    """Mean of the ``terms`` for images, and its gradient by the prediction.
 
-    ``prediction`` is ``(H, W, 3)``, or ``(H, W, 4)`` with a fourth channel that has no influence
-    and gets the gradient 0. ``target`` is ``(H, W, 3)``, with floats or ``uint8``.
+    ``prediction`` is ``(..., H, W, 3)``, or ``(..., H, W, 4)`` with a fourth channel that has no
+    influence and gets the gradient 0. ``target`` is ``(..., H, W, 3)``, with floats or ``uint8``,
+    or a sequence of arrays with the images one after the other.
     """
-    height, width, channels = prediction.shape
-    if channels not in (3, 4) or target.shape != (height, width, 3):
+    *batch, height, width, channels = prediction.shape
+    if isinstance(target, (list, tuple)):
+        target = jnp.concatenate([x.reshape(-1) for x in target])
+        target = target.reshape(*batch, height, width, 3)
+    if channels not in (3, 4) or target.shape != (*batch, height, width, 3):
         raise ValueError("L1+SSIM expects HWC RGB(D) prediction and matching HWC RGB target")
     prediction = jnp.asarray(prediction, dtype=jnp.float32)
-    if height == 0 or width == 0:
+    if prediction.size == 0:
         return jnp.zeros((), dtype=jnp.float32), jnp.zeros_like(prediction)
     is_uint8 = target.dtype == jnp.uint8
     if not is_uint8:
         target = jnp.asarray(target, dtype=jnp.float32)
-    call = _get_fused_loss_call(width, height, *_tile_size(height, width), channels, is_uint8)
+    num_images = math.prod(batch)
+    tile_size = _tile_size(height, width, terms.window_size // 2, num_images)
+    call = _get_fused_loss_call(width, height, *tile_size, channels, is_uint8, num_images, terms)
     tile_loss, gradient = call(prediction.reshape(-1), target.reshape(-1))
     return jnp.sum(tile_loss), gradient.reshape(prediction.shape)
 

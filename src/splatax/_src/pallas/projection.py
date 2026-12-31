@@ -398,19 +398,19 @@ def project_rows_pallas(
     radius_clip: float,
     calc_compensations: bool,
 ) -> tuple[Array, Array, Array, Array, Array]:
-    """Rows of the rasterizer for one pinhole camera of a training step, without a gradient.
+    """Rows of the rasterizer for the pinhole cameras of a training step, without a gradient.
 
     One kernel projects the first ``num_gaussians`` Gaussians, counts their tiles, and evaluates
     the colors of those that touch a tile. This takes fewer passes over the memory than separate
     kernels for the projection and the rows. If ``num_gaussians`` is not a multiple of 32, the rest
     of the last group of 32 has to be transparent.
 
-    Returns the rows ``(1, N, 12)`` of :func:`_mlir_row_3dgs`, the depths and the numbers of tiles
-    ``(1, N)``, and the bits of the Gaussians that are visible and of those that touch a tile, both
-    ``(1, ceil(N / 32))``. The first three are only written for groups of 32 Gaussians in which one
+    Returns the rows ``(C, N, 12)`` of :func:`_mlir_row_3dgs`, the depths and the numbers of tiles
+    ``(C, N)``, and the bits of the Gaussians that are visible and of those that touch a tile, both
+    ``(C, ceil(N / 32))``. The first three are only written for groups of 32 Gaussians in which one
     touches a tile.
     """
-    n = int(means.shape[0])
+    n, num_cameras = int(means.shape[0]), viewmats.size // 16
     arrays = (means, quats, log_scales, jnp.zeros((1,)), viewmats, Ks, logit_opacities)
     row_inputs = (
         jnp.asarray(num_gaussians, jnp.int32).reshape(1),
@@ -421,7 +421,7 @@ def project_rows_pallas(
     out = _proj_3dgs_fwd_pallas(
         *(jax.lax.stop_gradient(x).astype(jnp.float32).reshape(-1) for x in arrays),
         B=1,
-        C=1,
+        C=num_cameras,
         N=n,
         width=width,
         height=height,
@@ -437,8 +437,8 @@ def project_rows_pallas(
         tile_count_spec=tile_count_spec,
         row_inputs=jax.lax.stop_gradient(row_inputs),
     )
-    rows, depths, counts, vis_words, tile_words = (x.reshape(1, -1) for x in out)
-    return rows.reshape(1, n, -1), depths, counts, vis_words, tile_words
+    rows, depths, counts, vis_words, tile_words = (x.reshape(num_cameras, -1) for x in out)
+    return rows.reshape(num_cameras, n, -1), depths, counts, vis_words, tile_words
 
 
 def _projection_adam_pallas(
@@ -466,8 +466,8 @@ def _projection_adam_pallas(
 ):
     """Trainer-only RGB pullback, which updates the means, quaternions and scales.
 
-    ``grad_rows`` are those of ``GaussianGradients``. They are the first result, in which the
-    gradients of the 2D means replace the first two numbers with ``needs_screen_grad``.
+    ``grad_rows`` are those of ``GaussianGradients`` for each camera. They are the first result, in
+    which the gradients of the 2D means replace the first two numbers with ``needs_screen_grad``.
     ``vis_words`` (the projection's visibility words of ``radii``) replaces the radii read.
     """
     n = params["means"].shape[0]
@@ -491,7 +491,7 @@ def _projection_adam_pallas(
         dummy,
         dummy,
         B=1,
-        C=1,
+        C=viewmats.size // 16,
         N=n,
         width=width,
         height=height,

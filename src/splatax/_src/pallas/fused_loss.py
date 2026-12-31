@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import functools
 import itertools
+import math
 from collections.abc import Callable, Sequence
 
 import jax
@@ -17,16 +18,16 @@ from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
 
 from ..loss_tiles import (
-    _GAUSS,
     _OUTPUTS,
     _PAIRS,
-    _RADIUS,
     _ROWS,
-    _TAPS,
     _THREADS,
     _VECTORS,
+    LOSS_3DGS,
+    LossTerms,
     _shared_memory,
     _tile_size,
+    _window,
 )
 from ._mgpu import mgpu_call, mgpu_program_id
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat, inline_mgpu
@@ -106,13 +107,17 @@ def _fixed_order_sum_pallas(vals_1d: Array) -> Array:
 
 def _single_pass_fused_loss_pallas(
     pred_1d: Array,
-    tgt_1d: Array,
+    targets_1d: Sequence[Array],
+    num_images: int,
     height: int,
     width: int,
     uint8_target: bool,
     pred_stride: int = 3,
+    terms: LossTerms = LOSS_3DGS,
 ) -> tuple[Array, Array]:
-    """Mean 0.8 * L1 + 0.2 * (1 - SSIM) of two flat images and its gradient, in one pass.
+    """Mean of the ``terms`` for flat images and its gradient, in one pass.
+
+    There is one target for each image, or a single one with all of them.
 
     A block goes through a tile of the image from top to bottom, four rows of the three channels in
     a step. With x the prediction and y the target, a step has three phases:
@@ -122,30 +127,36 @@ def _single_pass_fused_loss_pallas(
        derivatives by the four, and then the means of the derivatives.
     3. Along the rows, the means of these, which give the gradient.
 
-    Along the columns, a thread keeps the 10 sums that are not complete yet in registers and adds
-    each new row to all of them. Shared memory therefore only holds the rows of one step. Loads
-    from global memory start one or two phases before the values are used, and wait in registers as
-    well. A block takes nearly all registers of an SM.
+    Along the columns, a thread keeps the sums that are not complete yet in registers, 10 for a
+    window of 11 pixels, and adds each new row to all of them. Shared memory therefore only holds
+    the rows of one step. Loads from global memory start one or two phases before the values are
+    used, and wait in registers as well. A block takes nearly all registers of an SM.
     """
-    tile_w, tile_h = _tile_size(height, width)
+    taps, radius = terms.window_size, terms.window_size // 2
+    tile_w, tile_h = _tile_size(height, width, radius, num_images)
     columns, rows = cdiv(width, tile_w), cdiv(height, tile_h)
-    stats_w, input_w = tile_w + 2 * _RADIUS, tile_w + 4 * _RADIUS
+    num_tiles = rows * columns
+    stats_w, input_w = tile_w + 2 * radius, tile_w + 4 * radius
     stats_groups, tile_groups = cdiv(stats_w, _OUTPUTS), cdiv(tile_w, _OUTPUTS)
-    inputs, slots = _OUTPUTS + _TAPS - 1, 3 * _ROWS
-    vectors_at, num_bytes = _shared_memory(tile_w)
-    size = float(width * height * 3)
+    inputs, slots = _OUTPUTS + taps - 1, 3 * _ROWS
+    vectors_at, num_bytes = _shared_memory(tile_w, radius)
+    size = float(num_images * width * height * 3)
 
-    def kernel(pred_ref, target_ref, loss_ref, grad_ref, scratch):
-        tile_y, tile_x = mgpu_planar_snake_2d(mgpu_program_id(0), rows, columns, tile_width=8)
+    def kernel(pred_ref, *refs):
+        *target_refs, loss_ref, grad_ref, scratch = refs
+        block = mgpu_program_id(0)
+        image = block // num_tiles
+        tile_y, tile_x = mgpu_planar_snake_2d(block % num_tiles, rows, columns, tile_width=8)
 
         @inline_mgpu(
             arg_types=(
-                *(_REF_RO, _REF_RO, _REF_WO, _REF_WO, _REF_RW),
-                *(plgpu.Layout.WG_SPLAT, plgpu.Layout.WG_SPLAT),
+                *(_REF_RO, _REF_WO, _REF_WO, _REF_RW),
+                *[plgpu.Layout.WG_SPLAT] * 3,
+                *[_REF_RO] * len(target_refs),
             ),
             return_type=(),
         )
-        def _run_loss(ctx, pred_r, target_r, loss_r, grad_r, scratch_r, tile_x, tile_y):
+        def _run_loss(ctx, pred_r, loss_r, grad_r, scratch_r, tile_x, tile_y, image, *target_rs):
             del ctx
             index = ir.IndexType.get()
             i32, f32 = ir.IntegerType.get_signless(32), ir.F32Type.get()
@@ -174,14 +185,20 @@ def _single_pass_fused_loss_pallas(
             def both(a: ir.Value, *others: ir.Value) -> ir.Value:
                 return functools.reduce(arith.andi, others, a)
 
-            fma, weights = math_d.fma, [cf(w) for w in _GAUSS]
+            fma, weights = math_d.fma, [cf(w) for w in _window(taps)]
             zero, one = cf(0.0), cf(1.0)
             tid = arith.index_cast(i32, gpu_d.thread_id(gpu_d.Dimension.x))
-            tile_x, tile_y = _extract_splat(tile_x), _extract_splat(tile_y)
+            tile_x, tile_y, image = map(_extract_splat, (tile_x, tile_y, image))
+            target_r, first_target = target_rs[0], mul(image, height * width * 3)
+            if len(target_rs) > 1:
+                first_target = ci(0)
+                for k, other in enumerate(target_rs[1:], 1):
+                    target_r = arith.select(is_("eq", image, k), other, target_r)
+            first_pred = mul(image, height * width * pred_stride)
             x0, y0 = mul(tile_x, tile_w), mul(tile_y, tile_h)
             tile_rows = arith.minsi(ci(tile_h), arith.subi(ci(height), y0))
-            last_row = arith.minsi(add(add(y0, tile_rows), 2 * _RADIUS), ci(height))
-            num_steps = arith.divui(add(tile_rows, 4 * _RADIUS + _ROWS - 1), ci(_ROWS))
+            last_row = arith.minsi(add(add(y0, tile_rows), 2 * radius), ci(height))
+            num_steps = arith.divui(add(tile_rows, 4 * radius + _ROWS - 1), ci(_ROWS))
 
             # Along the rows, a thread works on one row of a channel and on a group of outputs.
             smem = _smem_base_u32(scratch_r)
@@ -192,8 +209,8 @@ def _single_pass_fused_loss_pallas(
             is_column = is_("ult", tid, 3 * stats_w)
             channel, column = split(arith.select(is_column, tid, ci(0)), stats_w)
             vectors_c = add(smem, mul(add(mul(column, _VECTORS), mul(channel, _ROWS)), 16))
-            in_image = both(is_column, is_("ult", add(add(x0, column), -_RADIUS), width))
-            in_tile = both(in_image, is_("ult", add(column, -_RADIUS), tile_w))
+            in_image = both(is_column, is_("ult", add(add(x0, column), -radius), width))
+            in_tile = both(in_image, is_("ult", add(column, -radius), tile_w))
 
             def load_pixels(x: ir.Value, y: ir.Value, channel: ir.Value, exists, offsets):
                 """Start to load pixels of both images, 0 where they do not exist.
@@ -202,9 +219,10 @@ def _single_pass_fused_loss_pallas(
                 in the prediction.
                 """
                 pixel = add(mul(y, width), x)
-                target_i = pred_i = arith.index_cast(index, add(mul(pixel, 3), channel))
-                if pred_stride != 3:
-                    pred_i = arith.index_cast(index, add(mul(pixel, pred_stride), channel))
+                pred_i, target_i = (
+                    arith.index_cast(index, add(first, add(mul(pixel, n), channel)))
+                    for first, n in ((first_pred, pred_stride), (first_target, 3))
+                )
                 images = (pred_r, pred_i, pred_stride), (target_r, target_i, 3)
                 no_target = ci(0) if uint8_target else zero
                 pixels = []
@@ -233,7 +251,7 @@ def _single_pass_fused_loss_pallas(
                 The first threads also load a pixel of the up to 30 columns that are left over.
                 """
                 parts, tid_ = [], _ptx_copy_i32(tid)
-                y = add(add(y0, mul(step, _ROWS)), -2 * _RADIUS)
+                y = add(add(y0, mul(step, _ROWS)), -2 * radius)
                 for k in range(cdiv(3 * input_w, _THREADS)):
                     i, row, num_rows = tid_, ci(0), _ROWS
                     if k > 0:
@@ -241,7 +259,7 @@ def _single_pass_fused_loss_pallas(
                         i, num_rows = add(i, _THREADS), 1
                     is_mine = both(is_("ult", i, 3 * input_w), is_("ult", row, _ROWS))
                     column, channel = split(i, 3)
-                    x, y_k = add(add(x0, column), -2 * _RADIUS), add(y, row)
+                    x, y_k = add(add(x0, column), -2 * radius), add(y, row)
                     is_inside = both(is_mine, is_("ult", x, width))
                     exists = [
                         both(is_inside, is_("ult", add(y_k, r), last_row)) for r in range(num_rows)
@@ -264,7 +282,7 @@ def _single_pass_fused_loss_pallas(
                 """Position of the first output of this thread, and which of the outputs exist."""
                 group, slot = split(_ptx_copy_i32(tid), slots)
                 channel, row = split(slot, _ROWS)
-                row = add(add(mul(step, _ROWS), row), -4 * _RADIUS)
+                row = add(add(mul(step, _ROWS), row), -4 * radius)
                 first = mul(group, _OUTPUTS)
                 x = add(x0, first)
                 left = arith.minsi(arith.subi(ci(tile_w), first), arith.subi(ci(width), x))
@@ -277,7 +295,7 @@ def _single_pass_fused_loss_pallas(
                 sums: list[list] = [[None] * _OUTPUTS for _ in range(num_values)]
                 for i in range(inputs):
                     values = load_input(i)
-                    for o in range(max(0, i - _TAPS + 1), min(i + 1, _OUTPUTS)):
+                    for o in range(max(0, i - taps + 1), min(i + 1, _OUTPUTS)):
                         for q, v in enumerate(values):
                             w, old = weights[i - o], sums[q][o]
                             sums[q][o] = arith.mulf(v, w) if old is None else fma(v, w, old)
@@ -292,7 +310,7 @@ def _single_pass_fused_loss_pallas(
                 complete = []
                 for s, v in zip(sums, values, strict=True):
                     complete.append(fma(v, weights[0], s[0]))
-                    s[:] = [fma(v, weights[k], s[k]) for k in range(1, _TAPS - 1)]
+                    s[:] = [fma(v, weights[k], s[k]) for k in range(1, taps - 1)]
                     s.append(arith.mulf(v, weights[0]))
                 return complete
 
@@ -319,7 +337,7 @@ def _single_pass_fused_loss_pallas(
 
             store_rows(load_rows(ci(0)))
             gpu_d.barrier()
-            num_sums = _TAPS - 1
+            num_sums = taps - 1
             loop = scf.ForOp(ci(0), num_steps, ci(1), [zero] * (7 * num_sums + 1))
             with ir.InsertionPoint(loop.body):
                 step, args = loop.induction_variable, list(loop.inner_iter_args)
@@ -343,8 +361,8 @@ def _single_pass_fused_loss_pallas(
                 # 2. These along the columns, and then the derivatives, which take their place.
                 position, exists = output_pixels(step)
                 pred_i, pixels = load_pixels(*position, exists, range(_OUTPUTS))
-                has_ssim = is_("sge", step, cdiv(2 * _RADIUS + 1 - _ROWS, _ROWS))
-                first_row = add(mul(step, _ROWS), -3 * _RADIUS)
+                has_ssim = is_("sge", step, cdiv(2 * radius + 1 - _ROWS, _ROWS))
+                first_row = add(mul(step, _ROWS), -3 * radius)
                 for j in range(_ROWS):
                     offset = vectors_at + 16 * j
                     means = add_row(sums[:4], _ptx_ld_shared_v4_f32(vectors_c, offset))
@@ -354,7 +372,7 @@ def _single_pass_fused_loss_pallas(
                         is_there = both(in_image, is_("ult", add(row, y0), height))
                         ssim, *derivatives = ssim_and_derivatives(*means, is_there)
                         counts = both(in_tile, is_("ult", row, tile_rows))
-                        weight = arith.select(counts, cf(0.2), zero)
+                        weight = arith.select(counts, cf(terms.ssim), zero)
                         new_loss = fma(weight, arith.subf(one, ssim), loss)
                         new_sums = [list(s) for s in sums[4:]]
                         complete = add_row(new_sums, derivatives)
@@ -371,7 +389,7 @@ def _single_pass_fused_loss_pallas(
                 gpu_d.barrier()
 
                 # 3. The derivatives along the rows, and the gradient.
-                has_outputs = is_("sge", step, cdiv(4 * _RADIUS + 1 - _ROWS, _ROWS))
+                has_outputs = is_("sge", step, cdiv(4 * radius + 1 - _ROWS, _ROWS))
                 is_output = both(has_outputs, is_("ult", group, tile_groups))
                 if_output = scf.IfOp(is_output, [f32], has_else=True)
                 with ir.InsertionPoint(if_output.then_block):
@@ -383,11 +401,16 @@ def _single_pass_fused_loss_pallas(
                     for o, (by_x, by_squares, by_xy) in enumerate(zip(*means, strict=True)):
                         x, y = pixels[o][0], to_float(pixels[o][1])
                         difference = arith.subf(x, y)
-                        total = fma(cf(0.8), _ptx_abs(difference), total)
-                        # 0.8 / size with the sign of the difference, and 0 without a difference.
-                        l1 = arith.maximumf(arith.mulf(difference, cf(1e30)), cf(-0.8 / size))
-                        l1 = arith.minimumf(l1, cf(0.8 / size))
-                        grad = fma(cf(-0.4 / size), fma(y, by_xy, fma(x, by_squares, by_x)), l1)
+                        total = fma(cf(terms.l1), _ptx_abs(difference), total)
+                        # The weight with the sign of the difference, and 0 without a difference.
+                        most = terms.l1 / size
+                        direct = arith.maximumf(arith.mulf(difference, cf(1e30)), cf(-most))
+                        direct = arith.minimumf(direct, cf(most))
+                        if terms.l2:
+                            total = fma(arith.mulf(cf(terms.l2), difference), difference, total)
+                            direct = fma(cf(2.0 * terms.l2 / size), difference, direct)
+                        by_x = fma(y, by_xy, fma(x, by_squares, by_x))
+                        grad = fma(cf(-2.0 * terms.ssim / size), by_x, direct)
                         if_there = scf.IfOp(exists[o])
                         with ir.InsertionPoint(if_there.then_block):
                             at = arith.addi(pred_i, arith.constant(index, o * pred_stride))
@@ -416,46 +439,63 @@ def _single_pass_fused_loss_pallas(
             with ir.InsertionPoint(if_thread.then_block):
                 warp_sums = [_ptx_ld_shared_f32(smem, 4 * w) for w in range(_THREADS // 32)]
                 total = arith.mulf(functools.reduce(arith.addf, warp_sums), cf(1.0 / size))
-                tile = add(mul(tile_y, columns), tile_x)
+                tile = add(mul(add(mul(image, rows), tile_y), columns), tile_x)
                 memref_d.store(total, loss_r, [arith.index_cast(index, tile)])
                 scf.yield_([])
 
-        _run_loss(pred_ref, target_ref, loss_ref, grad_ref, scratch, tile_x, tile_y)
+        _run_loss(pred_ref, loss_ref, grad_ref, scratch, tile_x, tile_y, image, *target_refs)
 
     losses, grad = mgpu_call(
         kernel,
         out_shape=(
-            jax.ShapeDtypeStruct((rows * columns,), jnp.float32),
-            jax.ShapeDtypeStruct((height * width * pred_stride,), jnp.float32),
+            jax.ShapeDtypeStruct((num_images * num_tiles,), jnp.float32),
+            jax.ShapeDtypeStruct(pred_1d.shape, jnp.float32),
         ),
-        grid=(rows * columns,),
+        grid=(num_images * num_tiles,),
         uninit_outputs=True,
         scratch_types=(plgpu.SMEM((num_bytes // 4,), jnp.float32),),
         num_threads=_THREADS // 128,
         pdl_wait=True,
         pdl_launch=True,
-    )(pred_1d, tgt_1d)
+    )(pred_1d, *targets_1d)
     return _fixed_order_sum_pallas(losses), grad
 
 
-def fused_loss_and_grad_pallas(prediction: Array, target: Array) -> tuple[Array, Array]:
-    """Mean 0.8 * L1 + 0.2 * (1 - SSIM) and its image gradient via single-pass Mosaic GPU.
+def fused_loss_and_grad_pallas(
+    prediction: Array, target: Array | Sequence[Array], terms: LossTerms = LOSS_3DGS
+) -> tuple[Array, Array]:
+    """Mean of the ``terms`` and its image gradient via single-pass Mosaic GPU.
 
-    Accepts ``prediction`` of shape ``(H, W, 3)`` (RGB) or ``(H, W, 4)`` (2DGS RGBD, where
+    Accepts ``prediction`` of shape ``(..., H, W, 3)`` (RGB) or ``(..., H, W, 4)`` (2DGS RGBD, where
     channel 3 is ignored in the loss and receives exact zero gradient) with RGB ``target``
-    of shape ``(H, W, 3)``.
+    of shape ``(..., H, W, 3)``, or a sequence with a target for each image.
     """
-    height, width, channels = prediction.shape
-    if channels not in (3, 4) or target.shape != (height, width, 3):
+    *batch, height, width, channels = prediction.shape
+    targets = target if isinstance(target, (list, tuple)) else (target,)
+    num_images = math.prod(batch)
+    size = num_images * height * width * 3
+    if (
+        channels not in (3, 4)
+        or any(x.shape[-3:] != (height, width, 3) for x in targets)
+        or sum(x.size for x in targets) != size
+        or len(targets) not in (1, num_images)
+    ):
         raise ValueError("L1+SSIM expects HWC RGB(D) prediction and matching HWC RGB target")
-    if height == 0 or width == 0:
+    if size == 0:
         return jnp.float32(0.0), jnp.zeros_like(prediction, dtype=jnp.float32)
-    uint8_target = target.dtype == jnp.uint8
+    uint8_target = targets[0].dtype == jnp.uint8
     p_1d = prediction.astype(jnp.float32).reshape(-1)
-    t_1d = target.reshape(-1) if uint8_target else target.astype(jnp.float32).reshape(-1)
+    ts_1d = [x if uint8_target else x.astype(jnp.float32) for x in targets]
 
     loss_1, grad = _single_pass_fused_loss_pallas(
-        p_1d, t_1d, height, width, uint8_target, pred_stride=channels
+        p_1d,
+        [x.reshape(-1) for x in ts_1d],
+        num_images,
+        height,
+        width,
+        uint8_target,
+        pred_stride=channels,
+        terms=terms,
     )
     return loss_1[0], grad.reshape(prediction.shape)
 

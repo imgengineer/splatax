@@ -177,7 +177,7 @@ def project_3d(
         options.visible_only
         and options.color_carrier is not None
         and compact_layout
-        and C == 1
+        and (C == 1 or (options.projection_carriers is not None and projection_backend == "pallas"))
         and axis_name is None
         and not (options.camera_grad or options.alpha_grad)
         and config.depth is None
@@ -425,7 +425,7 @@ def project_3d(
         features = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=-1)
         return features, color_dim, extra_dim
 
-    if config.deterministic and C > 1:
+    if config.deterministic and C > 1 and not projects_rows:
         # The projection and SH backward passes add a Gaussian's gradients from the cameras of
         # one call with atomics. Projecting and shading each camera in a call of its own leaves
         # one term per Gaussian there, and autodiff adds the cameras' terms in a fixed order.
@@ -643,7 +643,7 @@ def render_3d(
                 _skip_invisible_zero=bool(
                     options.color_carrier is not None
                     and splats.means.ndim == 2
-                    and proj.depths.shape[0] == 1
+                    and (proj.depths.shape[0] == 1 or p.visible_only)
                     and config.color
                     and colors is None
                     and first

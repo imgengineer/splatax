@@ -66,6 +66,7 @@ def selective_adam_trainer_tail_pallas(
     rounding_seed: Array | None = None,
     grad_rows: Array | None = None,
     absgrad: bool = False,
+    num_cameras: int = 1,
 ) -> tuple[
     tuple[Array, Array, Array, Array, Array],
     tuple[Array, Array, Array, Array, Array],
@@ -95,6 +96,10 @@ def selective_adam_trainer_tail_pallas(
     ``grad_rows``, those of ``GaussianGradients`` for three colors, replace the gradients of the
     opacities and colors and ``raw_2d``. The backward projection has written the gradients of the 2D
     means to the first two numbers, unless the last two are the sums for ``absgrad``.
+
+    With several cameras, ``grad_rows`` ``(C, N, …)`` and ``vis_words`` ``(C, ceil(N / 32))`` hold
+    the gradients and the bits for each, and ``pending`` has ``C`` instead of the 1. The kernel adds
+    up the gradients, and the statistics count every camera.
     """
     n = params[0].shape[0]
     num_words = cdiv(n, 32)
@@ -108,6 +113,7 @@ def selective_adam_trainer_tail_pallas(
     has_reg = scale_reg > 0.0 or opacity_reg > 0.0
     has_means = grads[0] is not None
     assert has_means or projection_updated
+    assert num_cameras == 1 or (grad_rows is not None and has_words and not has_means)
     indices = [*([0] if has_means else []), *([] if projection_updated else [1, 2]), 3, 4]
     # Each block updates several times 32 rows. Otherwise it would mostly wait for the memory.
     # Without the means, half of the threads are enough, and each has registers for more rows.
@@ -134,7 +140,7 @@ def selective_adam_trainer_tail_pallas(
     # Numbers of the rows
     in_rows, row_size = {}, 0
     if grad_rows is not None:
-        arrays["rows"], row_size = grad_rows, grad_rows.size // n
+        arrays["rows"], row_size = grad_rows, grad_rows.size // (num_cameras * n)
         in_rows = {"g3": 5, "g4": 6, "raw_2d.0": 0, "raw_2d.1": 1}
         if absgrad:
             in_rows |= {"raw_2d.0": 9, "raw_2d.1": 10}
@@ -198,9 +204,14 @@ def selective_adam_trainer_tail_pallas(
                 left = arith.maxsi(arith.subi(num_rows, first), zero)
                 partial = arith.subi(arith.shli(one, arith.andi(left, ci(31))), one)
                 active.append(arith.select(is_("sge", left, ci(32)), ci(-1), partial))
+            seen_by = []  # Bits of the rows that each camera sees, for several cameras
             if has_words:
                 # The last block can have less words, whose rows are not active.
-                seen = [load("words", arith.minsi(word, ci(num_words - 1))) for word in words]
+                for c in range(num_cameras):
+                    at = [arith.minsi(word, ci(num_words - 1)) for word in words]
+                    at = [arith.addi(i, ci(c * num_words)) if c else i for i in at]
+                    seen_by.append([load("words", i) for i in at])
+                seen = [functools.reduce(arith.ori, bits) for bits in zip(*seen_by, strict=True)]
             else:
                 row, are_seen = arith.andi(tid, ci(31)), []
                 for first, rows in zip(firsts, active, strict=True):
@@ -215,13 +226,22 @@ def selective_adam_trainer_tail_pallas(
                 seen = [_ptx_vote_ballot(x) for x in are_seen]
             seen = [arith.andi(x, y) for x, y in zip(seen, active, strict=True)]
 
+            def per_camera(name: str) -> list[str]:
+                """Names of a number of the rows for each camera."""
+                if num_cameras == 1 or name not in in_rows:
+                    return [name]
+                return [f"{name}@{c}" for c in range(num_cameras)]
+
             def value(name: str, i: ir.Value) -> ir.Value:
                 """Element ``i`` of an array, or with a name like "radii.1" one of its rows."""
+                name, _, camera = name.partition("@")
                 if name in in_rows:
                     number, color = in_rows[name], None
                     if name == "g4":  # Three elements for each row.
                         row = arith.divui(i, ci(3))
                         i, color = row, arith.subi(i, arith.muli(row, ci(3)))
+                    if camera not in ("", "0"):
+                        i = arith.addi(i, ci(int(camera) * n))
                     if number > 1:
                         return _mlir_load_numbers(ref["rows"], i, row_size, [number], color)[0]
                     # The projection has written floats there.
@@ -243,11 +263,29 @@ def selective_adam_trainer_tail_pallas(
                 if_mine = scf.IfOp(is_("ult", element, ci(32 * columns)))
                 with ir.InsertionPoint(if_mine.then_block):
                     row, loaded = arith.divui(element, ci(columns)), []
-                    for first, word, visible in zip(firsts, rows, seen, strict=True):
+                    for w, (first, word, visible) in enumerate(
+                        zip(firsts, rows, seen, strict=True)
+                    ):
                         i = arith.addi(arith.muli(first, ci(columns)), element)
+
+                        def seen_value(name: str, i: ir.Value, w: int = w) -> ir.Value:
+                            """``value``, but 0 for a camera that does not see the Gaussian."""
+                            _, _, camera = name.partition("@")
+                            if not camera:
+                                return value(name, i)
+                            is_seen = has(seen_by[int(camera)][w], row)
+                            if name.startswith("seen"):
+                                return arith.select(is_seen, cf(1.0), cf(0.0))
+                            if_seen = scf.IfOp(is_seen, [f32], has_else=True)
+                            with ir.InsertionPoint(if_seen.then_block):
+                                scf.yield_([value(name, i)])
+                            with ir.InsertionPoint(if_seen.else_block):
+                                scf.yield_([cf(0.0)])
+                            return if_seen.results[0]
+
                         if_row = scf.IfOp(has(word, row), [f32] * len(names), has_else=True)
                         with ir.InsertionPoint(if_row.then_block):
-                            values = [value(name, i) for name in names]
+                            values = [seen_value(name, i) for name in names]
                             if rows is not seen and in_rows:
                                 # Only the rows of visible Gaussians start with zeros.
                                 values = [
@@ -284,13 +322,17 @@ def selective_adam_trainer_tail_pallas(
                 return [*a[0], *b[0]], emit
 
             def adam(k: int, gradient, *others: str) -> _Job:
-                """Adam for ``params[k]``. ``gradient`` gets the index, value, gradient and others."""
+                """Adam for ``params[k]``.
 
-                def emit(i, p, m, v, g, *values) -> None:
+                ``gradient`` gets the index, value, gradients from each camera, and others.
+                """
+                names = per_camera(f"g{k}")
+
+                def emit(i, p, m, v, *values) -> None:
                     _mlir_adam_elem(
                         *(ref[f"{kind}{k}"] for kind in "pmv"),
                         arith.index_cast(index, i),
-                        gradient(i, p, g, *values),
+                        gradient(i, p, values[: len(names)], *values[len(names) :]),
                         load("lrs", ci(k)),
                         *betas,
                         seed=seed,
@@ -298,9 +340,10 @@ def selective_adam_trainer_tail_pallas(
                         moments=(m, v),
                     )
 
-                return [f"p{k}", f"m{k}", f"v{k}", f"g{k}", *others], emit
+                return [f"p{k}", f"m{k}", f"v{k}", *names, *others], emit
 
-            def of_opacity(i, p, g, a=None) -> ir.Value:
+            def of_opacity(i, p, gs, a=None) -> ir.Value:
+                g = functools.reduce(arith.addf, gs)
                 a = _mlir_sigmoid(p) if a is None else a
                 rest = arith.subf(cf(1.0), a)
                 if in_rows:
@@ -312,23 +355,36 @@ def selective_adam_trainer_tail_pallas(
                 g = regularized(g, opacity_reg, 1.0)
                 return arith.mulf(g, arith.mulf(a, rest))
 
-            def of_scale(i, p, g, a=None) -> ir.Value:
-                g = regularized(g, scale_reg, 3.0)
+            def of_scale(i, p, gs, a=None) -> ir.Value:
+                g = regularized(gs[0], scale_reg, 3.0)
                 return arith.mulf(g, math_d.exp(p) if a is None else a)
 
-            def of_color(i, p, g, color=None) -> ir.Value:
+            def of_color(i, p, gs, color=None) -> ir.Value:
                 if color is not None:
                     is_kept = arith.cmpf(arith.CmpFPredicate.OGT, color, cf(0.0))
-                    g = arith.select(is_kept, g, cf(0.0))
+                    gs = [arith.select(is_kept, gs[0], cf(0.0))]
                 if pending is not None:
-                    at = arith.addi(arith.muli(load("slot", zero), ci(3 * n)), i)
-                    _store_f32(g, ref["color_grads"], arith.index_cast(index, at))
+                    first = arith.addi(arith.muli(load("slot", zero), ci(3 * num_cameras * n)), i)
+                    for c, g in enumerate(gs):
+                        at = arith.addi(first, ci(3 * c * n)) if c else first
+                        _store_f32(g, ref["color_grads"], arith.index_cast(index, at))
+                g = functools.reduce(arith.addf, gs)
                 return arith.mulf(g, cf(SH_C0)) if has_color_grad else g
 
-            def update_stats(i, gx, gy, old_grad2d, old_count, *radii) -> None:
+            def norm_of(gx: ir.Value, gy: ir.Value) -> ir.Value:
                 gx, gy = arith.mulf(gx, cf(scale_x)), arith.mulf(gy, cf(scale_y))
-                norm = math_d.sqrt(math_d.fma(gy, gy, arith.mulf(gx, gx)))
-                store(arith.addf(old_grad2d, norm), "grad2d", i)
+                return math_d.sqrt(math_d.fma(gy, gy, arith.mulf(gx, gx)))
+
+            def update_all_stats(i, *values) -> None:
+                """``update_stats`` for several cameras."""
+                *values, old_grad2d, old_count = values
+                gx, gy, is_seen = (values[k * num_cameras :][:num_cameras] for k in range(3))
+                norms = [norm_of(x, y) for x, y in zip(gx, gy, strict=True)]
+                store(functools.reduce(arith.addf, norms, old_grad2d), "grad2d", i)
+                store(functools.reduce(arith.addf, is_seen, old_count), "count", i)
+
+            def update_stats(i, gx, gy, old_grad2d, old_count, *radii) -> None:
+                store(arith.addf(old_grad2d, norm_of(gx, gy)), "grad2d", i)
                 store(arith.addf(old_count, cf(1.0)), "count", i)
                 if need_radii_stat:
                     x, y, old_radius = radii
@@ -338,13 +394,17 @@ def selective_adam_trainer_tail_pallas(
             if pending is not None:
                 if_writes = scf.IfOp(is_("ult", tid, ci(words_per_block)))
                 with ir.InsertionPoint(if_writes.then_block):
-                    word, bits = arith.addi(words[0], tid), seen[0]
-                    for w in range(1, words_per_block):
-                        bits = arith.select(is_("eq", tid, ci(w)), seen[w], bits)
+                    word = arith.addi(words[0], tid)
                     if_exists = scf.IfOp(is_("slt", word, ci(num_words)))
                     with ir.InsertionPoint(if_exists.then_block):
-                        at = arith.muli(load("slot", zero), ci(num_words))
-                        store(bits, "visible", arith.addi(at, word))
+                        at = arith.muli(load("slot", zero), ci(num_cameras * num_words))
+                        for c, of_words in enumerate([seen] if num_cameras == 1 else seen_by):
+                            bits = of_words[0]
+                            for w in range(1, words_per_block):
+                                bits = arith.select(is_("eq", tid, ci(w)), of_words[w], bits)
+                            place = arith.addi(at, word)
+                            place = arith.addi(place, ci(c * num_words)) if c else place
+                            store(bits, "visible", place)
                         scf.yield_([])
                     scf.yield_([])
 
@@ -353,20 +413,24 @@ def selective_adam_trainer_tail_pallas(
             if_any = scf.IfOp(is_("ne", any_row, zero))
             with ir.InsertionPoint(if_any.then_block):
                 if not projection_updated:
-                    for_elements(0, 4, seen, adam(2, lambda i, p, g: g))
+                    for_elements(0, 4, seen, adam(2, lambda i, p, gs: gs[0]))
                     rows = active if scale_reg > 0.0 else seen
                     others = ["scales"] if "scales" in arrays else []
                     for_elements(128, 3, rows, adam(1, of_scale, *others))
                 others = ["colors"] if "colors" in arrays else []
                 for_elements(0, 3, seen, adam(4, of_color, *others))
                 if has_means:
-                    for_elements(128, 3, seen, adam(0, lambda i, p, g: g))
+                    for_elements(128, 3, seen, adam(0, lambda i, p, gs: gs[0]))
                 others = ["opacities"] if "opacities" in arrays else []
                 opacity: _Job | None = adam(3, of_opacity, *others)
                 if fuse_stats:
                     loaded = ["raw_2d.0", "raw_2d.1", "grad2d", "count"]
                     loaded += ["radii.0", "radii.1", "max_radii"] if need_radii_stat else []
                     stats: _Job = loaded, update_stats
+                    if num_cameras > 1:
+                        loaded = [*per_camera("raw_2d.0"), *per_camera("raw_2d.1")]
+                        loaded += [f"seen@{c}" for c in range(num_cameras)]
+                        stats = [*loaded, "grad2d", "count"], update_all_stats
                     if not has_means and opacity_reg == 0.0:
                         stats, opacity = both(stats, opacity), None
                     for_elements(96, 1, seen, stats)

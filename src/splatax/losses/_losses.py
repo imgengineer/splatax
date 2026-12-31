@@ -14,6 +14,7 @@ import numpy as np
 from jax import Array
 
 from .._src.backend import use_cute, use_pallas
+from .._src.loss_tiles import WINDOW_SIZES, LossTerms
 from .._src.vma import vary_outputs, vma_bwd, vma_fwd
 
 
@@ -138,77 +139,76 @@ def ssim_loss(pred: Array, target: Array, window_size: int = 11) -> Array:
     return 1.0 - jnp.mean(_ssim_channels_first(pred, target, window_size))
 
 
-@jax.custom_vjp
+def _loss_kernel(dtype: jnp.dtype, window_size: int) -> Callable | None:
+    """Kernel of :func:`fused_l1_ssim_loss` and its gradient, if the back end has one."""
+    if window_size not in WINDOW_SIZES:
+        return None
+    if use_pallas(dtype):
+        from .._src.pallas.fused_loss import fused_loss_and_grad_pallas
+
+        return fused_loss_and_grad_pallas
+    if use_cute(dtype):
+        from .._src.cute.fused_loss import fused_loss_and_grad
+
+        return fused_loss_and_grad
+    return None
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(0, 1))
 @vary_outputs
-def _fused_l1_ssim_cute_op(p: Array, t: Array) -> Array:
-    from .._src.cute.fused_loss import fused_loss_and_grad
-
-    loss, _ = fused_loss_and_grad(p, t)
-    return loss
+def _kernel_loss(kernel: Callable, terms: LossTerms, pred: Array, *targets: Array) -> Array:
+    return _kernel_loss_fwd(kernel, terms, pred, *targets)[0]
 
 
-def _fused_l1_ssim_cute_fwd(p: Array, t: Array) -> tuple[Array, Array]:
-    from .._src.cute.fused_loss import fused_loss_and_grad
-
-    loss, grad = fused_loss_and_grad(p, t)
-    return loss, grad
-
-
-def _fused_l1_ssim_cute_bwd(grad: Array, g: Array) -> tuple[Array, None]:
-    return g * grad, None
+def _kernel_loss_fwd(
+    kernel: Callable, terms: LossTerms, pred: Array, *targets: Array
+) -> tuple[Array, tuple]:
+    loss, grad = kernel(pred, targets, terms)
+    return loss, (grad, (None,) * len(targets))
 
 
-_fused_l1_ssim_cute_op.defvjp(vma_fwd(_fused_l1_ssim_cute_fwd), vma_bwd(_fused_l1_ssim_cute_bwd))
+def _kernel_loss_bwd(
+    kernel: Callable, terms: LossTerms, residuals: tuple, g: Array
+) -> tuple[Array | None, ...]:
+    del kernel, terms
+    grad, no_gradients = residuals
+    return g * grad, *no_gradients
 
 
-@jax.custom_vjp
-@vary_outputs
-def _fused_l1_ssim_pallas_op(p: Array, t: Array) -> Array:
-    from .._src.pallas.fused_loss import fused_loss_and_grad_pallas
-
-    loss, _ = fused_loss_and_grad_pallas(p, t)
-    return loss
+_kernel_loss.defvjp(vma_fwd(_kernel_loss_fwd), vma_bwd(_kernel_loss_bwd))
 
 
-def _fused_l1_ssim_pallas_fwd(p: Array, t: Array) -> tuple[Array, Array]:
-    from .._src.pallas.fused_loss import fused_loss_and_grad_pallas
-
-    loss, grad = fused_loss_and_grad_pallas(p, t)
-    return loss, grad
-
-
-def _fused_l1_ssim_pallas_bwd(grad: Array, g: Array) -> tuple[Array, None]:
-    return g * grad, None
-
-
-_fused_l1_ssim_pallas_op.defvjp(
-    vma_fwd(_fused_l1_ssim_pallas_fwd), vma_bwd(_fused_l1_ssim_pallas_bwd)
-)
-
-
-def fused_l1_ssim_loss(pred: Array, target: Array, ssim_lambda: float = 0.2) -> Array:
+def fused_l1_ssim_loss(
+    pred: Array,
+    target: Array | Sequence[Array],
+    ssim_lambda: float = 0.2,
+    *,
+    l2_lambda: float = 0.0,
+    window_size: int = 11,
+) -> Array:
     """Loss of 3DGS, ``(1 - ssim_lambda) * L1 + ssim_lambda * (1 - SSIM)``.
 
-    With ``ssim_lambda=0.2``, one GPU kernel computes the loss and its gradient.
+    One GPU kernel computes the loss and its gradient, for windows of 3 to 11 pixels.
 
     Args:
         pred: Images ``(H, W, 3)`` or ``(B, H, W, 3)``. A fourth channel is ignored.
-        target: Images of the same size with values in ``[0, 1]``, or ``uint8`` images.
+        target: Images of the same size with values in ``[0, 1]``, or ``uint8`` images. For ``B``
+            images, this can also be a sequence of arrays ``(H, W, 3)``.
         ssim_lambda: Weight of the structural dissimilarity.
+        l2_lambda: Weight of the mean squared error, which is added to the loss.
+        window_size: Width of the Gaussian window of SSIM in pixels, an odd number. Its standard
+            deviation is always 1.5 pixels.
     """
     pred = jnp.asarray(pred, dtype=jnp.float32)
-    target = jnp.asarray(target)
-    if pred.ndim == 4:
-        losses = [
-            fused_l1_ssim_loss(pred[i], target[i], ssim_lambda=ssim_lambda)
-            for i in range(pred.shape[0])
-        ]
-        return jnp.mean(jnp.stack(losses))
-    if abs(ssim_lambda - 0.2) < 1e-7 and pred.ndim == 3 and target.shape == (*pred.shape[:2], 3):
-        if pred.shape[-1] in (3, 4) and use_pallas(pred.dtype):
-            return _fused_l1_ssim_pallas_op(pred, target)
-        if pred.shape[-1] in (3, 4) and use_cute(pred.dtype):
-            return _fused_l1_ssim_cute_op(pred, target)
+    is_sequence = isinstance(target, (list, tuple))
+    targets = list(map(jnp.asarray, target)) if is_sequence else [jnp.asarray(target)]
+    kernel = _loss_kernel(pred.dtype, window_size)
+    if kernel is not None and pred.shape[-1] in (3, 4) and targets[0].shape[-1] == 3:
+        terms = LossTerms(1.0 - ssim_lambda, ssim_lambda, l2_lambda, window_size)
+        return _kernel_loss(kernel, terms, pred, *targets)
+    target = targets[0]
+    if is_sequence:
+        target = jnp.concatenate([x.reshape(-1) for x in targets]).reshape(*pred.shape[:-1], 3)
     if pred.shape[-1] == 4 and target.shape[-1] == 3:
         pred = pred[..., :3]
 
@@ -218,7 +218,8 @@ def fused_l1_ssim_loss(pred: Array, target: Array, ssim_lambda: float = 0.2) -> 
         else target.astype(jnp.float32)
     )
     l1 = jnp.mean(jnp.abs(pred - t_f))
-    return (1.0 - ssim_lambda) * l1 + ssim_lambda * ssim_loss(pred, t_f)
+    loss = (1.0 - ssim_lambda) * l1 + ssim_lambda * ssim_loss(pred, t_f, window_size)
+    return loss + l2_lambda * jnp.mean((pred - t_f) ** 2) if l2_lambda else loss
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5))

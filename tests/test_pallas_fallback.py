@@ -369,6 +369,24 @@ def test_fused_loss_with_a_fourth_channel_and_equal_pixels(dtype, backend):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("backend", _GPU_BACKENDS)
+@pytest.mark.parametrize("window_size", [3, 7, 11])
+@pytest.mark.parametrize("channels", [3, 4])
+def test_fused_loss_with_other_weights_and_windows(channels, window_size, backend):
+    rng = np.random.default_rng(705)
+    target = jnp.asarray(rng.integers(0, 256, size=(61, 140, 3)), dtype=jnp.uint8)
+    pred = jnp.asarray(rng.uniform(size=(61, 140, channels)), dtype=jnp.float32)
+    settings = {"ssim_lambda": 0.65, "l2_lambda": 6.0, "window_size": window_size}
+    results = {}
+    for name in (backend, "jax"):
+        with _backend_env(name):
+            results[name] = jax.value_and_grad(fused_l1_ssim_loss)(pred, target, **settings)
+    (loss, grad), (expected_loss, expected_grad) = results[backend], results["jax"]
+    np.testing.assert_allclose(loss, expected_loss, rtol=1e-5)
+    assert _rel_l2(grad, expected_grad) < 1e-5
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", _GPU_BACKENDS)
 def test_fused_loss_does_not_depend_on_the_tiles(monkeypatch, backend):
     fused_loss, fused_loss_and_grad = _fused_loss_module(backend)
     rng = np.random.default_rng(703)

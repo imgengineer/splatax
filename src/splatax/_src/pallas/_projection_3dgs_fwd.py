@@ -80,7 +80,7 @@ def _proj_3dgs_fwd_pallas(
     block = 128
     has_tc = bool(has_opa and tile_count_spec is not None)
     has_rows = row_inputs is not None
-    assert not has_rows or (has_tc and fuse_activations and B * C == 1)
+    assert not has_rows or (has_tc and fuse_activations and B == 1)
     inputs = (means_1d, quats_1d, scales_1d, covars_1d, vm_1d, k_1d, opa_1d, *(row_inputs or ()))
     n_in = len(inputs)
     # The tile-count (trainer) mode also writes one visibility word per 32 rows of each camera:
@@ -624,14 +624,14 @@ def _proj_3dgs_fwd_pallas(
                         if_row = scf.IfOp(has_tiles, [f32] * row_size, has_else=True)
                         with ir.InsertionPoint(if_row.then_block):
                             sh0 = [
-                                memref_d.load(sh0_ir, [arith.addi(idx3, arith.constant(idx_ty, c))])
+                                memref_d.load(sh0_ir, [arith.addi(bn3, arith.constant(idx_ty, c))])
                                 for c in range(3)
                             ]
                             colors = _mlir_sh_color(
                                 sh0,
                                 shn_ir,
-                                idx_i,
-                                lambda: _mlir_view_sh_bases(m_ir, idx3, vm_ir, c0_i32, True, 3),
+                                bn_i,
+                                lambda: _mlir_view_sh_bases(m_ir, bn3, vm_ir, bc, True, 3),
                                 bands=15,
                                 degree=memref_d.load(degree_ir, [arith.constant(idx_ty, 0)]),
                             )
