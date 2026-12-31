@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import itertools
 from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
-from typing import Literal
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -18,10 +20,10 @@ from jax import Array
 from .. import io
 from ..data._loading import Frame, image_shape, training_images
 from ..gaussians import Gaussians
-from ._ahead import compile_evaluations, compile_first_steps
-from ._batch import Batch
+from ._ahead import Phases, compile_evaluations, compile_first_steps, compile_phases
+from ._batch import MIN_SIZE, Batch, downsample_mask
 from ._checkpoint import load_checkpoint, save_checkpoint
-from ._config import TrainConfig
+from ._config import TrainConfig, downsampling, num_images
 from ._eval import evaluate
 from ._state import TrainState, create_state, rendered_gaussians
 from ._train_step import train_step
@@ -72,15 +74,17 @@ def train_and_evaluate(
     # Cameras at a single position have no extent.
     scene_scale = 1.1 * extent if extent > 0.0 else 1.0
     num_views, num_cameras = len(frames), max(f.camera_idx for f in frames) + 1
-    to_batch = _batch_maker(frames, config)
-    if resume_from is None and not config.resolution_schedule:
+    schedule = _schedule(frames, config)
+    makers = {
+        factor: _batch_maker(frames, config, factor) for factor in {x.factor for x in schedule}
+    }
+    phases = _phases(frames, config, schedule, makers)
+    if phases and resume_from is None:
         # Other threads do that while this one prepares the Gaussians.
-        kind = _memory_kind(config)
-        image = image_shape(frames, cache_images=config.cache_images, memory_kind=kind)
         compile_first_steps(
             config,
             len(points),
-            to_batch(0, image),
+            phases,
             scene_scale=scene_scale,
             num_views=num_views,
             num_cameras=num_cameras,
@@ -104,9 +108,10 @@ def train_and_evaluate(
         state = load_checkpoint(resume_from, state)
 
     evaluations = {}
-    with contextlib.closing(_batches(frames, config, state.step, to_batch)) as batches:
+    with contextlib.closing(_batches(frames, config, state.step, schedule, makers)) as batches:
         for batch in batches:
             state, metrics = train_step(state, batch)
+            compile_phases(state, phases)
             compile_evaluations(state, val_frames, eval_steps)
             step = state.step
             if (log_every > 0 and (step - 1) % log_every == 0) or step == config.max_steps:
@@ -130,32 +135,87 @@ def train_and_evaluate(
     return state, evaluations
 
 
+class _Images(NamedTuple):
+    """Number of images of a step, and the factor by which the host downsamples them."""
+
+    num: int
+    factor: int
+
+
+_BatchMaker = Callable[[int, Array], Batch]
+
+
+def _schedule(frames: list[Frame], config: TrainConfig) -> list[_Images]:
+    """The images of all steps."""
+    sizes = {(f.camera.width, f.camera.height) for f in frames}
+    images = [
+        _Images(num_images(config, step), downsampling(config, step))
+        for step in range(config.max_steps)
+    ]
+    if len(sizes) > 1 and any(x.num > 1 for x in images):
+        raise ValueError(f"batch_schedule needs images of the same size, got {sorted(sizes)}")
+    # If it is too much for some of the images, the steps downsample the others themselves.
+    smallest = min(map(min, sizes))
+    return [x if smallest // x.factor >= MIN_SIZE else x._replace(factor=1) for x in images]
+
+
+def _phases(
+    frames: list[Frame],
+    config: TrainConfig,
+    schedule: list[_Images],
+    makers: dict[int, _BatchMaker],
+) -> Phases:
+    """The steps from which on there are other images, and batches with their shapes."""
+    changes = [step for step, _ in (*config.batch_schedule, *config.resolution_schedule)]
+    if changes:
+        # `compile_ahead` then does not look further than the next of these steps.
+        changes.append(config.strategy.refine_stop_iter)
+    phases: dict[int, Batch | list[Batch]] = {}
+    for step in sorted({0, *changes}):
+        if step < len(schedule):
+            num, factor = schedule[step]
+            image = image_shape(
+                frames, cache_images=config.cache_images, memory_kind=None, factor=factor
+            )
+            batch = makers[factor](0, image)
+            phases[step] = batch if num == 1 else [batch] * num
+    return phases
+
+
 def _batches(
-    frames: list[Frame], config: TrainConfig, start: int, to_batch: Callable[[int, Array], Batch]
-) -> Generator[Batch, None, None]:
+    frames: list[Frame],
+    config: TrainConfig,
+    start: int,
+    schedule: list[_Images],
+    makers: dict[int, _BatchMaker],
+) -> Generator[Batch | list[Batch], None, None]:
     """The training images of the steps from ``start`` to ``config.max_steps``, in random order."""
     if start >= config.max_steps:
         return
     with training_images(
         frames,
-        steps=config.max_steps,
+        steps=sum(x.num for x in schedule),
         seed=config.seed,
-        start_step=start,
+        start_step=sum(x.num for x in schedule[:start]),
         cache_images=config.cache_images,
         num_workers=config.num_workers,
-        memory_kind=_memory_kind(config),
+        memory_kind=None,
+        factors=[x.factor for x in schedule[start:] for _ in range(x.num)],
     ) as images:
-        for i, image in images:
-            yield to_batch(i, jnp.asarray(image))
+        for num, factor in schedule[start:]:
+            batches = [
+                makers[factor](i, jnp.asarray(image)) for i, image in itertools.islice(images, num)
+            ]
+            yield batches[0] if num == 1 else batches
 
 
-def _memory_kind(config: TrainConfig) -> Literal["device"] | None:
-    # Images of a lower resolution are computed on the GPU, before the step.
-    return "device" if config.resolution_schedule else None
+def _batch_maker(frames: list[Frame], config: TrainConfig, factor: int) -> _BatchMaker:
+    """A function that combines the image of a frame with everything else that a step needs.
 
-
-def _batch_maker(frames: list[Frame], config: TrainConfig) -> Callable[[int, Array], Batch]:
-    """A function that combines the image of a frame with everything else that a step needs."""
+    The images are already downsampled by ``factor``.
+    """
+    if factor > 1:
+        frames = _downsampled_frames(frames, factor)
     cameras = [f.camera.to_cameras() for f in frames]
     ids: list[tuple[Array | None, Array | None]] = [(None, None)] * len(frames)
     if config.pose_opt or config.post_processing != "none":
@@ -165,7 +225,7 @@ def _batch_maker(frames: list[Frame], config: TrainConfig) -> Callable[[int, Arr
     masks = _packed_masks(frames)
 
     def to_batch(i: int, image: Array) -> Batch:
-        batch = Batch(cameras[i], image, *ids[i])
+        batch = Batch(cameras[i], image, *ids[i], factor=factor if factor > 1 else None)
         if depths is not None:
             batch = batch._replace(depth_points=depths[i][0], depth_values=depths[i][1])
         if masks is not None:
@@ -174,6 +234,27 @@ def _batch_maker(frames: list[Frame], config: TrainConfig) -> Callable[[int, Arr
         return batch
 
     return to_batch
+
+
+def _downsampled_frames(frames: list[Frame], factor: int) -> list[Frame]:
+    """The cameras, masks and depth points of images with blocks of ``factor`` pixels as pixels."""
+    masks: dict[int, np.ndarray] = {}
+    downsampled = []
+    for f in frames:
+        x, mask = f.camera, f.mask
+        camera = x.replace(
+            **{name: getattr(x, name) / factor for name in ("fx", "fy", "cx", "cy")},
+            width=x.width // factor,
+            height=x.height // factor,
+        )
+        if mask is not None:
+            # The frames of a camera still share their mask.
+            if id(mask) not in masks:
+                masks[id(mask)] = downsample_mask(mask[None], factor)[0]
+            mask = masks[id(mask)]
+        points = None if f.depth_points is None else f.depth_points / np.float32(factor)
+        downsampled.append(dataclasses.replace(f, camera=camera, mask=mask, depth_points=points))
+    return downsampled
 
 
 def _depth_samples(frames: list[Frame]) -> list[tuple[Array, Array]]:

@@ -8,14 +8,15 @@ from __future__ import annotations
 import functools
 import math
 import warnings
+from collections.abc import Sequence
 from typing import NamedTuple
 
 import jax
 import numpy as np
 from jax import Array
 
-from .._src.cameras import Cameras
 from .._src.kernel_utils import _check_isects, round_up_isects
+from ._batch import Batch, num_cameras
 from ._config import TrainConfig
 
 
@@ -56,13 +57,15 @@ def empty_record(device: jax.Device) -> Array:
     return jax.device_put(np.zeros((2,), dtype=np.int32), device)
 
 
-def pair_limits(buffer: PairBuffer, config: TrainConfig, cameras: Cameras, rows: int) -> PairLimits:
-    """Sizes for a step that renders ``rows`` Gaussians.
+def pair_limits(
+    buffer: PairBuffer, config: TrainConfig, batches: Sequence[Batch], rows: int
+) -> PairLimits:
+    """Sizes for a step that renders ``rows`` Gaussians for the cameras of ``batches``.
 
     It reserves a small buffer at first, and a larger one when that fills up.
     """
-    tile_size = config.tile_size
-    projected = rows * cameras.num_cameras
+    tile_size, cameras = config.tile_size, batches[0].cameras
+    projected = rows * num_cameras(batches)
     bound = projected * math.ceil(cameras.width / tile_size) * math.ceil(cameras.height / tile_size)
     default = min(bound, max(projected * (64 if tile_size <= 8 else 32), 8192))
     reserved = None

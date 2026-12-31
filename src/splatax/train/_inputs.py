@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import functools
+from collections.abc import Sequence
 from typing import Any, Literal, NamedTuple
 
 import jax
@@ -16,8 +17,8 @@ from jax import Array
 from .._src.backend import use_cute, use_pallas
 from .._src.compilation import CONCURRENT, jit
 from .._src.numerics import NO_AUTOTUNING
-from ..densify import MCMCStrategy
-from ._batch import Batch, is_on_host
+from ..densify import DefaultStrategy, FastStrategy, MCMCStrategy
+from ._batch import Batch, is_on_host, num_cameras
 from ._config import (
     TrainConfig,
     current_sh_degree,
@@ -111,8 +112,11 @@ def _numbers_at(config: TrainConfig, scene_scale: float, step: int) -> StepNumbe
     )
 
 
-def step_spec(state: TrainState, batch: Batch, max_intersections: int | None) -> StepSpec:
+def step_spec(
+    state: TrainState, batches: Sequence[Batch], max_intersections: int | None
+) -> StepSpec:
     """What to compile for the next step of ``state``."""
+    batch, num_images = batches[0], num_cameras(batches)
     config, step, cameras = state.config, int(state.step), batch.cameras
     backend: Literal["pallas", "cute", "jax"] = "jax"
     if use_pallas(jnp.float32):
@@ -125,13 +129,24 @@ def step_spec(state: TrainState, batch: Batch, max_intersections: int | None) ->
     has_shN = config.sh_degree > 0
     has_stats = uses_stats(config, step)
     strategy = config.strategy
+    absgrad = isinstance(strategy, FastStrategy) or (
+        isinstance(strategy, DefaultStrategy) and strategy.absgrad
+    )
 
     sh_degree = current_sh_degree(config, step)
+    has_aux = config.pose_opt or has_post or num_depths > 0 or not cameras.is_plain_pinhole
+    capacity, has_one_camera = state.params.means.shape[0], num_images == 1
+    fuses_cameras = (
+        not has_one_camera
+        and not has_aux
+        and backend == "pallas"
+        and _fuses_cameras(config, step, capacity)
+    )
     # The kernels of this back end take the degree as an argument.
     is_dynamic = (
         backend == "pallas"
         and has_shN
-        and cameras.num_cameras == 1
+        and (has_one_camera or fuses_cameras)
         and not jax.config.jax_enable_x64
     )
     return StepSpec(
@@ -144,17 +159,20 @@ def step_spec(state: TrainState, batch: Batch, max_intersections: int | None) ->
             if num_depths > 0
             else (config.normal_loss_depth if has_geometry else None),
             geometry=has_geometry,
+            # Only the statistics need these gradients.
+            absgrad=absgrad and has_stats,
             max_intersections=max_intersections,
         ),
         loss=loss_config(config, state.scene_scale, has_depth=num_depths > 0),
-        capacity=state.params.means.shape[0],
+        capacity=capacity,
         is_padded=config.use_bucketing,
-        num_cameras=cameras.num_cameras,
+        num_cameras=num_images,
         height=cameras.height,
         width=cameras.width,
         num_depths=num_depths,
         copies_images=is_on_host(batch.target_rgb),
-        has_aux=config.pose_opt or has_post or num_depths > 0 or not cameras.is_plain_pinhole,
+        fuses_cameras=fuses_cameras,
+        has_aux=has_aux,
         has_stats=has_stats,
         has_radii=uses_radii(config, step),
         noise=(strategy.noise_opacity_t, strategy.noise_opacity_k)
@@ -167,14 +185,35 @@ def step_spec(state: TrainState, batch: Batch, max_intersections: int | None) ->
         shn_gate=config.shn_active_ratio < 1.0
         and has_shN
         and backend == "pallas"
-        and cameras.num_cameras == 1,
+        and has_one_camera,
         tile_sampling=config.tile_bwd_keep_ratio < 1.0,
     )
 
 
+def _fuses_cameras(config: TrainConfig, step: int, capacity: int) -> bool:
+    """Whether the kernels of the Pallas backend can take several cameras of a step at once."""
+    from .._src.pallas._mgpu import _is_blackwell
+    from .._src.pallas.isect import _COMPACT_VIS_IDS_MIN
+
+    return (
+        _is_blackwell()
+        and config.method == "3dgs"
+        and config.sh_degree == 3
+        and config.shn_active_ratio == 1.0
+        and config.tile_bwd_keep_ratio == 1.0
+        and config.tile_size == 16
+        and not config.deterministic
+        and not uses_radii(config, step)
+        and not jax.config.jax_enable_x64
+        # The words with a bit for each Gaussian must not contain two cameras.
+        and capacity % 32 == 0
+        and capacity >= _COMPACT_VIS_IDS_MIN
+    )
+
+
 def step_arguments(
-    state: TrainState, batch: Batch, spec: StepSpec, numbers: StepNumbers
-) -> tuple[StepState, Batch, StepInputs]:
+    state: TrainState, batches: tuple[Batch, ...], spec: StepSpec, numbers: StepNumbers
+) -> tuple[StepState, tuple[Batch, ...], StepInputs]:
     """Arguments of ``compiled_step(spec)`` for the next step of ``state``."""
     config, step = state.config, int(state.step)
     scalar = functools.partial(_scalar, device=array_device(state.params.means))
@@ -205,7 +244,7 @@ def step_arguments(
         shn_threshold=scalar(state.shn_threshold) if spec.shn_gate else None,
         record=state.pairs.record,
     )
-    return arrays, batch, inputs
+    return arrays, batches, inputs
 
 
 def _tile_keep_ratio(config: TrainConfig, step: int) -> float:

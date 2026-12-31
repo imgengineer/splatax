@@ -4,6 +4,7 @@
 """Densification and pruning of the Gaussians during training."""
 
 from ._default import DefaultStats, DefaultStrategy
+from ._fast import FastStrategy
 from ._mcmc import MCMCStrategy
 from ._ops_common import remove, reset_opacities
 from ._ops_default import duplicate, split
@@ -14,6 +15,7 @@ from ._relocation import compute_relocation
 __all__ = [
     "DefaultStats",
     "DefaultStrategy",
+    "FastStrategy",
     "MCMCStrategy",
     "add_noise",
     "bucket_capacity",

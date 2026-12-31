@@ -1,0 +1,198 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Training steps with several images, and trainings whose steps change their images."""
+
+from __future__ import annotations
+
+import dataclasses
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from PIL import Image
+
+from _pallas_helpers import _backend_env
+from _training import record_compiled_steps, run_steps, seen_from, small_scene, state_arrays
+from splatax import Gaussians
+from splatax.data import ColmapCamera, Frame, pinned_host_sharding, training_images
+from splatax.densify import DefaultStrategy, FastStrategy
+from splatax.train import Batch, TrainConfig, _inputs, _loop, create_state, train_and_evaluate
+
+_BACKENDS = [
+    "jax",
+    pytest.param("cute", marks=[pytest.mark.gpu, pytest.mark.cute]),
+    pytest.param("pallas", marks=[pytest.mark.gpu, pytest.mark.pallas]),
+]
+#: The settings of a short training
+_FAST = {
+    "strategy": FastStrategy(refine_start_iter=0, refine_every=2, prune_every=4, cap_max=2048),
+    "ssim_lambda": 0.65,
+    "ssim_window": 3,
+    "l2_lambda": 6.0,
+    "scales_lr": 0.04,
+    "scales_lr_final": 0.01,
+}
+
+
+def _three_views(n: int = 60) -> tuple[Gaussians, Batch, list[Batch]]:
+    """Gaussians, a batch with three images, and the same images in a batch each."""
+    gaussians, batch = small_scene(n, sh_degree=1)
+    image = jnp.round(255 * batch.target_rgb).astype(jnp.uint8)
+    views = seen_from(batch._replace(target_rgb=image), 0.0, 0.1, -0.1)
+    views = views._replace(target_rgb=views.target_rgb.at[1].set(255 - image[0]))
+    return gaussians, views, [jax.tree.map(lambda x: x[i : i + 1], views) for i in range(3)]
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_images_in_several_batches_are_one_step(backend):
+    gaussians, views, parts = _three_views()
+    config = TrainConfig(sh_degree=1, shN_update_every=3, **_FAST)
+    batches = {"one": views, "several": parts}
+    if (pinned := pinned_host_sharding()[0]) is not None:
+        batches["on the host"] = [
+            x._replace(target_rgb=jax.device_put(x.target_rgb, pinned)) for x in parts
+        ]
+        batches["mixed"] = [*parts[:1], *batches["on the host"][1:]]
+    with _backend_env(backend):
+        results = {
+            name: run_steps(create_state(gaussians, config), images, range(4))
+            for name, images in batches.items()
+        }
+    state, losses = results.pop("one")
+    for name, (other, other_losses) in results.items():
+        np.testing.assert_allclose(other_losses, losses, rtol=1e-5, err_msg=name)
+        assert other.num_gaussians == state.num_gaussians
+        for field, x in state_arrays(state).items():
+            y = state_arrays(other)[field]
+            np.testing.assert_allclose(y, x, rtol=2e-3, atol=2e-5, err_msg=f"{name}: {field}")
+
+
+def test_batches_of_a_step_need_the_same_size():
+    gaussians, _, parts = _three_views()
+    _, other = small_scene(size=(40, 40))
+    state = create_state(gaussians, TrainConfig(sh_degree=1))
+    with pytest.raises(ValueError, match="at least one batch"):
+        run_steps(state, [], [0])
+    with pytest.raises(ValueError, match="same fields, image size and cameras"):
+        run_steps(state, [parts[0], other], [0])
+    with pytest.raises(ValueError, match="downsampled by 2, but step 0 needs 1"):
+        run_steps(state, parts[0]._replace(factor=2), [0])
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+@pytest.mark.parametrize("options", [{}, {"absgrad": True}, {"antialiased": True}], ids=str)
+def test_kernels_that_take_all_cameras_at_once(options, monkeypatch):
+    """They compute the same as the general functions."""
+    options = dict(options)
+    # Models with at least 16,384 rows use them.
+    gaussians, batch = small_scene(20_000, sh_degree=3, size=(200, 160), focal=250.0)
+    gaussians = gaussians.replace(log_scales=gaussians.log_scales - 1.5)
+    views = seen_from(batch, 0.0, 0.2, -0.2, 0.4)
+    strategy = DefaultStrategy(absgrad=options.pop("absgrad", False))
+    config = TrainConfig(strategy=strategy, storage="float32", shN_update_every=8, **options)
+    fuses, results = _inputs._fuses_cameras, []
+    with _backend_env("pallas"):
+        for is_fused in (False, True):
+            monkeypatch.setattr(_inputs, "_fuses_cameras", fuses if is_fused else lambda *_: False)
+            steps = record_compiled_steps(monkeypatch)
+            state, losses = run_steps(create_state(gaussians, config), views, range(5001, 5004))
+            assert {spec.fuses_cameras for spec in steps} == {is_fused}
+            results.append((state_arrays(state), losses))
+    (expected, losses), (got, new_losses) = results
+    np.testing.assert_allclose(new_losses, losses, rtol=1e-5)
+    np.testing.assert_array_equal(got["stats.count"], expected["stats.count"])
+    np.testing.assert_allclose(got["stats.grad2d"], expected["stats.grad2d"], rtol=1e-3, atol=1e-8)
+    for name, field in (("means", "means"), ("log_scales", "log_scales"), ("shN", "shN")):
+        change = expected[f"params.{name}"] - np.asarray(getattr(gaussians, field))
+        difference = got[f"params.{name}"] - expected[f"params.{name}"]
+        assert np.linalg.norm(difference) < 1e-3 * np.linalg.norm(change), name
+
+
+def _frames(tmp_path: Path, count: int, width: int, height: int) -> list[Frame]:
+    """Images of random colors from cameras on an arc."""
+    rng, frames = np.random.default_rng(5), []
+    for i in range(count):
+        path, viewmat = tmp_path / f"{i}_{width}.png", np.eye(4, dtype=np.float32)
+        Image.fromarray(rng.integers(0, 256, (height, width, 3), dtype=np.uint8)).save(path)
+        viewmat[0, 3] = 0.2 * i
+        size = (width / 2, height / 2, width, height)
+        frames.append(Frame(path, ColmapCamera(viewmat, 60.0, 60.0, *size), image_id=i))
+    return frames
+
+
+@pytest.mark.parametrize("cache_images", [True, False])
+def test_training_images_of_a_lower_resolution(tmp_path: Path, cache_images):
+    frames = _frames(tmp_path, 3, 37, 34)
+    factors = [2, 2, 1, 4, 1]
+    options = {"steps": 6, "start_step": 1, "cache_images": cache_images, "num_workers": 0}
+    with training_images(frames, factors=factors, **options) as images:
+        images = [(i, np.asarray(x)) for i, x in images]
+    with training_images(frames, **options) as full:
+        for (i, image), (j, x), factor in zip(images, full, factors, strict=True):
+            height, width = 34 // factor, 37 // factor
+            assert i == j and image.dtype == np.uint8 and image.shape == (1, height, width, 3)
+            blocks = np.asarray(x)[0, : height * factor, : width * factor].astype(float)
+            blocks = blocks.reshape(height, factor, width, factor, 3).mean(axis=(1, 3))
+            assert np.abs(image[0] - blocks).max() <= 0.5 + 1e-6
+    with pytest.raises(ValueError, match="factors needs 5 numbers, got 1"):
+        with training_images(frames, factors=[2], **options):
+            pass
+
+
+def test_schedules_change_the_images_of_the_steps(tmp_path: Path, monkeypatch):
+    frames = _frames(tmp_path, 5, 72, 66)
+    frames = [dataclasses.replace(f, mask=np.ones((66, 72), dtype=np.bool_)) for f in frames]
+    config = TrainConfig(
+        max_steps=9,
+        sh_degree=1,
+        batch_schedule=((7, 3), (8, 2)),
+        resolution_schedule=((4, 4), (6, 2)),
+        **_FAST | {"strategy": FastStrategy(refine_stop_iter=5, cap_max=2048)},
+    )
+    seen, train_step = [], _loop.train_step
+
+    def recorded(state, batch):
+        batches = [batch] if isinstance(batch, Batch) else batch
+        seen.append([(x.target_rgb.shape, x.factor) for x in batches])
+        for x in batches:
+            assert x.mask.shape == x.target_rgb.shape[:3]
+            scale = x.factor or 1
+            np.testing.assert_allclose(x.cameras.Ks[0, 0], [60 / scale, 0, 36 / scale])
+        return train_step(state, batch)
+
+    monkeypatch.setattr(_loop, "train_step", recorded)
+    points = np.random.default_rng(0).uniform(-0.5, 0.5, (40, 3)) + [0, 0, 3]
+    state, _ = train_and_evaluate(frames, points, np.full((40, 3), 0.5), config)
+    small, half, full = ((1, 16, 18, 3), 4), ((1, 33, 36, 3), 2), ((1, 66, 72, 3), None)
+    assert seen == [[small] * 3] * 4 + [[half] * 3] * 2 + [[full] * 3, [full] * 2, [full]]
+    # On a GPU, the arrays have their final size from the beginning.
+    capacity = 2048 if jax.default_backend() == "gpu" else 1024
+    assert state.step == 9 and state.params.means.shape == (capacity, 3)
+
+    # A resumed training goes on with the images that would have come next.
+    schedule = _loop._schedule(frames, config)
+    makers = {f: _loop._batch_maker(frames, config, f) for f in (1, 2, 4)}
+    images = [
+        [np.asarray(x.target_rgb) for x in ([batch] if isinstance(batch, Batch) else batch)]
+        for batch in _loop._batches(frames, config, 0, schedule, makers)
+    ]
+    resumed = _loop._batches(frames, config, 6, schedule, makers)
+    for batch, expected in zip(resumed, images[6:], strict=True):
+        batches = [batch] if isinstance(batch, Batch) else batch
+        for x, y in zip(batches, expected, strict=True):
+            np.testing.assert_array_equal(x.target_rgb, y)
+
+    with pytest.raises(ValueError, match="batch_schedule needs images of the same size"):
+        train_and_evaluate([*frames, *_frames(tmp_path, 1, 80, 66)], points, points, config)
+    with pytest.raises(ValueError, match="num_images >= 1"):
+        TrainConfig(batch_schedule=((10, 0),))
+
+
+def test_small_images_keep_their_size(tmp_path: Path):
+    config = TrainConfig(max_steps=2, resolution_schedule=((1, 4),))
+    schedule = _loop._schedule(_frames(tmp_path, 2, 60, 40), config)
+    assert [x.factor for x in schedule] == [1, 1]

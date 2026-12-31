@@ -75,6 +75,9 @@
 .. autoclass:: MCMCStrategy
    :members:
 
+.. autoclass:: FastStrategy
+   :members:
+
 算子
 ----
 

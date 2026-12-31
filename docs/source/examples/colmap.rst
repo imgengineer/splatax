@@ -37,6 +37,31 @@
        --factor 4 --normalize --test-every 8 \
        --deterministic --steps 30000 --output results/garden_det.ply
 
+.. _fast-training:
+
+1,000 步以内的训练（``--strategy fast``）
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``--strategy fast`` 用 1,000 步达到默认训练 30,000 步的质量：
+
+.. code-block:: bash
+
+   uv run splatax-train /path/to/360_v2/garden \
+       --factor 4 --normalize --test-every 8 \
+       --strategy fast --output results/garden_fast.ply
+
+这些设置由 :meth:`splatax.train.TrainConfig.fast` 返回，来自 `InstantGS <https://arxiv.org/abs/2612.29510>`_ 的思路：
+
+* 每步用四张图像训练，最后五分之一的步用两张（``TrainConfig.batch_schedule``）。图像开始时只有原宽度的四分之一，走完 60% 的步数后才是原尺寸。
+* 损失为 0.35 L1 + 0.65 (1 − SSIM) + 6 L2，SSIM 的窗口为 3 × 3 像素。
+* :class:`splatax.densify.FastStrategy` 沿最长轴分裂高斯，并有三次各去掉四分之一的高斯：去掉后对损失影响最小的那些。
+* 尺度、旋转与高阶球谐的学习率更高，不透明度的学习率在训练中下降。
+
+使用 ``--steps`` 时，所有这些时间点按比例缩放。步数越多结果越好：2,000 步就超过默认训练的质量。所有图像的尺寸必须相同。数组从一开始就容得下 ``--cap-max``\ （2,500,000）个高斯，因此场景变大时不需要重新编译。对较小的场景，调低这个上限会稍快，也更省显存。
+
+其他选项
+^^^^^^^^
+
 ``--strategy mcmc`` 同时采用 3DGS-MCMC 的初始化与正则化设置（``--init-opacity 0.5 --init-scale 0.1 --opacity-reg 0.01 --scale-reg 0.01``），高斯数量最多增长到 ``--cap-max``\ （默认 ``1000000``）；命令行中显式给出的选项优先。在 Python 中，初始不透明度和尺度是 :meth:`splatax.Gaussians.from_points` 的参数，``opacity_reg`` 与 ``scale_reg`` 是 :class:`splatax.train.TrainConfig` 的字段，它们不随 ``strategy`` 改变。
 
 ``--absgrad``、``--grow-grad2d`` 与 ``--prune-opa`` 设置 :class:`splatax.densify.DefaultStrategy` 的字段。与 gsplat 一样，``--absgrad`` 还会把 ``--grow-grad2d`` 的默认值由 0.0002 提高到 0.0006，``--mode 2dgs`` 会把 ``--prune-opa`` 的默认值由 0.005 提高到 0.05。使用 ``--mode 2dgs`` 时，``--normal-loss-weight 0.05`` 与 ``--dist-loss-weight 0.01`` 启用 2DGS 的正则项，默认分别在第 7000 步与第 3000 步之后生效（由 ``--normal-start-iter`` 与 ``--dist-start-iter`` 指定）。``--eval-steps`` 在训练途中也评估验证视角。

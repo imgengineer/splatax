@@ -12,7 +12,7 @@ from typing import Any, Literal, get_args
 import numpy as np
 
 from ..data._loading import DEFAULT_NUM_WORKERS
-from ..densify import DefaultStrategy, MCMCStrategy
+from ..densify import DefaultStrategy, FastStrategy, MCMCStrategy
 from ..rendering._config import DepthMode, RenderMethod
 
 PostProcessing = Literal["none", "bilateral_grid", "ppisp"]
@@ -66,11 +66,16 @@ class TrainConfig:
     Attributes:
         method: ``"3dgs"``, ``"2dgs"`` or ``"3dgut"``, see :class:`~splatax.RenderConfig`. Cameras
             with lens distortion or a rolling shutter always render with ``"3dgut"``.
-        strategy: How the number of Gaussians changes: :class:`~splatax.densify.DefaultStrategy` or
-            :class:`~splatax.densify.MCMCStrategy`. With ``"3dgut"``, only the latter adds
+        strategy: How the number of Gaussians changes: :class:`~splatax.densify.DefaultStrategy`,
+            :class:`~splatax.densify.MCMCStrategy` or, for short trainings,
+            :class:`~splatax.densify.FastStrategy`. With ``"3dgut"``, only the second one adds
             Gaussians.
-        max_steps: Number of steps of :func:`train_and_evaluate`, and length of the decay to
-            ``means_lr_final``.
+        max_steps: Number of steps of :func:`train_and_evaluate`, and length of the decays of the
+            learning rates.
+        batch_schedule: Pairs ``(until_step, num_images)``. :func:`train_and_evaluate` trains with
+            the ``num_images`` of the first pair with ``step < until_step``, and with one image per
+            step after the last pair. The images need the same size. The loss is their mean, and all
+            learning rates are multiplied by their number divided by the largest one.
         sh_degree: Highest degree of the spherical harmonics (SH) that represent the colors.
         sh_degree_interval: Steps between the activations of two SH degrees, starting with
             degree 0.
@@ -84,8 +89,12 @@ class TrainConfig:
         means_lr_delay_steps: Length of a warm-up of the decaying learning rate in steps.
         means_lr_delay_mult: Factor on the learning rate at the start of this warm-up.
         scales_lr: Learning rate of the logarithmic scales.
+        scales_lr_final: Learning rate of the scales after an exponential decay over ``max_steps``.
+            ``None`` keeps ``scales_lr``.
         opacities_lr: Learning rate of the opacity logits.
+        opacities_lr_final: The same as ``scales_lr_final`` for the opacity logits.
         quats_lr: Learning rate of the quaternions.
+        quats_lr_final: The same as ``scales_lr_final`` for the quaternions.
         sh0_lr: Learning rate of the SH coefficients of degree 0.
         shN_lr: Learning rate of the SH coefficients of higher degrees, ``shN``.
         storage: Types of the arrays between two steps. The steps compute with float32.
@@ -113,7 +122,9 @@ class TrainConfig:
         tile_bwd_stop_iter: First step after this sampling. ``None`` samples until the end.
         adam_bias_correction: Whether to correct the bias of the Adam moments.
         ssim_lambda: Weight of the SSIM term in the image loss
-            ``(1 - ssim_lambda) * L1 + ssim_lambda * (1 - SSIM)``.
+            ``(1 - ssim_lambda) * L1 + ssim_lambda * (1 - SSIM) + l2_lambda * L2``.
+        ssim_window: Width of the window of SSIM in pixels, an odd number.
+        l2_lambda: Weight of the mean squared error in the image loss.
         opacity_reg: Weight of the mean opacity in the loss.
         scale_reg: Weight of the mean scale in the loss.
         normal_loss_weight: Weight of the loss between the rendered normals and the normals of the
@@ -165,8 +176,9 @@ class TrainConfig:
     """
 
     method: RenderMethod = "3dgs"
-    strategy: DefaultStrategy | MCMCStrategy = DefaultStrategy()
+    strategy: DefaultStrategy | FastStrategy | MCMCStrategy = DefaultStrategy()
     max_steps: int = 30_000
+    batch_schedule: tuple[tuple[int, int], ...] = ()
     sh_degree: int = 3
     sh_degree_interval: int = 1000
     init_opacity: float = 0.1
@@ -176,8 +188,11 @@ class TrainConfig:
     means_lr_delay_steps: int = 0
     means_lr_delay_mult: float = 1.0
     scales_lr: float = 5e-3
+    scales_lr_final: float | None = None
     opacities_lr: float = 5e-2
+    opacities_lr_final: float | None = None
     quats_lr: float = 1e-3
+    quats_lr_final: float | None = None
     sh0_lr: float = 2.5e-3
     shN_lr: float = 2.5e-3 / 20.0
     storage: Storage = "compact"
@@ -191,6 +206,8 @@ class TrainConfig:
     tile_bwd_stop_iter: int | None = None
     adam_bias_correction: bool = True
     ssim_lambda: float = 0.2
+    ssim_window: int = 11
+    l2_lambda: float = 0.0
     opacity_reg: float = 0.0
     scale_reg: float = 0.0
     normal_loss_weight: float = 0.0
@@ -226,8 +243,14 @@ class TrainConfig:
 
     def __post_init__(self) -> None:
         # Tuples keep the settings hashable.
-        schedule = tuple(sorted((int(s), int(f)) for s, f in self.resolution_schedule))
-        object.__setattr__(self, "resolution_schedule", schedule)
+        for name in ("resolution_schedule", "batch_schedule"):
+            pairs = tuple(sorted((int(s), int(x)) for s, x in getattr(self, name)))
+            object.__setattr__(self, name, pairs)
+            if any(until < 0 or x < 1 for until, x in pairs):
+                what = "factor" if name == "resolution_schedule" else "num_images"
+                raise ValueError(
+                    f"{name} entries must be (until_step >= 0, {what} >= 1), got {pairs}"
+                )
         object.__setattr__(self, "bilateral_grid_shape", tuple(self.bilateral_grid_shape))
 
         choices: dict[str, tuple[Any, ...]] = {
@@ -240,16 +263,13 @@ class TrainConfig:
         for name, allowed in choices.items():
             if getattr(self, name) not in allowed:
                 raise ValueError(f"{name} must be one of {allowed}, got {getattr(self, name)!r}")
-        if not isinstance(self.strategy, (DefaultStrategy, MCMCStrategy)):
+        if not isinstance(self.strategy, (DefaultStrategy, FastStrategy, MCMCStrategy)):
             raise ValueError(
-                f"strategy must be a DefaultStrategy or an MCMCStrategy, got {self.strategy!r}"
+                "strategy must be a DefaultStrategy, a FastStrategy or an MCMCStrategy, got "
+                f"{self.strategy!r}"
             )
-        for until, factor in schedule:
-            if until < 0 or factor < 1:
-                raise ValueError(
-                    "resolution_schedule entries must be (until_step >= 0, factor >= 1), "
-                    f"got {(until, factor)}"
-                )
+        if self.ssim_window < 1 or self.ssim_window % 2 == 0:
+            raise ValueError(f"ssim_window must be odd and positive, got {self.ssim_window}")
         if not 1 <= self.shN_update_every <= 32:
             raise ValueError(f"shN_update_every must be in [1, 32], got {self.shN_update_every}")
         for name in ("shn_active_ratio", "tile_bwd_keep_ratio"):
@@ -262,36 +282,83 @@ class TrainConfig:
         if self.antialiased and self.method != "3dgs":
             raise ValueError(f"antialiased=True requires method='3dgs', got {self.method!r}")
 
+    @classmethod
+    def fast(cls, max_steps: int = 1000, **settings: Any) -> TrainConfig:
+        """Settings of a short training with the quality of the default one of 30,000 steps.
+
+        They follow `InstantGS <https://arxiv.org/abs/2612.29510>`_. A step trains with four images,
+        and near the end with two. The images are small at first. The loss compares them with a
+        small window of SSIM and the squared error, the learning rates are higher and fall faster,
+        and :class:`~splatax.densify.FastStrategy` adds the Gaussians.
+
+        Args:
+            max_steps: Number of steps, with which all other points in time scale.
+            settings: Other fields of this class.
+        """
+
+        def at(fraction: float) -> int:
+            return max(round(fraction * max_steps), 1)
+
+        strategy = FastStrategy(
+            refine_start_iter=at(0.06),
+            refine_stop_iter=at(0.7),
+            refine_every=at(0.04),
+            prune_every=5 * at(0.04),
+        )
+        defaults: dict[str, Any] = {
+            "strategy": strategy,
+            "batch_schedule": ((at(0.8), 4), (max_steps, 2)),
+            "resolution_schedule": ((at(0.4), 4), (at(0.6), 2)),
+            "sh_degree_interval": at(0.2),
+            "init_opacity": 0.2,
+            "means_lr_final": 5e-6,
+            "scales_lr": 0.04,
+            "scales_lr_final": 0.01,
+            "opacities_lr_final": 0.01,
+            "quats_lr": 4e-3,
+            "quats_lr_final": 2e-3,
+            "shN_lr": 1e-3,
+            "ssim_lambda": 0.65,
+            "ssim_window": 3,
+            "l2_lambda": 6.0,
+        }
+        return cls(max_steps=max_steps, **defaults | settings)
+
 
 def means_learning_rate(config: TrainConfig, scene_scale: float, step: int) -> float:
     """Learning rate of the positions at step ``step``: log-linear decay with a sine warm-up."""
     first = config.means_lr * scene_scale
     if config.means_lr_final is None:
         return first
-    last = config.means_lr_final * scene_scale
-    if first <= 0.0 and last <= 0.0:
-        return 0.0
     delay = 1.0
     if config.means_lr_delay_steps > 0:
         fraction = min(max(step / config.means_lr_delay_steps, 0.0), 1.0)
         mult = config.means_lr_delay_mult
         delay = mult + (1.0 - mult) * math.sin(0.5 * math.pi * fraction)
+    return delay * _decayed(config, first, config.means_lr_final * scene_scale, step)
+
+
+def _decayed(config: TrainConfig, first: float, last: float | None, step: int) -> float:
+    """Learning rate at step ``step`` with an exponential decay from ``first`` to ``last``."""
+    if last is None or (first <= 0.0 and last <= 0.0):
+        return first
     t = min(max(step / max(config.max_steps, 1), 0.0), 1.0)
-    return delay * math.exp(
-        math.log(max(first, 1e-30)) * (1.0 - t) + math.log(max(last, 1e-30)) * t
-    )
+    return math.exp(math.log(max(first, 1e-30)) * (1.0 - t) + math.log(max(last, 1e-30)) * t)
 
 
 def learning_rates(config: TrainConfig, means_lr: float, step: int) -> np.ndarray:
     """Learning rates of the parameters in the order of ``NAMES``, with the bias correction."""
     rates = [
         means_lr,
-        config.scales_lr,
-        config.quats_lr,
-        config.opacities_lr,
+        _decayed(config, config.scales_lr, config.scales_lr_final, step),
+        _decayed(config, config.quats_lr, config.quats_lr_final, step),
+        _decayed(config, config.opacities_lr, config.opacities_lr_final, step),
         config.sh0_lr,
         config.shN_lr,
     ]
+    if config.batch_schedule:
+        factor = num_images(config, step) / max(n for _, n in config.batch_schedule)
+        rates = [rate * factor for rate in rates]
     if config.adam_bias_correction:
         second = math.sqrt(1.0 - B2 ** (step + 1))
         first = [1.0 - B1 ** (step + 1)] * len(rates)
@@ -299,6 +366,16 @@ def learning_rates(config: TrainConfig, means_lr: float, step: int) -> np.ndarra
             first[-1] = 1.0  # There are no first moments.
         rates = [rate * (second / f) for rate, f in zip(rates, first, strict=True)]
     return np.asarray(rates, dtype=np.float32)
+
+
+def num_images(config: TrainConfig, step: int) -> int:
+    """Number of images of step ``step``."""
+    return next((n for until, n in config.batch_schedule if step < until), 1)
+
+
+def downsampling(config: TrainConfig, step: int) -> int:
+    """Factor by which the images of step ``step`` are downsampled."""
+    return next((f for until, f in config.resolution_schedule if step < until), 1)
 
 
 def current_sh_degree(config: TrainConfig, step: int) -> int:

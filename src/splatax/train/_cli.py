@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import get_args
 
@@ -23,7 +25,7 @@ from ..data._colmap import (
     load_colmap_points,
 )
 from ..data._loading import DEFAULT_NUM_WORKERS, Frame, parse_cache_images_arg
-from ..densify import DefaultStrategy, MCMCStrategy
+from ..densify import DefaultStrategy, FastStrategy, MCMCStrategy
 from ._compilation_cache import enable_compilation_cache
 from ._config import Storage, TrainConfig, parse_resolution_schedule_arg
 from ._loop import train_and_evaluate
@@ -37,7 +39,8 @@ def main(argv: list[str] | None = None) -> None:
     ``--output`` (``splats.ply`` by default). With ``--checkpoint-dir``, a checkpoint is saved
     after each step in ``--save-steps`` (7000 by default) and after the last step; with
     ``--test-every N``, every ``N``-th view is held out and evaluated after the last step.
-    ``--strategy mcmc`` also selects the initialization and the regularization of 3DGS-MCMC.
+    ``--strategy mcmc`` also selects the initialization and the regularization of 3DGS-MCMC, and
+    ``--strategy fast`` the settings of :meth:`TrainConfig.fast`.
     ``splatax-train --help`` lists all options.
 
     Args:
@@ -67,7 +70,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--no-undistort", action="store_true", help="Keep native distortion for 3DGUT"
     )
-    parser.add_argument("--steps", type=int, default=30_000)
+    parser.add_argument(
+        "--steps", type=int, default=30_000, help="Default: 30000, with --strategy fast 1000"
+    )
     parser.add_argument("--mode", choices=("3dgs", "2dgs", "3dgut"), default="3dgs")
     parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
     parser.add_argument(
@@ -76,7 +81,13 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--antialiased", action="store_true", help="Mip-Splatting antialiasing (3DGS only)"
     )
-    parser.add_argument("--strategy", choices=("default", "mcmc"), default="default")
+    parser.add_argument(
+        "--strategy",
+        choices=("default", "mcmc", "fast"),
+        default="default",
+        help="fast reaches the quality of the default training within 1000 steps with four images "
+        "each (see splatax.train.TrainConfig.fast)",
+    )
     parser.add_argument(
         "--absgrad",
         action="store_true",
@@ -86,18 +97,20 @@ def main(argv: list[str] | None = None) -> None:
         "--grow-grad2d",
         type=float,
         default=0.0002,
-        help="Gradient above which --strategy default clones or splits a Gaussian (default: "
-        "0.0002, with --absgrad 0.0006)",
+        help="Gradient above which a Gaussian is cloned or split (default: 0.0002, with --absgrad "
+        "0.0006, with --strategy fast 0.00045)",
     )
     parser.add_argument(
         "--prune-opa",
         type=float,
         default=0.005,
-        help="Opacity below which --strategy default removes a Gaussian (default: 0.005, with "
-        "--mode 2dgs 0.05)",
+        help="Opacity below which a Gaussian is removed (default: 0.005, with --mode 2dgs 0.05)",
     )
     parser.add_argument(
-        "--init-opacity", type=float, default=0.1, help="Default: 0.1, with --strategy mcmc 0.5"
+        "--init-opacity",
+        type=float,
+        default=0.1,
+        help="Default: 0.1, with --strategy mcmc 0.5, with --strategy fast 0.2",
     )
     parser.add_argument(
         "--init-scale",
@@ -145,14 +158,15 @@ def main(argv: list[str] | None = None) -> None:
         "--cap-max",
         type=int,
         default=1_000_000,
-        help="Maximum number of Gaussians with --strategy mcmc (default: 1000000)",
+        help="Largest number of Gaussians with --strategy mcmc (default: 1000000) and --strategy "
+        "fast (2500000)",
     )
     parser.add_argument(
         "--means-lr-final",
         type=float,
         default=1.6e-6,
         help="Learning rate of the positions at the last step, after an exponential decay from "
-        "1.6e-4 (default: 1.6e-6)",
+        "1.6e-4 (default: 1.6e-6, with --strategy fast 5e-6)",
     )
     parser.add_argument(
         "--storage",
@@ -223,7 +237,7 @@ def main(argv: list[str] | None = None) -> None:
         default="",
         help=(
             "Comma-separated 'until_step:factor' box-downsampling schedule, e.g. "
-            "'4000:4,10000:2' (default: disabled)."
+            "'4000:4,10000:2' (default: disabled, with --strategy fast '400:4,600:2')."
         ),
     )
     parser.add_argument(
@@ -323,6 +337,16 @@ def main(argv: list[str] | None = None) -> None:
     if args.strategy == "mcmc":
         # The settings of 3DGS-MCMC. Options given on the command line take precedence.
         parser.set_defaults(init_opacity=0.5, init_scale=0.1, opacity_reg=0.01, scale_reg=0.01)
+    if args.strategy == "fast":
+        fast = TrainConfig.fast()
+        assert isinstance(fast.strategy, FastStrategy)
+        parser.set_defaults(
+            steps=fast.max_steps,
+            init_opacity=fast.init_opacity,
+            means_lr_final=fast.means_lr_final,
+            grow_grad2d=fast.strategy.grow_grad2d,
+            cap_max=fast.strategy.cap_max,
+        )
     if args.absgrad:
         parser.set_defaults(grow_grad2d=0.0006)
     if args.mode == "2dgs":
@@ -398,8 +422,19 @@ def _start_gpu() -> None:
 
 
 def _config(args: argparse.Namespace) -> TrainConfig:
-    strategy: DefaultStrategy | MCMCStrategy
-    if args.strategy == "mcmc":
+    make: Callable[..., TrainConfig] = TrainConfig
+    strategy: DefaultStrategy | FastStrategy | MCMCStrategy
+    schedule = {"resolution_schedule": parse_resolution_schedule_arg(args.resolution_schedule)}
+    if args.strategy == "fast":
+        make = TrainConfig.fast
+        fast = make(args.steps).strategy
+        assert isinstance(fast, FastStrategy)
+        strategy = dataclasses.replace(
+            fast, grow_grad2d=args.grow_grad2d, prune_opa=args.prune_opa, cap_max=args.cap_max
+        )
+        if not args.resolution_schedule:
+            schedule = {}
+    elif args.strategy == "mcmc":
         strategy = MCMCStrategy(cap_max=args.cap_max)
     else:
         strategy = DefaultStrategy(
@@ -411,7 +446,7 @@ def _config(args: argparse.Namespace) -> TrainConfig:
             post_prune_stop_iter=args.post_prune_stop_iter,
             post_prune_opa=args.post_prune_opa,
         )
-    return TrainConfig(
+    return make(
         method=args.mode,
         strategy=strategy,
         max_steps=args.steps,
@@ -432,7 +467,6 @@ def _config(args: argparse.Namespace) -> TrainConfig:
         shn_active_ratio=args.shn_active_ratio,
         shn_active_start_iter=args.shn_active_start_iter,
         shn_active_update_every=args.shn_active_update_every,
-        resolution_schedule=parse_resolution_schedule_arg(args.resolution_schedule),
         tile_bwd_keep_ratio=args.tile_bwd_keep_ratio,
         tile_bwd_start_iter=args.tile_bwd_start_iter,
         tile_bwd_stop_iter=args.tile_bwd_stop_iter,
@@ -445,4 +479,5 @@ def _config(args: argparse.Namespace) -> TrainConfig:
         cache_images=parse_cache_images_arg(args.cache_images),
         num_workers=args.num_workers,
         normalize=args.normalize,
+        **schedule,
     )

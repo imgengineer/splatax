@@ -29,6 +29,8 @@ class LossConfig(NamedTuple):
     """Settings of the loss that a step is compiled for."""
 
     ssim_lambda: float
+    ssim_window: int
+    l2_lambda: float
     opacity_reg: float
     scale_reg: float
     normal_loss_depth: DepthMode
@@ -47,6 +49,8 @@ def loss_config(config: TrainConfig, scene_scale: float, *, has_depth: bool) -> 
     }[config.post_processing]
     return LossConfig(
         ssim_lambda=config.ssim_lambda,
+        ssim_window=config.ssim_window,
+        l2_lambda=config.l2_lambda,
         opacity_reg=config.opacity_reg,
         scale_reg=config.scale_reg,
         normal_loss_depth=config.normal_loss_depth,
@@ -168,9 +172,16 @@ def image_loss(
         )
     target = batch.target_rgb
     if batch.mask is not None:
+        target = jnp.concatenate(target) if isinstance(target, tuple) else target
         rgb = jnp.where(batch.mask[..., None], rgb, 0)
         target = jnp.where(batch.mask[..., None], target, 0)
-    loss = fused_l1_ssim_loss(rgb, target, ssim_lambda=config.ssim_lambda)
+    loss = fused_l1_ssim_loss(
+        rgb,
+        target,
+        ssim_lambda=config.ssim_lambda,
+        l2_lambda=config.l2_lambda,
+        window_size=config.ssim_window,
+    )
     if geometry_weights is not None:
         normal_weight, dist_weight = geometry_weights
         if geometry_backend is not None:

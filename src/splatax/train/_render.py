@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 from .._src.cameras import Cameras
-from ..densify import DefaultStrategy
 from ..rendering._config import DepthMode, RenderConfig
 from ._config import TrainConfig
 
@@ -18,11 +17,13 @@ def render_config(
     *,
     depth: DepthMode | None = None,
     geometry: bool = False,
+    absgrad: bool = False,
     max_intersections: int | None = None,
 ) -> RenderConfig:
     """Settings that render ``cameras`` with the method of ``config``.
 
-    ``geometry`` asks for the normals and the depth distortion of the 2DGS losses.
+    ``geometry`` asks for the normals and the depth distortion of the 2DGS losses, and ``absgrad``
+    for the gradients of AbsGS.
     """
     method = config.method
     if not cameras.is_plain_pinhole:
@@ -30,7 +31,6 @@ def render_config(
             raise ValueError("method='2dgs' needs pinhole cameras without distortion")
         method = "3dgut"
     near, far = (0.2, 200.0) if method == "2dgs" else (0.01, 1e10)
-    strategy = config.strategy
     return RenderConfig(
         method=method,
         sh_degree=sh_degree,
@@ -42,6 +42,6 @@ def render_config(
         antialiased=config.antialiased,
         tile_size=config.tile_size,
         max_intersections=max_intersections,
-        absgrad=isinstance(strategy, DefaultStrategy) and strategy.absgrad,
+        absgrad=absgrad,
         deterministic=config.deterministic,
     )

@@ -361,7 +361,7 @@ def test_step_hands_every_gradient_to_the_optimizer_kernel(monkeypatch, method, 
     }
     out = _step.compiled_step.__wrapped__(spec)(
         StepState(zeros(), zeros(), zeros(), pending, *(jnp.zeros(2) for _ in range(3))),
-        Batch(cameras, jnp.zeros((1, 16, 16, 3))),
+        (Batch(cameras, jnp.zeros((1, 16, 16, 3))),),
         StepInputs(**values),
     )
     assert len(activated) == (1 if has_aux else 0)

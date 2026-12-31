@@ -489,6 +489,30 @@ def test_train_command_passes_its_options_to_the_config(options, expected):
     assert {name: values[name] for name in expected} == expected
 
 
+def test_settings_of_a_fast_training():
+    """``--strategy fast`` uses ``TrainConfig.fast``, except for the options that are given."""
+    others = {"normalize": False, "normal_start_iter": 7000, "dist_start_iter": 3000}
+    assert _config_of_the_command("--strategy", "fast") == TrainConfig.fast(**others)
+    options = ["--steps", "500", "--grow-grad2d", "0.001", "--cap-max", "5000", "--seed", "1"]
+    config = _config_of_the_command("--strategy", "fast", *options, "--init-opacity", "0.3")
+    fast = TrainConfig.fast(500)
+    strategy = dataclasses.replace(fast.strategy, grow_grad2d=0.001, cap_max=5000)
+    assert config == dataclasses.replace(
+        fast, strategy=strategy, seed=1, init_opacity=0.3, **others
+    )
+    config = _config_of_the_command("--strategy", "fast", "--resolution-schedule", "100:2")
+    assert config.resolution_schedule == ((100, 2),) and config.max_steps == 1000
+
+    # All points in time scale with the number of steps.
+    assert fast.batch_schedule == ((400, 4), (500, 2)) and fast.sh_degree_interval == 100
+    assert fast.resolution_schedule == ((200, 4), (300, 2))
+    assert fast.strategy.refine_every == 20 and fast.strategy.prune_every == 100
+    steps = [s for s in range(1000) if TrainConfig.fast().strategy.refines_at(s)]
+    assert steps == list(range(80, 700, 40))
+    tiny = TrainConfig.fast(3)
+    assert tiny.strategy.prune_every % tiny.strategy.refine_every == 0
+
+
 def test_train_command_rejects_antialiasing_that_would_have_no_effect(tmp_path: Path, capsys):
     with pytest.raises(SystemExit):
         main([str(tmp_path), "--mode", "2dgs", "--antialiased"])

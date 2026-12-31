@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import NamedTuple
 
 import jax.numpy as jnp
@@ -24,8 +25,8 @@ from ._state import (
     TrainState,
     array_device,
     empty_stats,
+    final_capacity,
     from_dict,
-    training_capacity,
     up_to_date,
     uses_stats,
 )
@@ -45,7 +46,7 @@ class Metrics(NamedTuple):
     num_gaussians: int
 
 
-def train_step(state: TrainState, batch: Batch) -> tuple[TrainState, Metrics]:
+def train_step(state: TrainState, batch: Batch | Sequence[Batch]) -> tuple[TrainState, Metrics]:
     """Update the Gaussians with one step of Adam, and densify or prune them if that is due.
 
     The new state takes over the memory of the old one, whose arrays can not be used afterwards::
@@ -59,17 +60,18 @@ def train_step(state: TrainState, batch: Batch) -> tuple[TrainState, Metrics]:
 
     Args:
         state: State of :func:`create_state` or of the last step.
-        batch: Training images.
+        batch: Training images. A step also takes several batches with images of the same size, which
+            it trains with together.
 
     Returns:
         The new state and the metrics of the step.
     """
     config, step, n = state.config, int(state.step), int(state.num_gaussians)
+    images = prepared(batch, config, step)
     if step % 100 == 0:
         compile_ahead(state, batch)
-    images = prepared(batch, config, step)
     capacity, device = state.params.means.shape[0], array_device(state.params.means)
-    limits = pair_limits(state.pairs, config, images.cameras, capacity)
+    limits = pair_limits(state.pairs, config, images, capacity)
     spec = step_spec(state, images, limits.reserved)
     num_merged = num_merged_steps(config, spec.num_cameras)
     has_slots = state.pending.slots == (num_merged, spec.num_cameras)
@@ -122,8 +124,8 @@ def train_step(state: TrainState, batch: Batch) -> tuple[TrainState, Metrics]:
         pairs = check_pairs(pairs, limits)
     if ends_stats:
         stats = empty_stats(config, step + 1, 1, device, stats.num_initial)
-        if training_capacity(config, n) < arrays.capacity:
-            shrink(arrays, training_capacity(config, n))
+        if (size := final_capacity(config, n, arrays.capacity)) < arrays.capacity:
+            shrink(arrays, size)
     state = state.replace(
         step=step + 1,
         num_gaussians=n,

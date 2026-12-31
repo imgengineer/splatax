@@ -18,7 +18,13 @@ from jax import Array
 
 from .._src.backend import use_pallas
 from .._src.compilation import zeros
-from ..densify import DefaultStats, DefaultStrategy, MCMCStrategy, bucket_capacity
+from ..densify import (
+    DefaultStats,
+    DefaultStrategy,
+    FastStrategy,
+    MCMCStrategy,
+    bucket_capacity,
+)
 from ..densify._ops_mcmc import num_new_gaussians
 from ..densify._padding import resized, resized_gaussians
 from ..gaussians import Gaussians
@@ -64,8 +70,7 @@ class TrainState(struct.PyTreeNode):
             are codes for both moments, and ``exp_avg`` has none for it.
         pending: Gradients of the last steps that are missing in ``shN`` and its moments, see
             ``TrainConfig.shN_update_every``. :attr:`gaussians` includes them.
-        stats: Statistics of :class:`~splatax.densify.DefaultStrategy`, padded. Arrays that are not
-            in use have one element.
+        stats: Statistics of the strategy, padded. Arrays that are not in use have one element.
         key: Random key of the strategy.
         aux: Corrections of the training images.
         extras: Further arrays with one row per Gaussian, padded with zeros. A new Gaussian gets a
@@ -186,31 +191,45 @@ def first_capacity(config: TrainConfig, n: int, step: int, device: jax.Device) -
                 if strategy.refines_at(s):
                     n += num_new_gaussians(n, strategy.cap_max)
             return max(-(-n // 1024) * 1024, config.bucket_min_size)
+        if isinstance(strategy, FastStrategy):
+            return max(-(-max(n, strategy.cap_max) // 1024) * 1024, config.bucket_min_size)
         if max(step, strategy.refine_start_iter) < stop:
             n = max(n, min(4 * n, 1 << 20, most_gaussians(strategy)))
     return training_capacity(config, n)
 
 
-def most_gaussians(strategy: DefaultStrategy | MCMCStrategy) -> int:
+def most_gaussians(strategy: DefaultStrategy | FastStrategy | MCMCStrategy) -> int:
     """Number of Gaussians up to which the strategy adds more."""
-    if isinstance(strategy, MCMCStrategy):
-        return strategy.cap_max
-    return 1 << 31 if strategy.grow_budget_max is None else strategy.grow_budget_max
+    if isinstance(strategy, DefaultStrategy):
+        return 1 << 31 if strategy.grow_budget_max is None else strategy.grow_budget_max
+    return strategy.cap_max
 
 
 def training_capacity(config: TrainConfig, n: int, previous: int = 0) -> int:
-    """Number of rows for ``n`` Gaussians. ``previous`` stays while more than 1/16 of it is used."""
+    """Number of rows for ``n`` Gaussians.
+
+    ``previous`` stays while more than 1/16 of it is used, and with ``FastStrategy`` as long as it
+    suffices, because a short training has no time to compile again.
+    """
     if not config.use_bucketing:
         return n
-    if previous // 16 < n <= previous:
+    is_fixed = isinstance(config.strategy, FastStrategy)
+    if (0 if is_fixed else previous // 16) < n <= previous:
         return previous
     return bucket_capacity(n, min_size=config.bucket_min_size, step=config.bucket_step)
+
+
+def final_capacity(config: TrainConfig, n: int, previous: int) -> int:
+    """Number of rows when the strategy adds no more Gaussians."""
+    if isinstance(config.strategy, FastStrategy):
+        return previous
+    return min(training_capacity(config, n), previous)
 
 
 def uses_stats(config: TrainConfig, step: int) -> bool:
     """Whether step ``step`` collects statistics for the strategy."""
     strategy = config.strategy
-    return isinstance(strategy, DefaultStrategy) and step < strategy.refine_stop_iter
+    return not isinstance(strategy, MCMCStrategy) and step < strategy.refine_stop_iter
 
 
 def uses_radii(config: TrainConfig, step: int) -> bool:
@@ -282,10 +301,10 @@ def _check_platform(config: TrainConfig) -> None:
             UserWarning,
             stacklevel=3,
         )
-    if config.method == "3dgut" and isinstance(config.strategy, DefaultStrategy):
+    if config.method == "3dgut" and not isinstance(config.strategy, MCMCStrategy):
         warnings.warn(
-            "DefaultStrategy does not add Gaussians with method='3dgut', which has no gradient "
-            "for the projected centers. Use MCMCStrategy.",
+            f"{type(config.strategy).__name__} does not add Gaussians with method='3dgut', which "
+            "has no gradient for the projected centers. Use MCMCStrategy.",
             UserWarning,
             stacklevel=3,
         )

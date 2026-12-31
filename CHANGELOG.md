@@ -8,7 +8,18 @@
 
 ## [Unreleased]
 
+### 新增
+- **1,000 步以内的训练**：`splatax-train --strategy fast` 与 `TrainConfig.fast()` 用 1,000 步达到默认训练 30,000 步的质量。Mip-NeRF 360 七个场景的平均值为 PSNR 29.15 dB、SSIM 0.883、LPIPS 0.127，默认训练为 29.09 dB、0.877、0.130；高斯平均 166 万个，默认训练为 280 万个。`--steps` 按比例缩放其中的所有时间点：在 Counter、Kitchen、Garden 与 Bicycle 上，2,000 步的平均 PSNR 比默认训练高 0.6 dB。这些设置来自 [InstantGS](https://arxiv.org/abs/2612.29510) 的思路，去掉了消融实验中没有作用的部分。
+- `splatax.densify.FastStrategy`：沿最长轴分裂高斯，并定期去掉对损失影响最小的高斯。
+- `TrainConfig` 的 `batch_schedule`（每步的图像数）、`scales_lr_final`、`opacities_lr_final`、`quats_lr_final`、`ssim_window` 与 `l2_lambda`。
+- `train_step` 可以接收多个 `Batch`，它们的图像组成一步，不需要先拼接。
+- `fused_l1_ssim_loss` 的 `window_size` 与 `l2_lambda`。GPU 核函数支持 3 到 11 像素的窗口与任意权重，此前只支持 11 像素与 `ssim_lambda=0.2`。
+
+### 变更
+- `train_and_evaluate` 与 `splatax-train` 使用 `resolution_schedule` 时，由加载图像的线程缩小图像并舍入为 8 位，不再在每一步中由 GPU 计算。
+
 ### 性能优化
+- **每步多张图像的 3DGS 训练**：Pallas 后端的核函数一次处理一步的全部相机，此前投影、激活、颜色与优化器各用自己的核函数。对 60 万个高斯与四张图像，核函数的总时间在 390 × 260 像素时减少 19%，在 1558 × 1038 像素时减少 11%。损失也由一个核函数处理全部图像，不再逐张截取。
 - **CuTe 后端的 L1 + SSIM 损失**：改用 Pallas 后端自 0.2.0 起的算法，所需时间不到原来的一半：1558 × 1038 像素的图像由 139 µs 降至 64 µs（RTX 5090）。`sm_90` 之前的 GPU 使用这个后端，例如 RTX 30 与 40 系列；核函数也能为它们编译。使用 2DGS 训练时，损失直接读取带深度通道的图像，不再先拷贝颜色。
 
 ### 变更

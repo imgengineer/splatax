@@ -26,6 +26,7 @@ from splatax._src.numerics import (
 from splatax.densify import (
     DefaultStats,
     DefaultStrategy,
+    FastStrategy,
     MCMCStrategy,
     add_noise,
     bucket_capacity,
@@ -39,7 +40,7 @@ from splatax.densify import (
     split,
     unpad,
 )
-from splatax.densify._ops_common import KeySequence, PaddedChange
+from splatax.densify._ops_common import KeySequence, PaddedChange, _np_quat_to_rotmat
 from splatax.densify._ops_mcmc import InPlaceChange, _first_above
 from splatax.optim import SelectiveAdamState, selective_adam
 from splatax.train import (
@@ -885,3 +886,104 @@ def test_changes_of_the_rows_keep_empty_arrays_on_their_device():
         assert new.exp_avgs["shN"].shape == (n, 0, 1)
         for x in jax.tree.leaves(new):
             assert x.shape[0] == n and x.committed and x.devices() == {device}
+
+
+@pytest.mark.parametrize(
+    "step,options",
+    [
+        (80, {}),
+        # The Gaussians with the least effect are removed, and all moments start from zero.
+        (200, {}),
+        # Only those with the largest gradients are split.
+        (80, {"cap_max": 500}),
+        (80, {"cap_max": 100}),
+        (80, {"grow_grad2d": 1.0, "prune_opa": 0.0}),
+    ],
+    ids=["split", "prune", "limit", "full", "idle"],
+)
+def test_fast_refine_device_plan_matches_host_refine(request, step, options):
+    """The training refines padded arrays on the device as ``FastStrategy.refine`` does."""
+    case = request.node.callspec.id
+    rng = np.random.default_rng(12)
+    n = 700
+    gaussians, opt_state = _random_arrays(rng, n)
+    moments = jax.tree.map(jnp.abs, opt_state.exp_avg_sq)
+    opt_state = opt_state._replace(exp_avg_sq=moments)
+    strategy = FastStrategy(**{"grow_grad2d": 6e-4, "prune_opa": 0.02} | options)
+    stats = DefaultStats(
+        jnp.asarray(rng.uniform(0.0, 4e-3, size=n), dtype=jnp.float32),
+        jnp.asarray(rng.integers(0, 6, size=n), dtype=jnp.float32),
+        num_initial=n,
+    )
+    refined = strategy.refine(step, gaussians, opt_state, stats)
+    parents, copies = refined[3], np.ones(n, dtype=int)
+    if case == "idle":
+        assert parents is None
+    else:
+        copies = np.bincount(parents, minlength=n)
+    transparent = np.asarray(gaussians.opacities) < strategy.prune_opa
+    grads = np.asarray(stats.grad2d) / np.maximum(stats.count, 1)
+    if case == "prune":
+        assert set(copies) == {0, 1} and not any(
+            jnp.any(x) for x in jax.tree.leaves(refined[1][:2])
+        )
+        assert abs(np.count_nonzero(copies == 0) - np.count_nonzero(transparent) - n // 4) <= 1
+    elif case != "idle":
+        np.testing.assert_array_equal(copies == 0, transparent)
+        assert np.all(grads[copies == 2] > 6e-4) and jnp.any(refined[1].exp_avg.means)
+        assert (2 in copies) == (case != "full")
+        if case == "limit":
+            assert parents.size == 500
+            assert grads[copies == 2].min() > np.median(grads[(grads > 6e-4) & ~transparent])
+    keys = KeySequence(jax.random.key(3))
+    keys.next()
+    capacity = _assert_bucket_matches_host(
+        TrainConfig(strategy=strategy, bucket_min_size=1),
+        step,
+        1024,
+        gaussians,
+        opt_state,
+        stats,
+        (*refined[:2], parents, keys.key),
+    )
+    assert capacity == 1024
+
+
+@pytest.mark.parametrize("optimizer", ["selective", "adam", "partition"])
+def test_fast_strategy_splits_along_the_longest_axis(optimizer):
+    n = 6
+    gaussians, _ = _random_arrays(np.random.default_rng(1), n)
+    log_scales = jnp.log(jnp.array([[0.1, 0.4, 0.2]] * n))
+    gaussians = gaussians.replace(log_scales=log_scales, logit_opacities=jnp.linspace(-1, 1, n))
+    strategy = FastStrategy(prune_fraction=0.5)
+    transform = {
+        "selective": selective_adam(1e-3),
+        "adam": optax.chain(optax.clip(1.0), optax.adam(1e-3)),
+        "partition": optax.partition(
+            {"a": optax.adam(1e-3), "b": optax.sgd(1e-3)},
+            Gaussians(means="b", quats="b", log_scales="b", logit_opacities="a", sh0="b", shN="b"),
+        ),
+    }[optimizer]
+    opt_state, grads = transform.init(gaussians), jax.tree.map(jnp.zeros_like, gaussians)
+    grads = grads.replace(logit_opacities=jnp.array([3.0, 1.0, 5.0, 2.0, 6.0, 4.0]) * 1e-3)
+    _, opt_state = transform.update(grads, opt_state, gaussians)
+    stats = strategy.init(gaussians).replace(grad2d=jnp.arange(n) * 2e-4, count=jnp.ones(n))
+    new, _, new_stats, parents = strategy.refine(80, gaussians, opt_state, stats)
+    assert parents.tolist() == [0, 1, 2, 3, 4, 5, 3, 4, 5]
+    assert new_stats.grad2d.shape == (9,) and not jnp.any(new_stats.grad2d)
+    # The two centers are one standard deviation along the longest axis from the old one.
+    old = gaussians.means[3:]
+    np.testing.assert_allclose((new.means[3:6] + new.means[6:]) / 2, old, atol=1e-6)
+    rotations = _np_quat_to_rotmat(np.asarray(gaussians.quats[3:]))
+    np.testing.assert_allclose(new.means[3:6] - old, 0.4 * rotations[:, :, 1], rtol=1e-4, atol=1e-6)
+    np.testing.assert_allclose(new.scales[3:], [[0.0893, 0.22, 0.1786]] * 6, rtol=1e-3)
+    np.testing.assert_allclose(new.opacities[3:6], 0.8 * gaussians.opacities[3:], rtol=1e-5)
+
+    # Without the Gaussians with the smallest gradients relative to the opacity
+    _, _, _, parents = strategy.refine(200, gaussians, opt_state, stats)
+    effects = grads.logit_opacities / (1 - gaussians.opacities)
+    assert parents.tolist() == sorted(np.argsort(effects)[3:].tolist())
+    with pytest.raises(ValueError, match="second moments"):
+        strategy.refine(80, gaussians, optax.sgd(1e-3).init(gaussians), stats)
+    with pytest.raises(ValueError, match="prune_fraction must be in"):
+        FastStrategy(prune_fraction=1.0)

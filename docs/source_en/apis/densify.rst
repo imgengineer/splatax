@@ -87,6 +87,9 @@ Strategies
 .. autoclass:: MCMCStrategy
    :members:
 
+.. autoclass:: FastStrategy
+   :members:
+
 Operators
 ---------
 

@@ -34,7 +34,7 @@ from ..rendering._common import Rendered, StepOptions, projection_carriers
 from ..rendering._config import RenderConfig
 from ..rendering._gaussians_2d import render_2d
 from ..rendering._gaussians_3d import render_3d
-from ._batch import Batch
+from ._batch import Batch, joined
 from ._config import B1, B2, EPS, Storage
 from ._loss import LossConfig, image_loss, regularization
 from ._state import NAMES, AuxState, pose_optimizer, post_optimizer
@@ -56,8 +56,9 @@ class StepSpec(NamedTuple):
         width: Width of the images.
         num_depths: Number of depth samples of each image.
         copies_images: Whether the images are in ``pinned_host`` memory, and a kernel copies them.
+        fuses_cameras: Whether the kernels of the projection take all cameras of the step at once.
         has_aux: Whether the images need more than a pinhole camera and the image loss.
-        has_stats: Whether to update the statistics of the default strategy,
+        has_stats: Whether to update the statistics of the strategy,
         has_radii: and the largest radii among them.
         noise: Opacity parameters ``(t, k)`` of the exploration noise.
         pose_opt: Learning rate and weight decay of the pose corrections.
@@ -78,6 +79,7 @@ class StepSpec(NamedTuple):
     width: int
     num_depths: int = 0
     copies_images: bool = False
+    fuses_cameras: bool = False
     has_aux: bool = False
     has_stats: bool = False
     has_radii: bool = False
@@ -98,7 +100,8 @@ class StepSpec(NamedTuple):
     def fuses_projection(self) -> bool:
         """Whether the projection kernel takes logarithmic scales and opacity logits."""
         methods = {"pallas": ("3dgs", "2dgs"), "cute": ("3dgs",), "jax": ()}[self.backend]
-        return self.render.method in methods and self.num_cameras == 1 and not self.has_aux
+        takes_cameras = self.num_cameras == 1 or self.fuses_cameras
+        return self.render.method in methods and takes_cameras and not self.has_aux
 
 
 class StepState(NamedTuple):
@@ -133,7 +136,7 @@ class StepInputs(NamedTuple):
     tile_seed: Array | None
     shn_threshold: Array | None
     record: Array
-    image_memory: Array | None = None
+    image_memory: Array | tuple[Array, ...] | None = None
 
 
 class StepOutput(NamedTuple):
@@ -145,7 +148,9 @@ class StepOutput(NamedTuple):
 
 
 @functools.lru_cache(maxsize=32)
-def compiled_step(spec: StepSpec) -> Callable[[StepState, Batch, StepInputs], StepOutput]:
+def compiled_step(
+    spec: StepSpec,
+) -> Callable[[StepState, tuple[Batch, ...], StepInputs], StepOutput]:
     """The step for ``spec``, which JAX compiles at the first call or in ``compile_soon``."""
     options: dict[str, Any] = dict(REPRODUCIBLE if spec.render.deterministic else NO_AUTOTUNING)
     if spec.copies_images:
@@ -155,11 +160,12 @@ def compiled_step(spec: StepSpec) -> Callable[[StepState, Batch, StepInputs], St
 
 
 def _compiled_step(
-    spec: StepSpec, state: StepState, batch: Batch, inputs: StepInputs
+    spec: StepSpec, state: StepState, batches: tuple[Batch, ...], inputs: StepInputs
 ) -> StepOutput:
     is_active = None
     if spec.is_padded:
         is_active = jnp.arange(spec.capacity, dtype=jnp.int32) < inputs.num_gaussians
+    batch = joined(batches)
     if spec.copies_images:
         batch, inputs = _with_image_memory(batch, inputs)
     update = _update if spec.backend == "jax" else _fused_update
@@ -175,8 +181,8 @@ def _with_image_memory(batch: Batch, inputs: StepInputs) -> tuple[Batch, StepInp
     """Reserve memory for the images, which nothing else uses until the loss is computed."""
     from .._src.pallas._mgpu import mgpu_empty
 
-    images, cameras = batch.target_rgb, batch.cameras
-    memory = mgpu_empty(images.shape, images.dtype, after=())
+    cameras = batch.cameras
+    memory = jax.tree.map(lambda x: mgpu_empty(x.shape, x.dtype, after=()), batch.target_rgb)
     # XLA allocates it before the first kernel, which needs the cameras.
     memory, viewmats = jax.lax.optimization_barrier((memory, cameras.viewmats))
     batch = batch._replace(cameras=cameras.replace(viewmats=viewmats))
@@ -275,10 +281,11 @@ def _loss(
 
         # The projection needs the whole bandwidth of the memory, so the copy starts later, when the
         # number of pairs is known. The kernels after that wait more for each other than for memory.
-        images = copy_from_host_pallas(
-            batch.target_rgb, inputs.image_memory, after=out.required.reshape(1)
-        )
-        batch = batch._replace(target_rgb=images)
+        sources, structure = jax.tree.flatten(batch.target_rgb)
+        images = [out.required.reshape(1)]
+        for source, memory in zip(sources, jax.tree.leaves(inputs.image_memory), strict=True):
+            images.append(copy_from_host_pallas(source, memory, after=images[-1]))
+        batch = batch._replace(target_rgb=jax.tree.unflatten(structure, images[1:]))
     tile_sampling = None
     if spec.tile_sampling:
         assert inputs.tile_keep_ratio is not None and inputs.tile_seed is not None
@@ -294,8 +301,7 @@ def _loss(
         accepts_depth=spec.backend in ("pallas", "cute")
         and out.image.shape[-1] == 4
         and spec.loss.post_processing == "none"
-        and not spec.tile_sampling
-        and abs(spec.loss.ssim_lambda - 0.2) < 1e-7,
+        and not spec.tile_sampling,
         tile_sampling=tile_sampling,
     )
 
@@ -407,7 +413,7 @@ def _fused_update(
         colors=jnp.zeros((*size, 3), dtype=jnp.float32) if fuses_sh else None,
         pose_embeds=inputs.aux.pose_embeds,
         post_params=inputs.aux.post_params,
-        projection=projection_carriers(config, spec.backend, spec.capacity)
+        projection=projection_carriers(config, spec.backend, *size[::-1])
         if raw and fuses_sh
         else None,
     )
@@ -501,7 +507,7 @@ def _fused_update(
     if state.pending is not None:
         color_grads, visible, old_offsets = state.pending
         offsets = old_offsets.at[inputs.slot].set(offsets)
-    if has_one_camera:
+    if has_one_camera or grad_rows is not None:
         pending = None if color_grads is None else (color_grads, visible, inputs.slot)
     else:
         # The kernel does the following itself for one camera.
@@ -516,7 +522,7 @@ def _fused_update(
                 visible = visible.at[inputs.slot].set(bits)
         if spec.has_stats:
             stats = _accumulated(spec, stats, g_means2d, radii, is_visible)
-    fuses_stats = spec.has_stats and has_one_camera
+    fuses_stats = spec.has_stats and (has_one_camera or grad_rows is not None)
     gradients = {**g_params, "scales": grads.scales, "opacities": g_opacities}
     new_params, new_avgs, new_avg_sqs, grad2d, count, max_radii, new_pending = optimizer(
         *map(_without_shN, (params, gradients, exp_avgs, exp_avg_sqs)),
@@ -532,8 +538,9 @@ def _fused_update(
         b1=B1,
         b2=B2,
         eps=EPS,
-        scale_x=spec.width / 2.0,
-        scale_y=spec.height / 2.0,
+        # The loss is the mean over the images, and the statistics are for each of them.
+        scale_x=spec.width / 2.0 * spec.num_cameras,
+        scale_y=spec.height / 2.0 * spec.num_cameras,
         inv_max_wh=1.0 / max(spec.width, spec.height),
         fuse_stats=fuses_stats,
         need_radii_stat=spec.has_radii and has_one_camera,
@@ -547,7 +554,15 @@ def _fused_update(
         vis_words=vis_words,
         pending=pending,
         rounding_seed=seed,
-        **({} if grad_rows is None else {"grad_rows": grad_rows, "absgrad": config.absgrad}),
+        **(
+            {}
+            if grad_rows is None
+            else {
+                "grad_rows": grad_rows,
+                "absgrad": config.absgrad,
+                "num_cameras": spec.num_cameras,
+            }
+        ),
     )
     if new_pending is not None:
         color_grads, visible = new_pending

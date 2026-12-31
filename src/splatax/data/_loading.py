@@ -11,7 +11,7 @@ import ctypes.util
 import functools
 import math
 import struct
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace as _dc_replace
 from pathlib import Path
@@ -681,6 +681,7 @@ def training_images(
     num_workers: int = DEFAULT_NUM_WORKERS,
     device: jax.Device | None = None,
     memory_kind: Literal["device", "pinned_host"] | None = "device",
+    factors: Sequence[int] | None = None,
 ) -> Iterator[Iterator[tuple[int, np.ndarray | Array]]]:
     """The index of a frame and its image for each step from ``start_step`` to ``steps``.
 
@@ -711,27 +712,36 @@ def training_images(
             memory of the GPU. ``None`` selects what is fastest with ``train_step`` unless
             ``TrainConfig.resolution_schedule`` lowers the resolution. Other functions need
             ``"device"``, because JAX does not combine arrays of both kinds.
+        factors: Factor by which the image of each step from ``start_step`` on is downsampled.
+            Blocks of pixels are averaged on the host. ``None`` keeps the size.
     """
     if not frames:
         raise ValueError("frames must be non-empty")
     sampler, num_images, shard_options = build_index_sampler(
         len(frames), steps=steps, start_step=start_step, shuffle=shuffle, seed=seed
     )
+    factors = [1] * num_images if factors is None else factors
+    if len(factors) != num_images:
+        raise ValueError(f"factors needs {num_images} numbers, got {len(factors)}")
     keeps_images, pinned, sharding = _image_memory(frames, cache_images, device, memory_kind)
     if keeps_images:
+        sizes = set(factors)
 
-        def load(index: int) -> np.ndarray | Array:
-            image = frames[index].load_rgb()[None]
-            return image if pinned is None else jax.device_put(image, pinned)
+        def load(index: int) -> dict[int, np.ndarray | Array]:
+            image = frames[index].load_rgb()
+            images = {factor: _downsampled(image, factor)[None] for factor in sizes}
+            return images if pinned is None else jax.device_put(images, pinned)
 
         pool = ThreadPoolExecutor(_NUM_THREADS * max(num_workers, 1), "splatax-images")
         # After the rest of a pass, the next one uses every frame.
         num_first = min(num_images, -start_step % len(frames) + len(frames))
         first = dict.fromkeys(sampler[i].record_key for i in range(num_first))
         loaded = {index: pool.submit(load, index) for index in first}
-        order = (sampler[i].record_key for i in range(num_images))
+        order = ((sampler[i].record_key, factor) for i, factor in enumerate(factors))
         try:
-            yield _copied_early(((index, loaded[index].result()) for index in order), sharding)
+            yield _copied_early(
+                ((index, loaded[index].result()[factor]) for index, factor in order), sharding
+            )
         finally:
             pool.shutdown(cancel_futures=True)
         return
@@ -747,9 +757,22 @@ def training_images(
     )
     loader.start_prefetch()
     try:
-        yield _copied_early(((index, image[None]) for index, image in loader), sharding)
+        items = zip(loader, factors, strict=True)
+        yield _copied_early(
+            ((index, _downsampled(image, factor)[None]) for (index, image), factor in items),
+            sharding,
+        )
     finally:
         close_dataloader_iterator(loader)
+
+
+def _downsampled(image: np.ndarray, factor: int) -> np.ndarray:
+    """Average blocks of ``factor`` times ``factor`` pixels, and leave out those that are cut off."""
+    if factor == 1:
+        return image
+    height, width = image.shape[0] // factor, image.shape[1] // factor
+    box = (0, 0, width * factor, height * factor)
+    return np.asarray(Image.fromarray(image).reduce(factor, box))
 
 
 def _image_memory(
@@ -774,13 +797,14 @@ def image_shape(
     cache_images: bool | Literal["auto"] = "auto",
     device: jax.Device | None = None,
     memory_kind: Literal["device", "pinned_host"] | None = "device",
+    factor: int = 1,
 ) -> jax.ShapeDtypeStruct:
-    """Shape of the first of the :func:`training_images` with these arguments."""
+    """Shape of the first of the :func:`training_images`, downsampled by ``factor``."""
     camera, (_, _, sharding) = (
         frames[0].camera,
         _image_memory(frames, cache_images, device, memory_kind),
     )
-    shape = (1, camera.height, camera.width, 3)
+    shape = (1, camera.height // factor, camera.width // factor, 3)
     return jax.ShapeDtypeStruct(shape, np.uint8, sharding=sharding)
 
 

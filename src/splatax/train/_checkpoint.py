@@ -20,7 +20,7 @@ import numpy as np
 import orbax.checkpoint as ocp
 
 from .._src.numerics import pack_moments, unpack_moments
-from ..densify import DefaultStrategy
+from ..densify import DefaultStrategy, FastStrategy, MCMCStrategy
 from ..densify._padding import resized
 from ..gaussians import Gaussians
 from ._config import TrainConfig, current_sh_degree
@@ -262,7 +262,8 @@ def _with_rows_as(x: np.ndarray, shape: tuple[int, ...], sh_degree: int) -> np.n
 
 
 def _strategy_name(state: TrainState) -> str:
-    return "default" if isinstance(state.config.strategy, DefaultStrategy) else "mcmc"
+    names = {DefaultStrategy: "default", FastStrategy: "fast", MCMCStrategy: "mcmc"}
+    return names[type(state.config.strategy)]
 
 
 def _used_stats(config: TrainConfig, step: int) -> tuple[str, ...]:

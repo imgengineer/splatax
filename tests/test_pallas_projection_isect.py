@@ -560,7 +560,7 @@ def _projection_adam_step(params, m, v, rates, n: int, vm, ks, config: TrainConf
     spec = _step.StepSpec(
         backend="pallas",
         render=render_config(
-            config, cameras, 3, depth=None, geometry=False, max_intersections=65536
+            config, cameras, 3, absgrad=config.strategy.absgrad, max_intersections=65536
         ),
         loss=loss_config(config, 1.0, has_depth=False),
         capacity=cap,
@@ -582,7 +582,7 @@ def _projection_adam_step(params, m, v, rates, n: int, vm, ks, config: TrainConf
     pending = empty_updates(config, cap, 1, jax.devices()[0])[1:]
     return _step.compiled_step.__wrapped__(spec)(
         _step.StepState(*jax.tree.map(jnp.copy, (params, m, v)), pending, *stats),
-        Batch(cameras, target),
+        (Batch(cameras, target),),
         inputs,
     )
 

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import gc
 import re
@@ -26,7 +27,7 @@ from splatax import RenderConfig, render
 from splatax._src import compilation
 from splatax._src.compilation import compile_soon, jit, shapes, zeros
 from splatax.data import ColmapCamera, Frame, pinned_host_sharding
-from splatax.densify import DefaultStrategy, MCMCStrategy, bucket_capacity
+from splatax.densify import DefaultStrategy, FastStrategy, MCMCStrategy, bucket_capacity
 from splatax.train import (
     Batch,
     TrainConfig,
@@ -41,7 +42,7 @@ from splatax.train import (
 from splatax.train._config import learning_rates, means_learning_rate, random_seed
 from splatax.train._inputs import numbers_shapes, step_numbers
 from splatax.train._pairs import PairBuffer, PairLimits, check_pairs, expected_size
-from splatax.train._refine import Arrays, refines_at, sort
+from splatax.train._refine import Arrays, _next_capacity, refines_at, sort
 from splatax.train._state import empty_stats, first_capacity, to_dict, training_capacity
 from splatax.train._step import StepSpec
 
@@ -453,19 +454,31 @@ def test_the_last_sort_finds_the_program_of_the_ones_before(compiled_here):
 
 
 @pytest.mark.parametrize("backend", _BACKENDS)
-def test_a_training_compiles_the_first_step_and_the_evaluation_in_other_threads(
-    backend, compiled_here, monkeypatch, tmp_path
+@pytest.mark.parametrize("name", ["default", "fast"])
+def test_a_training_compiles_its_steps_and_the_evaluation_in_other_threads(
+    name, backend, compiled_here, monkeypatch, tmp_path
 ):
-    """The first step while it prepares the Gaussians, and the evaluation while it trains."""
+    """The first step while it prepares the Gaussians, and the others while it trains."""
     monkeypatch.setattr(_ahead, "_PLATFORMS", ("cpu", "gpu"))
     # Sizes for which no other test compiles anything
-    frames = []
+    frames, width, height = [], 74, 70
     for i in range(4):
         path = tmp_path / f"{i}.png"
-        Image.fromarray(np.random.default_rng(i).integers(0, 256, (42, 54, 3), np.uint8)).save(path)
-        frames.append(Frame(path, ColmapCamera(np.eye(4), 60.0, 60.0, 27.0, 21.0, 54, 42), i))
+        pixels = np.random.default_rng(i).integers(0, 256, (height, width, 3), np.uint8)
+        Image.fromarray(pixels).save(path)
+        camera = ColmapCamera(np.eye(4), 60.0, 60.0, width / 2, height / 2, width, height)
+        frames.append(Frame(path, camera, i))
     points = np.random.default_rng(0).normal(size=(157, 3)) * 0.4 + [0.0, 0.0, 3.0]
     config = TrainConfig(max_steps=102, sh_degree=1, num_workers=0)
+    if name == "fast":
+        # All changes of the images, of the number of Gaussians and of the statistics
+        strategy = FastStrategy(refine_start_iter=0, refine_every=2, prune_every=4, cap_max=4000)
+        config = TrainConfig.fast(
+            20,
+            strategy=dataclasses.replace(strategy, refine_stop_iter=14, grow_grad2d=1e-9),
+            sh_degree=1,
+            num_workers=0,
+        )
 
     def after_other_threads(function):
         def call(*args):
@@ -474,19 +487,26 @@ def test_a_training_compiles_the_first_step_and_the_evaluation_in_other_threads(
 
         return call
 
-    for name in ("train_step", "evaluate"):
-        monkeypatch.setattr(_loop, name, after_other_threads(getattr(_loop, name)))
+    for function in ("train_step", "evaluate"):
+        monkeypatch.setattr(_loop, function, after_other_threads(getattr(_loop, function)))
     with _backend_env(backend):
-        _, scores = train_and_evaluate(
+        state, scores = train_and_evaluate(
             frames[:3],
             points,
             np.full((157, 3), 0.5),
             config,
             val_frames=frames[3:],
-            eval_steps=[102],
+            eval_steps=[config.max_steps],
         )
-    assert np.isfinite(scores[102]["psnr"])
+    assert np.isfinite(scores[config.max_steps]["psnr"])
     programs = {"_compiled_step", "_split", "render", "_final_images", "image_metrics"}
+    if name == "fast":
+        assert state.num_gaussians > 157
+        # The training is too short to compile for the evaluation.
+        programs = {"_split", "_gpu_fast_refine_code"}
+        if jax.default_backend() == "gpu":  # Otherwise, the arrays grow.
+            assert state.params.means.shape[0] == 4096
+            programs |= {"_compiled_step", "_rows_of", "_updated_in_place"}
     assert not programs & {name.removeprefix("jit(").removesuffix(")") for name in compiled_here}
 
 
@@ -616,6 +636,11 @@ def test_first_capacity_has_room_for_the_gaussians_of_the_strategy():
     assert first_capacity(TrainConfig(use_bucketing=False), 1000, 0, gpu) == 1000
     budget = TrainConfig(strategy=DefaultStrategy(grow_budget_max=1500))
     assert first_capacity(budget, 1000, 0, gpu) == 2048
+    # A short training has no time to compile again, so its arrays never change their size.
+    fast = TrainConfig(strategy=FastStrategy(cap_max=100_000))
+    assert first_capacity(fast, 1000, 0, gpu) == 100_352
+    assert _next_capacity(fast, 1100, 100_352, 0) == 100_352
+    assert _next_capacity(TrainConfig(), 1100, 100_352, 0) == 2048
 
 
 def test_capacity_stays_while_it_suffices():

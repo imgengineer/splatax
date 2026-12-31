@@ -40,6 +40,39 @@ Checkpoints (``--checkpoint-dir``) are optional:
        --factor 4 --normalize --test-every 8 \
        --deterministic --steps 30000 --output results/garden_det.ply
 
+.. _fast-training:
+
+Training within 1,000 Steps (``--strategy fast``)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``--strategy fast`` reaches the quality of the default training of 30,000 steps in 1,000:
+
+.. code-block:: bash
+
+   uv run splatax-train /path/to/360_v2/garden \
+       --factor 4 --normalize --test-every 8 \
+       --strategy fast --output results/garden_fast.ply
+
+The settings, which :meth:`splatax.train.TrainConfig.fast` returns, follow
+`InstantGS <https://arxiv.org/abs/2612.29510>`_:
+
+* Each step trains with four images, and with two in the last fifth of the steps
+  (``TrainConfig.batch_schedule``). The images have a quarter of their width at first, and the full
+  size after 60 % of the steps.
+* The loss is 0.35 L1 + 0.65 (1 − SSIM) + 6 L2, with a window of 3 × 3 pixels for SSIM.
+* :class:`splatax.densify.FastStrategy` splits Gaussians along their longest axis, and removes a
+  quarter of them three times: those whose absence would change the loss least.
+* The learning rates of the scales, rotations and higher spherical harmonics are higher, and that of
+  the opacities falls during the training.
+
+With ``--steps``, all of these points in time scale. More steps improve the result: 2,000 steps
+exceed the quality of the default training. All images need the same size. The arrays have room for
+``--cap-max`` (2,500,000) Gaussians from the start, so that nothing has to be compiled again when the
+scene grows. Smaller scenes train a little faster and with less memory with a lower limit.
+
+Other Options
+^^^^^^^^^^^^^
+
 ``--strategy mcmc`` also applies the initialization and regularization of 3DGS-MCMC
 (``--init-opacity 0.5 --init-scale 0.1 --opacity-reg 0.01 --scale-reg 0.01``) and adds
 Gaussians up to ``--cap-max`` (default ``1000000``). Options given on the command line take

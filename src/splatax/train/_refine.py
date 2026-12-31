@@ -15,8 +15,9 @@ import numpy as np
 from jax import Array
 
 from .._src.compilation import jit, zeros
-from ..densify import DefaultStats, DefaultStrategy, MCMCStrategy
+from ..densify import DefaultStats, DefaultStrategy, FastStrategy, MCMCStrategy
 from ..densify._default import refinement_limits
+from ..densify._fast import fast_limits
 from ..densify._ops_common import (
     KeySequence,
     PaddedChange,
@@ -28,8 +29,10 @@ from ..densify._ops_common import (
 )
 from ..densify._ops_default import (
     RefinementLimits,
+    decide_fast_refinement,
     decide_refinement,
     lay_out_refinement,
+    plan_fast_refinement,
     plan_refinement,
 )
 from ..densify._ops_mcmc import (
@@ -70,14 +73,16 @@ class Arrays(NamedTuple):
 
 def refines_at(config: TrainConfig, step: int) -> bool:
     """Whether the strategy can change the number of Gaussians after step ``step``."""
-    strategy = config.strategy
-    if isinstance(strategy, MCMCStrategy):
-        return strategy.refines_at(step)
-    return strategy.refines_at(step) or strategy.prunes_at(step)
+    return config.strategy.refines_at(step) or _only_prunes(config, step)
+
+
+def _only_prunes(config: TrainConfig, step: int) -> bool:
+    """Whether the strategy removes Gaussians after step ``step``, but adds none."""
+    return isinstance(config.strategy, DefaultStrategy) and config.strategy.prunes_at(step)
 
 
 class _Plan(NamedTuple):
-    """A refinement of padded arrays with ``DefaultStrategy``.
+    """A refinement of padded arrays with ``DefaultStrategy`` or ``FastStrategy``.
 
     Attributes:
         counts: Numbers of Gaussians that are duplicated, split and removed.
@@ -114,7 +119,7 @@ def start_refinement(
 
 
 def _plan(
-    strategy: DefaultStrategy,
+    strategy: DefaultStrategy | FastStrategy,
     step: int,
     arrays: Arrays,
     stats: DefaultStats,
@@ -122,9 +127,25 @@ def _plan(
     key: Array,
     scene_scale: float,
 ) -> _Plan:
-    statistics, limits = _statistics_and_limits(strategy, step, arrays, stats, scene_scale)
+    if isinstance(strategy, FastStrategy):
+        moments, limits = arrays.exp_avg_sqs["opacities"], fast_limits(strategy, step, n)
+        code, counts = decide_fast_refinement(
+            arrays.params, moments, stats.grad2d, stats.count, n, limits
+        )
+        with_capacity = functools.partial(
+            lay_out_refinement,
+            arrays.params,
+            code,
+            key,
+            keeps_moments=limits.num_pruned == 0,
+            along_axis=True,
+        )
+        return _Plan(counts, with_capacity(arrays.capacity), with_capacity)
+    statistics, thresholds = _statistics_and_limits(strategy, step, arrays, stats, scene_scale)
     revised = strategy.revised_opacity
-    code, counts = decide_refinement(arrays.params, *statistics, n, limits, revised_opacity=revised)
+    code, counts = decide_refinement(
+        arrays.params, *statistics, n, thresholds, revised_opacity=revised
+    )
     with_capacity = functools.partial(
         lay_out_refinement, arrays.params, code, key, revised_opacity=revised
     )
@@ -172,7 +193,7 @@ def refine(
             )
         return stats, n, sorted_at
     if refines_at(config, step):
-        only_prunes = strategy.prunes_at(step)
+        only_prunes = _only_prunes(config, step)
         if isinstance(plan, _Plan):
             num_copied, num_split, num_removed = np.asarray(plan.counts).tolist()
             n += num_copied + num_split - num_removed
@@ -192,13 +213,14 @@ def refine(
         if not only_prunes:
             device = array_device(arrays.params["means"])
             stats = empty_stats(config, step, arrays.capacity, device, stats.num_initial)
-    if strategy.resets_at(step) and config.opacities_lr > 0:
-        _lower_opacities(arrays, strategy, n)
+    if isinstance(strategy, DefaultStrategy) and strategy.resets_at(step):
+        if config.opacities_lr > 0:
+            _lower_opacities(arrays, strategy, n)
     return stats, n, sorted_at
 
 
 def _refine_with_numpy(
-    strategy: DefaultStrategy,
+    strategy: DefaultStrategy | FastStrategy,
     step: int,
     arrays: Arrays,
     stats: DefaultStats,
@@ -206,14 +228,14 @@ def _refine_with_numpy(
     key: Array,
     scene_scale: float,
 ) -> int:
-    statistics, limits = _statistics_and_limits(strategy, step, arrays, stats, scene_scale)
-    change = plan_refinement(
-        from_dict(arrays.params),
-        *statistics,
-        limits,
-        key,
-        revised_opacity=strategy.revised_opacity,
-    )
+    params = from_dict(arrays.params)
+    if isinstance(strategy, FastStrategy):
+        moments, limits = arrays.exp_avg_sqs["opacities"], fast_limits(strategy, step, n)
+        change = plan_fast_refinement(params, moments, stats.grad2d, stats.count, limits)
+    else:
+        statistics, thresholds = _statistics_and_limits(strategy, step, arrays, stats, scene_scale)
+        revised = strategy.revised_opacity
+        change = plan_refinement(params, *statistics, thresholds, key, revised_opacity=revised)
     if change is None:
         return n
     _take_rows(arrays, change)
@@ -329,7 +351,8 @@ def compile_refinement(
     else:
         plan = _plan(strategy, step, arrays, stats, n, keys.next(), scene_scale)
         _gather(arrays, in_morton_order(plan.with_capacity(capacity), n))
-        _lower_opacities(arrays, strategy, n)
+        if isinstance(strategy, DefaultStrategy):
+            _lower_opacities(arrays, strategy, n)
 
 
 def _gather(arrays: Arrays, change: PaddedChange) -> None:

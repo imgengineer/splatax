@@ -8,7 +8,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Training within 1,000 steps**: `splatax-train --strategy fast` and `TrainConfig.fast()` reach the quality of the default training of 30,000 steps in 1,000. The means of seven Mip-NeRF 360 scenes are a PSNR of 29.15 dB, an SSIM of 0.883 and an LPIPS of 0.127, against 29.09 dB, 0.877 and 0.130, with 1.66 million Gaussians instead of 2.80 million. `--steps` scales all points in time: on Counter, Kitchen, Garden and Bicycle, the mean PSNR after 2,000 steps is 0.6 dB above that of the default training. The settings follow [InstantGS](https://arxiv.org/abs/2612.29510), without the parts that had no effect in ablations.
+- `splatax.densify.FastStrategy`, which splits Gaussians along their longest axis and regularly removes those with the least effect on the loss.
+- `batch_schedule` (the number of images per step), `scales_lr_final`, `opacities_lr_final`, `quats_lr_final`, `ssim_window` and `l2_lambda` of `TrainConfig`.
+- `train_step` takes several `Batch`es, whose images make up one step and need not be concatenated.
+- `window_size` and `l2_lambda` of `fused_l1_ssim_loss`. The GPU kernels support windows of 3 to 11 pixels and any weights, and no longer only 11 pixels and `ssim_lambda=0.2`.
+
+### Changed
+- With a `resolution_schedule`, `train_and_evaluate` and `splatax-train` downsample the images in the threads that load them and round them to 8 bits. The GPU no longer does that in each step.
+
 ### Performance
+- **3DGS training with several images per step**: the kernels of the Pallas backend process all cameras of a step at once. Projection, activation, colors and optimizer had their own kernels before. With 600,000 Gaussians and four images, the kernels take 19% less time at 390 × 260 pixels and 11% less at 1558 × 1038 pixels. One kernel also computes the loss of all images, which are no longer cut out one after the other.
 - **L1 + SSIM loss of the CuTe backend**: it now uses the algorithm that the Pallas backend has had since 0.2.0, and takes less than half of the time: 64 instead of 139 µs for an image of 1558 × 1038 pixels on an RTX 5090. GPUs older than `sm_90` use this backend, such as the RTX 30 and 40 series. The kernel compiles for them, too. In a training with 2DGS, the loss reads the images with their depth channel directly instead of copying the colors first.
 
 ### Changed
