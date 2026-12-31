@@ -88,7 +88,12 @@ def _forward_3dgs_pallas(
     split_max_ckpts: int = 0,
     split_stride: int = _BWD_SPLIT_STRIDE,
     adaptive_split: bool = False,
+    min_transmittance: float = TRANSMITTANCE_THRESHOLD,
 ) -> tuple[Array, ...]:
+    """The images, and with ``save_bwd_state`` what the backward pass needs.
+
+    Only the kernel for tiles of 16 pixels and up to 8 channels reads ``min_transmittance``.
+    """
     if tile_size == 16 and cdim <= 8:
         packed_arg = jnp.zeros((1,), dtype=jnp.float32) if packed_1d is None else packed_1d
         total_tiles_f = n_imgs * tw * th
@@ -143,6 +148,7 @@ def _forward_3dgs_pallas(
                 split_max_ckpts=split_max_ckpts,
                 split_stride=split_stride,
                 adaptive_split=adaptive_split,
+                min_transmittance=min_transmittance,
                 fwd_split_plan=(fs_meta, fs_task, fs_flag),
                 zero_count=fs_zero,
                 fwd_split_max_tasks=_FWD_SPLIT_MAX_TASKS_3DGS,
@@ -181,6 +187,7 @@ def _forward_3dgs_pallas(
                 fwd_seg=split_stride,
                 max_tiles=_FWD_SPLIT_MAX_TILES_3DGS,
                 adaptive_split=adaptive_split,
+                min_transmittance=min_transmittance,
             )
             return *joined, *pairs
         return _forward_3dgs_pallas_fused(
@@ -211,6 +218,7 @@ def _forward_3dgs_pallas(
             split_max_ckpts=split_max_ckpts,
             split_stride=split_stride,
             adaptive_split=adaptive_split,
+            min_transmittance=min_transmittance,
         )
     if tile_size == 8 and cdim <= 8:
         packed_arg = jnp.zeros((1,), dtype=jnp.float32) if packed_1d is None else packed_1d

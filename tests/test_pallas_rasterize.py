@@ -795,6 +795,44 @@ def test_cute_3dgs_splitk_backward_matches_unsplit(
 
 
 @pytest.mark.gpu
+@pytest.mark.pallas
+@pytest.mark.parametrize("n,opacity", [(20, 0.5), (5000, 0.006)])
+@pytest.mark.parametrize("limit", [None, 1e-3, 0.3])
+def test_a_pixel_stops_at_the_smallest_transmittance(n, opacity, limit):
+    """All pixels see the same Gaussians. Other kernels combine the parts of the longer lists."""
+    size, m2d = 128, jnp.full((1, n, 2), 64.0)
+    offsets = jnp.arange(64, dtype=jnp.int32).reshape(1, 8, 8) * n
+    ids = jnp.tile(jnp.arange(n, dtype=jnp.int32), 64)
+    colors = jnp.broadcast_to(jnp.array([1.0, 0.5, 0.0]), (1, n, 3))
+    options = {} if limit is None else {"_min_transmittance": limit}
+
+    def alpha_and_color(opacities):
+        with _backend_env("pallas"):
+            return ops.rasterize_3dgs(
+                m2d,
+                jnp.zeros((1, n, 3)),
+                colors,
+                opacities,
+                size,
+                size,
+                16,
+                offsets,
+                ids,
+                **options,
+            )
+
+    rest = (1.0 - opacity) ** np.arange(1.0, n + 1)
+    num = np.argmax(rest <= (limit or 1e-4))  # The next one would exceed the limit.
+    assert 0 < num < n and (n < 3584 or num > 100)
+    opacities = jnp.full((1, n), opacity)
+    image, alpha = alpha_and_color(opacities)
+    np.testing.assert_allclose(alpha, 1.0 - rest[num - 1], rtol=1e-4)
+    np.testing.assert_allclose(image, alpha * colors[0, 0], rtol=1e-4)
+    grads = jax.grad(lambda x: jnp.sum(alpha_and_color(x)[0]))(opacities)[0]
+    assert np.all(grads[:num] > 0.0) and np.all(grads[num:] == 0.0)
+
+
+@pytest.mark.gpu
 @pytest.mark.cute
 def test_cute_2dgs_lpt_tile_order_matches_raster_order(monkeypatch: pytest.MonkeyPatch):
     """The fused 2DGS kernels in longest-first tile order match raster order.

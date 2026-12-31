@@ -16,6 +16,7 @@ import optax
 from jax import Array
 
 from .._src.compilation import CONCURRENT, jit
+from .._src.constants import TRANSMITTANCE_THRESHOLD
 from .._src.numerics import (
     NO_AUTOTUNING,
     REPRODUCIBLE,
@@ -67,6 +68,7 @@ class StepSpec(NamedTuple):
         dynamic_sh_degree: Whether ``StepInputs.sh_degree`` lowers the degree of ``render``.
         shn_gate: Whether to leave out rows of ``shN`` with small second moments.
         tile_sampling: Whether only some tiles pass on their gradient.
+        min_transmittance: See ``TrainConfig.min_transmittance``.
     """
 
     backend: Literal["pallas", "cute", "jax"]
@@ -90,6 +92,7 @@ class StepSpec(NamedTuple):
     dynamic_sh_degree: bool = False
     shn_gate: bool = False
     tile_sampling: bool = False
+    min_transmittance: float = TRANSMITTANCE_THRESHOLD
 
     @property
     def defers_shN(self) -> bool:
@@ -259,6 +262,7 @@ def _options(spec: StepSpec) -> StepOptions:
         camera_space_normals=is_2dgs and not has_poses,
         depth_normals=has_geometry and not _fuses_geometry_loss(spec),
         raw_depth=_fuses_geometry_loss(spec),
+        min_transmittance=spec.min_transmittance,
     )
 
 

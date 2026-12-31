@@ -640,6 +640,7 @@ def render_3d(
                 _pack_sh3=None if proj.rows is not None else p.pack_sh3,
                 _rows=proj.rows,
                 _grad_rows=p.grad_rows,
+                _min_transmittance=options.min_transmittance,
                 _skip_invisible_zero=bool(
                     options.color_carrier is not None
                     and splats.means.ndim == 2

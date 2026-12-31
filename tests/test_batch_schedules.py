@@ -19,7 +19,15 @@ from _training import record_compiled_steps, run_steps, seen_from, small_scene, 
 from splatax import Gaussians
 from splatax.data import ColmapCamera, Frame, pinned_host_sharding, training_images
 from splatax.densify import DefaultStrategy, FastStrategy
-from splatax.train import Batch, TrainConfig, _inputs, _loop, create_state, train_and_evaluate
+from splatax.train import (
+    Batch,
+    TrainConfig,
+    _inputs,
+    _loop,
+    create_state,
+    train_and_evaluate,
+    train_step,
+)
 
 _BACKENDS = [
     "jax",
@@ -196,3 +204,22 @@ def test_small_images_keep_their_size(tmp_path: Path):
     config = TrainConfig(max_steps=2, resolution_schedule=((1, 4),))
     schedule = _loop._schedule(_frames(tmp_path, 2, 60, 40), config)
     assert [x.factor for x in schedule] == [1, 1]
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+def test_the_smallest_transmittance_changes_the_images_of_a_step():
+    gaussians, _, parts = _three_views()
+    gaussians = gaussians.replace(logit_opacities=jnp.full(60, 1.0))
+    losses = {}
+    with _backend_env("pallas"):
+        for limit in (1e-4, 0.5):
+            config = TrainConfig(sh_degree=1, min_transmittance=limit)
+            for name, batch in (("one", parts[0]), ("several", parts)):
+                state = create_state(gaussians, config)
+                losses[limit, name] = float(train_step(state, batch)[1].loss)
+    assert losses[0.5, "one"] != losses[1e-4, "one"]
+    assert losses[0.5, "several"] != losses[1e-4, "several"]
+    assert TrainConfig.fast().min_transmittance == 1e-3
+    with pytest.raises(ValueError, match="min_transmittance must be in"):
+        TrainConfig(min_transmittance=0.0)

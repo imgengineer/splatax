@@ -120,6 +120,10 @@ class TrainConfig:
             Tiles with a large gradient are kept more often.
         tile_bwd_start_iter: First step with this sampling.
         tile_bwd_stop_iter: First step after this sampling. ``None`` samples until the end.
+        min_transmittance: The training leaves out what lies behind the Gaussian at which the
+            transmittance of a pixel would fall to this. Larger values take less time. Only the
+            Pallas backend can use another value than the default, for ``"3dgs"`` with tiles of 16
+            pixels.
         adam_bias_correction: Whether to correct the bias of the Adam moments.
         ssim_lambda: Weight of the SSIM term in the image loss
             ``(1 - ssim_lambda) * L1 + ssim_lambda * (1 - SSIM) + l2_lambda * L2``.
@@ -204,6 +208,7 @@ class TrainConfig:
     tile_bwd_keep_ratio: float = 1.0
     tile_bwd_start_iter: int = 0
     tile_bwd_stop_iter: int | None = None
+    min_transmittance: float = 1e-4
     adam_bias_correction: bool = True
     ssim_lambda: float = 0.2
     ssim_window: int = 11
@@ -272,7 +277,7 @@ class TrainConfig:
             raise ValueError(f"ssim_window must be odd and positive, got {self.ssim_window}")
         if not 1 <= self.shN_update_every <= 32:
             raise ValueError(f"shN_update_every must be in [1, 32], got {self.shN_update_every}")
-        for name in ("shn_active_ratio", "tile_bwd_keep_ratio"):
+        for name in ("shn_active_ratio", "tile_bwd_keep_ratio", "min_transmittance"):
             if not 0.0 < getattr(self, name) <= 1.0:
                 raise ValueError(f"{name} must be in (0, 1], got {getattr(self, name)}")
         if self.shn_active_ratio < 1.0 and self.storage != "rmsprop_row":
@@ -321,6 +326,7 @@ class TrainConfig:
             "ssim_lambda": 0.65,
             "ssim_window": 3,
             "l2_lambda": 6.0,
+            "min_transmittance": 1e-3,
         }
         return cls(max_steps=max_steps, **defaults | settings)
 

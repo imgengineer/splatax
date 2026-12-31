@@ -15,6 +15,7 @@ from jax import (
     lax,
 )
 
+from ..constants import TRANSMITTANCE_THRESHOLD
 from ..numerics import _normalize_backgrounds, _normalize_tile_masks
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._mgpu import _is_blackwell
@@ -51,7 +52,7 @@ def _bwd_split_max_ckpts(tile_size: int, cdim: int, use_aos: bool, n_isects: int
     )
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(13, 36)))
+@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(13, 37)))
 @vary_outputs
 def _rast3d_pallas_op(
     m2d,
@@ -90,6 +91,7 @@ def _rast3d_pallas_op(
     mask_sh_grad: bool,
     zero_words: bool,
     has_grad_rows: bool,
+    min_transmittance: float,
 ):
     del carrier, has_carrier, has_alpha_grad, deterministic, has_colors, has_zero_radii
     del gid_slot, mask_sh_grad, zero_words, grad_rows, has_grad_rows
@@ -157,6 +159,7 @@ def _rast3d_pallas_op(
         has_pair_count=has_pair_count,
         save_bwd_state=False,
         tile_order_1d=tile_order_1d,
+        min_transmittance=min_transmittance,
     )
     return (
         rgb.reshape(n_imgs, height, width, cdim),
@@ -201,6 +204,7 @@ def _rast3d_pallas_fwd(
     mask_sh_grad,
     zero_words,
     has_grad_rows,
+    min_transmittance,
 ):
     del gid_slot, zero_words, grad_rows, has_grad_rows
     m2d = m2d.value
@@ -291,6 +295,7 @@ def _rast3d_pallas_fwd(
             and cdim == 3
             and not (has_bg or has_mask or has_alpha_grad)
         ),
+        min_transmittance=min_transmittance,
     )
     rgb, alpha, final_t, last_local = fwd_out[:4]
     placeholder = jnp.zeros((1,), dtype=jnp.float32)
@@ -355,10 +360,11 @@ def _rast3d_pallas_bwd(
     mask_sh_grad,
     zero_words,
     has_grad_rows,
+    min_transmittance,
     res,
     cotangents,
 ):
-    del has_radii, has_colors, has_pair_count
+    del has_radii, has_colors, has_pair_count, min_transmittance
     m2d, con, col, opa, packed_1d, bg, off_a, fid_a, msk_a, final_t, last_local = res[:11]
     tails, groups, brightest = res[11:14]
     split_res = res[14:18]
@@ -476,6 +482,7 @@ def rasterize_3dgs_pallas(
     sh3: tuple[Array, Array, Array, Array] | None = None,
     rows: Array | None = None,
     grad_rows: Array | None = None,
+    min_transmittance: float = TRANSMITTANCE_THRESHOLD,
 ) -> tuple[Array, Array]:
     """Pallas Mosaic GPU 3DGS tile-sorted rasterizer with exact custom_vjp.
 
@@ -485,7 +492,8 @@ def rasterize_3dgs_pallas(
     reading ``radii``, which can be ``None`` then. ``rows`` are those of
     ``project_rows_pallas``. The first four arguments then only take the gradients. ``grad_rows``,
     zeros for each Gaussian, take the gradients of these arguments instead, as
-    ``GaussianGradients.rows``. Their size is that of ``gradient_row``.
+    ``GaussianGradients.rows``. Their size is that of ``gradient_row``. With tiles of 16 pixels and
+    up to 8 channels, a pixel stops at the transmittance ``min_transmittance``.
     """
     batch_img_shape = isect_offsets.shape[:-2]
     TH, TW = int(isect_offsets.shape[-2]), int(isect_offsets.shape[-1])
@@ -654,6 +662,7 @@ def rasterize_3dgs_pallas(
         mask_sh_grad,
         zero_words,
         has_grad_rows,
+        min_transmittance,
     )
     return (
         rgb.reshape(*batch_img_shape, image_height, image_width, D),

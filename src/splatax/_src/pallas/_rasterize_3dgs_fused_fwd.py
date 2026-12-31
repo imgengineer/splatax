@@ -100,6 +100,7 @@ def _forward_3dgs_pallas_fused(
     zero_count: Array | None = None,
     fwd_split_max_tasks: int = 0,
     fwd_split_seg: int = _BWD_SPLIT_STRIDE,
+    min_transmittance: float = TRANSMITTANCE_THRESHOLD,
 ) -> tuple[Array, ...]:
     """Fused 256-thread (1 pix/thread, 8x4 warp tile) forward kernel with cp.async AoS.
 
@@ -297,7 +298,7 @@ def _forward_3dgs_pallas_fused(
             c1_f32 = arith.constant(f32, 1.0)
             c_max_alpha = arith.constant(f32, float(MAX_ALPHA))
             c_alpha_thr = arith.constant(f32, float(ALPHA_THRESHOLD))
-            c_t_thr = arith.constant(f32, float(TRANSMITTANCE_THRESHOLD))
+            c_t_thr = arith.constant(f32, min_transmittance)
 
             tile_local = arith.remui(tile_global, arith.constant(i32, num_tiles_per_img))
             ty = arith.divui(tile_local, arith.constant(i32, tw))

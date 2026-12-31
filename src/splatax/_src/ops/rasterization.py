@@ -15,6 +15,7 @@ from jax import Array
 
 from ..backend import require_deterministic_fallback, use_cute, use_pallas
 from ..cameras import Cameras
+from ..constants import TRANSMITTANCE_THRESHOLD
 from ..pure_jax.rasterize import _rasterize_to_pixels
 from ..pure_jax.rasterize_2dgs import _rasterize_to_pixels_2dgs
 from ..pure_jax.rasterize_eval3d import _eval3d_rays, _rasterize_to_pixels_eval3d_extra
@@ -46,6 +47,7 @@ def rasterize_3dgs(
     _pack_sh3: tuple[Array, Array, Array, Array] | None = None,
     _rows: Array | None = None,
     _grad_rows: Array | None = None,
+    _min_transmittance: float = TRANSMITTANCE_THRESHOLD,
 ) -> tuple[Array, Array]:
     """Rasterize projected 3D Gaussians into images by tile-based alpha compositing.
 
@@ -107,6 +109,8 @@ def rasterize_3dgs(
             instead of the first four arguments. These then only take the gradients.
         _grad_rows: Internal, Pallas only. Zeros for each Gaussian, which take the gradients of the
             first four arguments together, as ``GaussianGradients.rows``.
+        _min_transmittance: Internal, Pallas only. Transmittance at which the compositing stops
+            instead of ``1e-4``, for ``tile_size=16`` and at most 8 channels.
 
     Returns:
         ``(render_colors, render_alphas)`` of shapes ``(..., C, image_height, image_width, D)``
@@ -145,6 +149,7 @@ def rasterize_3dgs(
             sh3=_pack_sh3,
             rows=_rows,
             grad_rows=_grad_rows,
+            min_transmittance=_min_transmittance,
         )
     if deterministic:
         require_deterministic_fallback("rasterize_3dgs")

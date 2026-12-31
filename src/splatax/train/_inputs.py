@@ -188,6 +188,7 @@ def step_spec(
         and backend == "pallas"
         and has_one_camera,
         tile_sampling=config.tile_bwd_keep_ratio < 1.0,
+        min_transmittance=config.min_transmittance,
     )
 
 

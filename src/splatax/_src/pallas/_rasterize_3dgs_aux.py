@@ -609,6 +609,7 @@ def _combine_fwd_split_3dgs(
     fwd_seg: int,
     max_tiles: int,
     adaptive_split: bool = False,
+    min_transmittance: float = TRANSMITTANCE_THRESHOLD,
 ) -> tuple[Array, ...]:
     """Associative front-to-back merge of sparse Split-K 3DGS forward partial tile segments."""
     num_tiles_per_img = tw * th
@@ -667,7 +668,7 @@ def _combine_fwd_split_3dgs(
             c_seg = arith.constant(i32, int(fwd_seg))
             c0_f = arith.constant(f32, 0.0)
             c1_f = arith.constant(f32, 1.0)
-            c_t_thr = arith.constant(f32, float(TRANSMITTANCE_THRESHOLD))
+            c_t_thr = arith.constant(f32, min_transmittance)
 
             bid_i32 = arith.index_cast(i32, gpu_d.block_id(gpu_d.Dimension.x))
             n_stiles = memref_d.load(meta_ir, [c0_idx])

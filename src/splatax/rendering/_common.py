@@ -14,6 +14,7 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
+from .._src.constants import TRANSMITTANCE_THRESHOLD
 from .._src.ops.projection import spherical_harmonics
 from .._src.ops.sh_colors import sh_colors
 from .._src.pure_jax.sh import _camera_offsets
@@ -50,6 +51,8 @@ class StepOptions(NamedTuple):
         camera_space_normals: Leave normals in camera space.
         depth_normals: Return the normals of the rendered depth.
         raw_depth: Return the accumulated depth even for ``depth="expected"``.
+        min_transmittance: Transmittance at which a pixel stops, where possible: in the Pallas kernels
+            of 3DGS with tiles of 16 pixels.
     """
 
     camera_grad: bool = True
@@ -65,6 +68,7 @@ class StepOptions(NamedTuple):
     camera_space_normals: bool = False
     depth_normals: bool = False
     raw_depth: bool = False
+    min_transmittance: float = TRANSMITTANCE_THRESHOLD
 
 
 def projection_carriers(
