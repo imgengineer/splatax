@@ -8,6 +8,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Performance
+- **L1 + SSIM loss of the CuTe backend**: it now uses the algorithm that the Pallas backend has had since 0.2.0, and takes less than half of the time: 64 instead of 139 µs for an image of 1558 × 1038 pixels on an RTX 5090. GPUs older than `sm_90` use this backend, such as the RTX 30 and 40 series. The kernel compiles for them, too. In a training with 2DGS, the loss reads the images with their depth channel directly instead of copying the colors first.
+
+### Changed
+- The package no longer ships `LICENSE.fused_ssim`: the old loss kernel was a port of fused-ssim, and the new one contains none of its code.
+
 ## [0.2.3] - 2026-12-30
 
 ### Changed

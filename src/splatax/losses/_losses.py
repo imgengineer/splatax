@@ -207,7 +207,7 @@ def fused_l1_ssim_loss(pred: Array, target: Array, ssim_lambda: float = 0.2) -> 
     if abs(ssim_lambda - 0.2) < 1e-7 and pred.ndim == 3 and target.shape == (*pred.shape[:2], 3):
         if pred.shape[-1] in (3, 4) and use_pallas(pred.dtype):
             return _fused_l1_ssim_pallas_op(pred, target)
-        if pred.shape[-1] == 3 and use_cute(pred.dtype):
+        if pred.shape[-1] in (3, 4) and use_cute(pred.dtype):
             return _fused_l1_ssim_cute_op(pred, target)
     if pred.shape[-1] == 4 and target.shape[-1] == 3:
         pred = pred[..., :3]

@@ -16,6 +16,18 @@ from jax.pallas import cdiv, mosaic_gpu as plgpu
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import arith, gpu as gpu_d, math as math_d, memref as memref_d, scf
 
+from ..loss_tiles import (
+    _GAUSS,
+    _OUTPUTS,
+    _PAIRS,
+    _RADIUS,
+    _ROWS,
+    _TAPS,
+    _THREADS,
+    _VECTORS,
+    _shared_memory,
+    _tile_size,
+)
 from ._mgpu import mgpu_call, mgpu_program_id
 from ._mgpu_mem import _REF_RO, _REF_RW, _REF_WO, _extract_splat, inline_mgpu
 from ._mlir_math import _mlir_warp_sum_f32
@@ -34,28 +46,6 @@ from ._ptx import (
     _smem_base_u32,
 )
 from ._worklist import mgpu_planar_snake_2d
-
-_GAUSS = (
-    0.001028380123898387,
-    0.0075987582094967365,
-    0.036000773310661316,
-    0.10936068743467331,
-    0.21300552785396576,
-    0.26601171493530273,
-    0.21300552785396576,
-    0.10936068743467331,
-    0.036000773310661316,
-    0.0075987582094967365,
-    0.001028380123898387,
-)
-_RADIUS = 5
-_TAPS = 2 * _RADIUS + 1  # 11
-_THREADS = 384
-_ROWS = 4  # Rows of the image that a block of the loss kernel takes in at once
-_OUTPUTS = 4  # Neighboring means along a row that a thread computes at once
-# A column in shared memory holds the rows of the three channels. With these distances between the
-# columns, in pairs and in vectors of four numbers, the threads of a warp use different banks.
-_PAIRS, _VECTORS = 15, 13
 
 
 def _fixed_order_sum_pallas(vals_1d: Array) -> Array:
@@ -114,23 +104,6 @@ def _fixed_order_sum_pallas(vals_1d: Array) -> Array:
     )(vals_1d)
 
 
-def _tile_size(height: int, width: int) -> tuple[int, int]:
-    """Width and height of the tiles with which the loss kernel should end first.
-
-    An SM has room for one block, so the tiles run in waves of as many as there are SMs.
-    """
-    columns = cdiv(width, _THREADS // 3 // _OUTPUTS * _OUTPUTS - 2 * _RADIUS)
-    wave = int(getattr(jax.devices()[0], "core_count", 0) or 128)
-
-    def num_steps(rows: int) -> int:
-        return cdiv(cdiv(height, rows) + 4 * _RADIUS, _ROWS)
-
-    rows = min(
-        range(1, cdiv(height, _ROWS) + 1), key=lambda r: cdiv(columns * r, wave) * num_steps(r)
-    )
-    return cdiv(width, columns), min(num_steps(rows) * _ROWS - 4 * _RADIUS, height)
-
-
 def _single_pass_fused_loss_pallas(
     pred_1d: Array,
     tgt_1d: Array,
@@ -159,11 +132,7 @@ def _single_pass_fused_loss_pallas(
     stats_w, input_w = tile_w + 2 * _RADIUS, tile_w + 4 * _RADIUS
     stats_groups, tile_groups = cdiv(stats_w, _OUTPUTS), cdiv(tile_w, _OUTPUTS)
     inputs, slots = _OUTPUTS + _TAPS - 1, 3 * _ROWS
-    # In shared memory, first the pairs of x and y, and then a vector of four numbers per pixel.
-    vectors_at = max(input_w, _OUTPUTS * stats_groups + _TAPS - 1) * _PAIRS * 8
-    vectors_at += -vectors_at % 16
-    num_columns = max(_OUTPUTS * stats_groups, _OUTPUTS * tile_groups + _TAPS - 1)
-    num_bytes = vectors_at + num_columns * _VECTORS * 16
+    vectors_at, num_bytes = _shared_memory(tile_w)
     size = float(width * height * 3)
 
     def kernel(pred_ref, target_ref, loss_ref, grad_ref, scratch):

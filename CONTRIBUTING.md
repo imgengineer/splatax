@@ -84,7 +84,7 @@ For a deeper overview, see the hosted developer guide at <https://imgengineer.gi
   # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
   # SPDX-License-Identifier: Apache-2.0
   ```
-- **Third-party code**: Only code compatible with Apache-2.0 (OSI-approved permissive licenses) may be introduced. Do not add non-commercial or copy-left restricted dependencies or snippets. Retain required upstream copyright notices and license files next to the code, as in `src/splatax/_src/cute/LICENSE.fused_ssim`.
+- **Third-party code**: Only code compatible with Apache-2.0 (OSI-approved permissive licenses) may be introduced. Do not add non-commercial or copy-left restricted dependencies or snippets. Retain required upstream copyright notices and license files next to the code.
 
 ## Running Tests and Coverage
 

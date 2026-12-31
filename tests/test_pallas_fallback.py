@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import importlib
 import warnings
 
 import jax
@@ -25,6 +26,11 @@ from splatax import ActivatedGaussians, Cameras, RenderConfig, inference, ops, r
 from splatax._src import backend
 from splatax.losses import fused_l1_ssim_loss, ssim_loss
 from splatax.train import TrainConfig
+
+_GPU_BACKENDS = [
+    pytest.param("cute", marks=pytest.mark.cute),
+    pytest.param("pallas", marks=pytest.mark.pallas),
+]
 
 
 def test_backend_dispatch_priority(monkeypatch):
@@ -330,19 +336,25 @@ def test_pallas_fused_loss_shapes_and_uint8(monkeypatch):
             assert _rel_l2(gp, gj) < 1e-5
 
 
+def _fused_loss_module(backend):
+    """Module of the L1 + SSIM kernel of a backend, and its function."""
+    module = importlib.import_module(f"splatax._src.{backend}.fused_loss")
+    return module, getattr(module, f"fused_loss_and_grad{'_pallas' * (backend == 'pallas')}")
+
+
 @pytest.mark.gpu
-@pytest.mark.pallas
+@pytest.mark.parametrize("backend", _GPU_BACKENDS)
 @pytest.mark.parametrize("dtype", ["float32", "uint8"])
-def test_pallas_fused_loss_with_a_fourth_channel_and_equal_pixels(dtype):
+def test_fused_loss_with_a_fourth_channel_and_equal_pixels(dtype, backend):
     """The fourth channel has no gradient, and equal pixels have none of the L1 loss."""
-    from splatax._src.pallas.fused_loss import fused_loss_and_grad_pallas
+    _, fused_loss_and_grad = _fused_loss_module(backend)
 
     rng = np.random.default_rng(704)
     target = rng.integers(0, 256, size=(60, 130, 3)).astype(np.uint8)
     target_f32 = target * np.float32(1 / 255)
     pred = rng.uniform(size=(60, 130, 4)).astype(np.float32)
     pred[:30, :, :3] = target_f32[:30]
-    loss, grad = fused_loss_and_grad_pallas(
+    loss, grad = fused_loss_and_grad(
         jnp.asarray(pred), jnp.asarray(target if dtype == "uint8" else target_f32)
     )
     with _backend_env("jax"):
@@ -356,16 +368,15 @@ def test_pallas_fused_loss_with_a_fourth_channel_and_equal_pixels(dtype):
 
 
 @pytest.mark.gpu
-@pytest.mark.pallas
-def test_pallas_fused_loss_does_not_depend_on_the_tiles(monkeypatch):
-    from splatax._src.pallas import fused_loss
-
+@pytest.mark.parametrize("backend", _GPU_BACKENDS)
+def test_fused_loss_does_not_depend_on_the_tiles(monkeypatch, backend):
+    fused_loss, fused_loss_and_grad = _fused_loss_module(backend)
     rng = np.random.default_rng(703)
     pred = jnp.asarray(rng.uniform(size=(250, 100, 3)), dtype=jnp.float32)
     target = jnp.asarray(rng.integers(0, 256, size=(250, 100, 3)), dtype=jnp.uint8)
-    loss, grad = fused_loss.fused_loss_and_grad_pallas(pred, target)
+    loss, grad = fused_loss_and_grad(pred, target)
     for tile_size in ((100, 16), (100, 250), (50, 48), (31, 7)):
         monkeypatch.setattr(fused_loss, "_tile_size", lambda *_, size=tile_size: size)
-        other_loss, other_grad = fused_loss.fused_loss_and_grad_pallas(pred, target)
+        other_loss, other_grad = fused_loss_and_grad(pred, target)
         np.testing.assert_allclose(other_loss, loss, rtol=1e-6)
         np.testing.assert_array_equal(other_grad, grad)

@@ -97,7 +97,7 @@ after, on an idle GPU:
 Supported Platforms & Licensing Transparency
 --------------------------------------------
 
-* **Open-source core and CPU portability**: ``splatax`` is licensed under the Apache License 2.0 (see ``LICENSE`` at the repository root). The MIT license notice for the CuTe fused L1+SSIM loss port resides in ``src/splatax/_src/cute/LICENSE.fused_ssim``. All core Python dependencies (JAX, Flax NNX, Optax, Grain, Orbax, SciPy, Viser, etc.) are open source, and the Pure JAX backend (``SPLATAX_BACKEND=jax``) runs on Linux and macOS CPUs without proprietary GPU components.
+* **Open-source core and CPU portability**: ``splatax`` is licensed under the Apache License 2.0 (see ``LICENSE`` at the repository root). All core Python dependencies (JAX, Flax NNX, Optax, Grain, Orbax, SciPy, Viser, etc.) are open source, and the Pure JAX backend (``SPLATAX_BACKEND=jax``) runs on Linux and macOS CPUs without proprietary GPU components.
 * **GPU acceleration**: GPU acceleration on Linux relies on NVIDIA driver 580 or newer and the CUDA 13 runtime (via ``jax[cuda13]``). The optional CuTe DSL backend also needs ``nvidia-cutlass-dsl[cu13]`` (the ``cute`` extra), which has a proprietary NVIDIA license.
 * **SPDX file headers**: Every tracked Python source file must begin with ``SPDX-FileCopyrightText`` and ``SPDX-License-Identifier: Apache-2.0`` headers (verified in GitHub Actions CI). Only OSI-approved licenses compatible with Apache-2.0 are accepted; non-commercial third-party code is not permitted.
 
@@ -127,7 +127,7 @@ Development Setup, Testing & Docs Build
 Clean Archival Source Snapshots
 -------------------------------
 
-GitHub Actions CI verifies ``uv lock --check`` and inspects the ``uv build`` distribution archives to confirm that ``LICENSE`` and ``src/splatax/_src/cute/LICENSE.fused_ssim`` are bundled and that no extraneous files (``.git``, ``__pycache__``, ``.DS_Store``, or ``._*``) are present. To produce a clean full-repository source archive for a release tag (suitable for scholarly archival), run:
+GitHub Actions CI verifies ``uv lock --check`` and inspects the ``uv build`` distribution archives to confirm that ``LICENSE`` is bundled and that no extraneous files (``.git``, ``__pycache__``, ``.DS_Store``, or ``._*``) are present. To produce a clean full-repository source archive for a release tag (suitable for scholarly archival), run:
 
 .. code-block:: bash
 

@@ -460,5 +460,5 @@ uv run ruff check src tests examples && uv run ruff format --check src tests exa
   ```
 - **参与贡献与问题反馈**：欢迎通过 [GitHub Issues](https://github.com/imgengineer/splatax/issues) 提交缺陷报告或功能建议。开发环境搭建、后端扩展规范、测试要求与拉取请求流程见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [开发者指南](https://imgengineer.github.io/splatax/developer.html)；社区互动须遵守 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
 - **平台与依赖说明**：`splatax` 核心及全部 Python 依赖均为开源软件，纯 JAX 后端（`SPLATAX_BACKEND=jax`）可在 Linux 与 macOS CPU 上运行，不依赖专有 GPU 组件；Linux 上的 GPU 加速依赖 NVIDIA 驱动与 CUDA 13 运行时（`jax[cuda13]`）；可选的 CuTe DSL 后端另需采用 NVIDIA 专有许可的 `nvidia-cutlass-dsl[cu13]`（`cute` 附加依赖）。
-- **开源许可**：本项目采用 [Apache License 2.0](LICENSE) 发布，所有受追踪的 Python 源文件均带有 SPDX 版权与许可证文件头；CuTe 融合 L1+SSIM 损失移植部分的 MIT 许可声明保留于 [src/splatax/_src/cute/LICENSE.fused_ssim](src/splatax/_src/cute/LICENSE.fused_ssim)。
+- **开源许可**：本项目采用 [Apache License 2.0](LICENSE) 发布，所有受追踪的 Python 源文件均带有 SPDX 版权与许可证文件头。
 - **引用元数据**：如需在研究或工程中引用本软件，可使用仓库根目录的 [CITATION.cff](CITATION.cff)（Citation File Format 1.2.0）。

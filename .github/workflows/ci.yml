@@ -132,8 +132,7 @@ jobs:
           with tarfile.open(sdists[0], "r:gz") as tf:
               names = tf.getnames()
           rel = [n.split("/", 1)[1] for n in names if "/" in n]
-          for req in ("LICENSE", "src/splatax/_src/cute/LICENSE.fused_ssim"):
-              assert req in rel, f"Missing {req} in {sdists[0]}"
+          assert "LICENSE" in rel, f"Missing LICENSE in {sdists[0]}"
           bad = [
               n for n in names
               if any(p in (".git", "__pycache__", ".DS_Store") or p.startswith("._") for p in pathlib.PurePosixPath(n).parts)

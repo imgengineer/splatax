@@ -74,7 +74,7 @@
 支持的平台与许可证
 ------------------
 
-* **开源核心与 CPU 可移植性**：``splatax`` 采用 Apache License 2.0（见仓库根目录的 ``LICENSE``）。CuTe 融合 L1+SSIM 损失移植代码的 MIT 许可声明位于 ``src/splatax/_src/cute/LICENSE.fused_ssim``。所有核心 Python 依赖（JAX、Flax NNX、Optax、Grain、Orbax、SciPy、Viser 等）都是开源的；纯 JAX 后端（``SPLATAX_BACKEND=jax``）可在 Linux 与 macOS 的 CPU 上运行，不需要专有的 GPU 组件。
+* **开源核心与 CPU 可移植性**：``splatax`` 采用 Apache License 2.0（见仓库根目录的 ``LICENSE``）。所有核心 Python 依赖（JAX、Flax NNX、Optax、Grain、Orbax、SciPy、Viser 等）都是开源的；纯 JAX 后端（``SPLATAX_BACKEND=jax``）可在 Linux 与 macOS 的 CPU 上运行，不需要专有的 GPU 组件。
 * **GPU 加速**：Linux 上的 GPU 加速需要 580 或更新版本的 NVIDIA 驱动与 CUDA 13 运行时（由 ``jax[cuda13]`` 提供）。可选的 CuTe DSL 后端还需要 ``nvidia-cutlass-dsl[cu13]``\ （附加依赖 ``cute``），它采用 NVIDIA 专有许可证。
 * **SPDX 文件头**：所有纳入版本控制的 Python 源文件都必须以 ``SPDX-FileCopyrightText`` 与 ``SPDX-License-Identifier: Apache-2.0`` 开头（由 GitHub Actions CI 检查）。只接受与 Apache-2.0 兼容、经 OSI 认可的许可证，不接受限制商业用途的第三方代码。
 
@@ -104,7 +104,7 @@
 生成干净的源码归档
 ------------------
 
-GitHub Actions CI 会运行 ``uv lock --check``，并检查 ``uv build`` 生成的发行包：其中应包含 ``LICENSE`` 与 ``src/splatax/_src/cute/LICENSE.fused_ssim``，且没有多余的文件（``.git``、``__pycache__``、``.DS_Store`` 或 ``._*``）。要为某个发布标签生成干净的完整源码归档（适合学术存档），运行：
+GitHub Actions CI 会运行 ``uv lock --check``，并检查 ``uv build`` 生成的发行包：其中应包含 ``LICENSE``，且没有多余的文件（``.git``、``__pycache__``、``.DS_Store`` 或 ``._*``）。要为某个发布标签生成干净的完整源码归档（适合学术存档），运行：
 
 .. code-block:: bash
 

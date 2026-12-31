@@ -291,7 +291,7 @@ def _loss(
         post_params=post_params,
         geometry_weights=inputs.geometry_weights,
         geometry_backend=spec.backend if _fuses_geometry_loss(spec) else None,
-        accepts_depth=spec.backend == "pallas"
+        accepts_depth=spec.backend in ("pallas", "cute")
         and out.image.shape[-1] == 4
         and spec.loss.post_processing == "none"
         and not spec.tile_sampling
