@@ -3,10 +3,10 @@
 <!-- sphinx-start -->
 # Evaluation
 
-This page reports the complete **140-run (70 runs per library)** controlled **same-GPU** [Mip-NeRF 360](https://jonbarron.info/mipnerf360/) comparison between **`splatax v0.2.1`** (`SPLATAX_BACKEND=auto`, which selects the standalone Pallas Mosaic GPU backend on this GPU, fast default non-deterministic mode `deterministic=False`, and the default **warm** persistent JAX compilation cache at `~/.cache/splatax/jax`) and the comparison baseline **`gsplat 1.6.0`** (PyTorch `2.15.0+cu132` + CUDA `fused-ssim==1.0.0` + `Adam(..., fused=True)`) on an identical idle **NVIDIA GeForce RTX 5090 (32 GB, `sm_120a`)** under identical lossless `images_{f}_png` downscaling. Historical published reference baselines (TITAN RTX / RTX 4090, JPEG) plus `v0.1.1` through `v0.1.8` are retained alongside for continuity. The render times of validation views in all tables are those of `v0.2.2`, whose training programs are the same as those of `v0.2.1`.
+This page reports the complete **140-run (70 runs per library)** controlled **same-GPU** [Mip-NeRF 360](https://jonbarron.info/mipnerf360/) comparison between **`splatax v0.2.1`** (`SPLATAX_BACKEND=auto`, which selects the standalone Pallas Mosaic GPU backend on this GPU, fast default non-deterministic mode `deterministic=False`, and the default **warm** persistent JAX compilation cache at `~/.cache/splatax/jax`) and the comparison baseline **`gsplat 1.6.0`** (PyTorch `2.15.0+cu132` + CUDA `fused-ssim==1.0.0` + `Adam(..., fused=True)`) on an identical idle **NVIDIA GeForce RTX 5090 (32 GB, `sm_120a`)** under identical lossless `images_{f}_png` downscaling. Historical published reference baselines (TITAN RTX / RTX 4090, JPEG) plus `v0.1.1` through `v0.1.8` are retained alongside for continuity. The render times of validation views in all tables are those of `v0.2.3`, whose training kernels are the same as those of `v0.2.1` and take the same time within 0.3% with JAX 0.12.2.
 
 - **Total pure training time (all 70 30k runs, 10×7, including native NaN-fixed `gsplat` `2dgs_reg`)**: `gsplat 1.6.0` **7.49 h (449.3 min)** vs. `splatax v0.2.1` (warm default cache) **0.73 h (44.1 min)** → **10.20× overall speedup** (`v0.1.8`: 1.34 h / 80.6 min / `5.58×`). On the historical 63-run subset (excluding `2dgs_reg`), `splatax v0.2.1` takes **0.65 h (39.1 min) vs. 6.52 h (391.0 min) → 10.00×** (`v0.1.8`: 1.19 h / `5.48×`).
-- **Quality, rendering & VRAM**: Across all 10 configurations, `splatax` **exceeds `gsplat 1.6.0`'s PSNR on 6 of 10** (`mcmc (3 mill)` reaches `29.96 dB / 0.894 SSIM`), **matches or exceeds its SSIM on 8 of 10**, and lowers peak GPU memory by **54.8%–61.9%** on every configuration. 2DGS renders a validation view in `0.71–0.81 ms`, and all 6 configurations of 7-scene `splatax.inference` fused inference exceed **2,000 FPS** with `v0.1.7` (**2,000–2,168 FPS** mean, **1.23×–1.42×** faster than CuTe).
+- **Quality, rendering & VRAM**: Across all 10 configurations, `splatax` **exceeds `gsplat 1.6.0`'s PSNR on 6 of 10** (`mcmc (3 mill)` reaches `29.96 dB / 0.894 SSIM`), **matches or exceeds its SSIM on 8 of 10**, and lowers peak GPU memory by **54.8%–61.9%** on every configuration. 2DGS renders a validation view in `0.57–0.68 ms`, and all 6 configurations of 7-scene `splatax.inference` fused inference exceed **2,000 FPS** with `v0.1.7` (**2,000–2,168 FPS** mean, **1.23×–1.42×** faster than CuTe).
 
 ## 3DGS
 
@@ -17,13 +17,13 @@ Performance on [Mip-NeRF 360 Captures](https://jonbarron.info/mipnerf360/) (aver
 | `inria-7k` *(TITAN RTX, hist. JPG)* | 27.23 | 0.829 | 0.204 | 7.73 | 6m06s *(366 s)* | 2.37 | — |
 | `gsplat-7k` *(TITAN RTX, hist. JPG)* | 27.21 | 0.831 | 0.202 | 4.14 | 5m35s *(335 s)* | 2.39 | — |
 | `gsplat 1.6.0-7k` *(RTX 5090, PNG)* | **27.48** | **0.841** | **0.186** | 3.54 | 1m12s *(72.4 s)* | 2.34 | — |
-| **`splatax v0.2.1-7k`** *(RTX 5090, PNG)* | 27.20 | 0.837 | 0.194 | **1.39** *(-60.8%)* | **0m07s *(6.7 s, 10.79×)*** | 2.07 | **0.76** |
+| **`splatax v0.2.1-7k`** *(RTX 5090, PNG)* | 27.20 | 0.837 | 0.194 | **1.39** *(-60.8%)* | **0m07s *(6.7 s, 10.79×)*** | 2.07 | **0.61** |
 | `inria-30k` *(TITAN RTX, hist. JPG)* | 28.95 | 0.870 | 0.138 | 8.95 | 37m13s *(2233 s)* | 3.19 | — |
 | `gsplat-30k` *(TITAN RTX, hist. JPG)* | 28.95 | 0.870 | 0.135 | 5.58 | 35m50s *(2150 s)* | 3.25 | — |
 | `gsplat 1.6.0-30k` *(RTX 5090, PNG)* | **29.25** | **0.879** | **0.124** | 4.61 | 6m39s *(399.3 s)* | 3.08 | 6.52 |
-| **`splatax v0.2.1-30k`** *(RTX 5090, PNG)* | 29.09 | 0.877 | 0.130 | **1.77** *(-61.7%)* | **0m32s *(31.7 s, 12.60×)*** | 2.80 | **0.82** *(7.96×)* |
+| **`splatax v0.2.1-30k`** *(RTX 5090, PNG)* | 29.09 | 0.877 | 0.130 | **1.77** *(-61.7%)* | **0m32s *(31.7 s, 12.60×)*** | 2.80 | **0.66** *(9.81×)* |
 
-This repository includes a standalone script ([`examples/benchmarks/eval_m360.py`](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py)) defaulting to lossless `PIL.Image.BICUBIC` `images_{f}_png` (pass `--no-prefer-png` for legacy JPEG runs). On the same RTX 5090, `splatax v0.2.1` (warm default cache) trains **12.60× faster** than `gsplat 1.6.0` at 30k (`0m32s` vs. `6m39s`) and **10.79× faster** at 7k (`6.7 s` vs. `72.4 s`), uses **61.7% less peak GPU memory** (`1.77 GB` vs. `4.61 GB`, lower on all 7 scenes), and renders validation frames **7.96× faster** (**0.82 ms/img** / 1,221 FPS mean vs. `6.52 ms/img` / 153 FPS mean; up to 1,629 FPS on `bonsai`).
+This repository includes a standalone script ([`examples/benchmarks/eval_m360.py`](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py)) defaulting to lossless `PIL.Image.BICUBIC` `images_{f}_png` (pass `--no-prefer-png` for legacy JPEG runs). On the same RTX 5090, `splatax v0.2.1` (warm default cache) trains **12.60× faster** than `gsplat 1.6.0` at 30k (`0m32s` vs. `6m39s`) and **10.79× faster** at 7k (`6.7 s` vs. `72.4 s`), uses **61.7% less peak GPU memory** (`1.77 GB` vs. `4.61 GB`, lower on all 7 scenes), and renders validation frames **9.81× faster** (**0.66 ms/img** / 1,505 FPS mean vs. `6.52 ms/img` / 153 FPS mean; up to 1,998 FPS on `bonsai`).
 
 ### Feature Ablation (Same-GPU RTX 5090 vs. `gsplat 1.6.0`)
 
@@ -123,7 +123,7 @@ Evaluated with `prune_opa=0.05`, `near_plane=0.2`, and `far_plane=200.0`; the re
 | `inria-30k` *(RTX 4090, hist. JPG)* | 28.73 | 0.860 | 0.148 | 3.73 | 22m16s *(1336 s)* | 1.93 | — |
 | `gsplat-30k` *(RTX 4090, hist. JPG)* | 28.76 | 0.867 | 0.145 | 3.70 | 15m44s *(944 s)* | 1.90 | — |
 | `gsplat 1.6.0-30k` *(RTX 5090, PNG)* | **29.04** | 0.871 | **0.133** | 3.44 | 7m26s *(446.2 s)* | 1.85 | — |
-| **`splatax v0.2.1-30k`** *(RTX 5090, PNG)* | 28.95 | 0.871 | 0.137 | **1.43** *(-58.5%)* | **0m35s *(34.8 s, 12.83×)*** | 1.87 | **0.71** |
+| **`splatax v0.2.1-30k`** *(RTX 5090, PNG)* | 28.95 | 0.871 | 0.137 | **1.43** *(-58.5%)* | **0m35s *(34.8 s, 12.83×)*** | 1.87 | **0.57** |
 
 ### With Normal Consistency and Distortion Regularization (7-Scene Mean, 30k Steps)
 
@@ -132,7 +132,7 @@ Evaluated with `prune_opa=0.05`, `near_plane=0.2`, and `far_plane=200.0`; the re
 | `inria-30k` *(RTX 4090, hist. JPG)* | 28.05 | 0.848 | 0.186 | 3.76 | 22m06s | — | — |
 | `gsplat-30k` *(RTX 4090, hist. JPG)* | 27.80 | 0.842 | 0.169 | 3.61 | 16m44s | — | — |
 | `gsplat 1.6.0-30k` *(RTX 5090, PNG)*\* | 28.03* | 0.853* | 0.174* | 3.49* | 8m19s *(499.4 s)*\* | 1.92* | — |
-| **`splatax v0.2.1-30k`** *(RTX 5090, PNG)* | **28.13** | **0.855** | **0.172** | **1.55** *(-55.6%)* | **0m42s *(42.3 s, 11.81×)*** | 1.91 | **0.81** |
+| **`splatax v0.2.1-30k`** *(RTX 5090, PNG)* | **28.13** | **0.855** | **0.172** | **1.55** *(-55.6%)* | **0m42s *(42.3 s, 11.81×)*** | 1.91 | **0.68** |
 
 > \* As released, `gsplat 1.6.0`'s `simple_trainer_2dgs.py` with `--normal_loss --dist_loss` diverges on all 7 scenes (`5.70–11.41 dB`): the backward pass of its fused C++ depth-to-normal operator returns NaN where the unnormalized normal has zero length (next to empty pixels), and the trainer adds the normal term as `0.0 * term` before step 7,000, so the NaN reaches the parameters early. The `gsplat` values in this row and in the per-scene tables come from a native rebuild applying a 1-line C++ NaN fix in `gsplat/cuda/csrc/Rendering.cpp` (`sqrt(sum.clamp_min(1e-24))` instead of `sqrt(sum).clamp_min(1e-12)`, preserving identical forward values with zero extra passes), so the training times (mean `499.4 s`) are directly comparable.
 >
@@ -190,7 +190,7 @@ Evaluated with `prune_opa=0.05`, `near_plane=0.2`, and `far_plane=200.0`; the re
 | **`splatax` SSIM ↑** | 0.749 | 0.926 | 0.889 | 0.849 | 0.906 | 0.908 | 0.760 | 0.855 |
 | **`splatax` LPIPS ↓** | 0.202 | 0.170 | 0.198 | 0.097 | 0.131 | 0.208 | 0.198 | 0.172 |
 | **`splatax` Time (s) ↓** | 45.4 | 39.8 | 40.6 | 43.2 | 49.2 | 43.1 | 34.6 | 42.3 |
-| **`splatax` Render (ms/img) ↓** | 0.87 | 0.78 | 0.74 | 0.83 | 0.83 | 0.80 | 0.83 | 0.81 |
+| **`splatax` Render (ms/img) ↓** | 0.79 | 0.61 | 0.60 | 0.72 | 0.69 | 0.63 | 0.70 | 0.68 |
 | **`splatax` Mem (GB) ↓** | 2.46 | 1.10 | 0.96 | 1.86 | 0.99 | 0.99 | 2.49 | 1.55 |
 | **`splatax` #GS (M)** | 3.67 | 1.06 | 0.78 | 2.48 | 0.92 | 1.05 | 3.38 | 1.91 |
 | `gsplat 1.6.0` PSNR\* | 25.06* | 30.43* | 27.78* | 27.05* | 29.68* | 29.94* | 26.27* | 28.03* |
@@ -328,20 +328,20 @@ Evaluated with `prune_opa=0.05`, `near_plane=0.2`, and `far_plane=200.0`; the re
 
 ## Same-Protocol Version Progression (PNG: `v0.1.1` → `v0.1.2` → `v0.1.3` → `v0.1.4` → `v0.1.5` → `v0.1.6` → `v0.1.8` → `v0.2.1`)
 
-| Config | `v0.1.8` PSNR / SSIM / LPIPS‡ | `v0.2.1` PSNR / SSIM / LPIPS | Δ PSNR | `v0.1.8` Mem | `v0.2.1` Mem | `v0.1.1` Time (s) | `v0.1.2` Time (s) | `v0.1.3` Time (s) | `v0.1.4` Time (s) | `v0.1.5` Time (s) | `v0.1.6` Time (s)† | `v0.1.8` Time (s)‡ | `v0.2.1` Time (s) | vs. `v0.1.8` | Eval Render `v0.1.8 → v0.2.1 → v0.2.2` (ms) |
+| Config | `v0.1.8` PSNR / SSIM / LPIPS‡ | `v0.2.1` PSNR / SSIM / LPIPS | Δ PSNR | `v0.1.8` Mem | `v0.2.1` Mem | `v0.1.1` Time (s) | `v0.1.2` Time (s) | `v0.1.3` Time (s) | `v0.1.4` Time (s) | `v0.1.5` Time (s) | `v0.1.6` Time (s)† | `v0.1.8` Time (s)‡ | `v0.2.1` Time (s) | vs. `v0.1.8` | Eval Render `v0.1.8 → v0.2.1 → v0.2.2 → v0.2.3` (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **default settings** | 29.21 / 0.878 / 0.130 | 29.09 / 0.877 / 0.130 | -0.12 | 3.07 GB | **1.77 GB** | 151.6 | 149.1 | 115.2 | 81.3 | 77.3 | 70.0 | 62.4 | **31.7** | 1.97× | 0.81 → 0.95 → **0.82** |
-| **absgrad** | 29.32 / 0.885 / 0.116 | 29.25 / 0.884 / 0.116 | -0.07 | 2.52 GB | **1.47 GB** | 139.9 | 137.4 | 105.2 | 75.5 | 70.7 | 63.7 | 59.2 | **31.3** | 1.89× | 0.71 → 0.90 → **0.77** |
-| **antialiased** | 29.19 / 0.876 / 0.132 | 29.25 / 0.877 / 0.133 | +0.06 | 3.19 GB | **1.84 GB** | 146.5 | 144.6 | 108.9 | 74.1 | 74.2 | 65.9 | 59.9 | **30.8** | 1.94× | 0.82 → 1.00 → **0.79** |
-| **mcmc (1 mill)** | 29.45 / 0.882 / 0.131 | 29.49 / 0.882 / 0.130 | +0.04 | 1.14 GB | **0.60 GB** | 112.0 | 112.0 | 83.6 | 64.4 | 61.6 | 57.3 | 53.9 | **30.5** | 1.76× | 0.70 → 0.82 → **0.80** |
-| **mcmc (2 mill)** | 29.80 / 0.890 / 0.115 | 29.85 / 0.890 / 0.115 | +0.05 | 2.24 GB | **1.09 GB** | 156.1 | 156.4 | 134.7 | 97.4 | 95.3 | 88.3 | 85.0 | **48.5** | 1.75× | 1.02 → 1.15 → **1.06** |
-| **mcmc (3 mill)** | 29.97 / 0.894 / 0.109 | 29.96 / 0.894 / 0.109 | -0.01 | 3.55 GB | **1.57 GB** | 210.2 | 210.4 | 187.7 | 127.6 | 126.6 | 117.5 | 115.1 | **65.7** | 1.75× | 1.30 → 1.49 → **1.28** |
-| **absgrad & antialiased** | 29.31 / 0.884 / 0.116 | 29.31 / 0.885 / 0.116 | 0.00 | 2.59 GB | **1.52 GB** | 139.3 | 139.3 | 105.6 | 70.9 | 71.6 | 63.6 | 59.0 | **31.2** | 1.89× | 0.71 → 0.95 → **0.74** |
-| **mcmc & antialiased** | 29.49 / 0.882 / 0.133 | 29.48 / 0.882 / 0.133 | -0.01 | 1.18 GB | **0.60 GB** | 112.3 | 111.5 | 84.2 | 64.6 | 62.2 | 57.0 | 54.2 | **30.8** | 1.76× | 0.71 → 0.83 → **0.79** |
-| **2DGS (no reg.)** | 28.97 / 0.871 / 0.137 | 28.95 / 0.871 / 0.137 | -0.02 | 2.29 GB | **1.43 GB** | 184.5 | 162.3 | 131.4 | 106.5 | 98.2 | 83.6 | 63.3 | **34.8** | 1.82× | 0.89 → 0.91 → **0.71** |
-| **2DGS (normal + dist. reg.)** | 28.14 / 0.855 / 0.172 | 28.13 / 0.855 / 0.172 | -0.01 | 2.44 GB | **1.55 GB** | 191.8 | 169.7 | 151.0 | 130.1 | 110.8 | 86.9 | 78.6 | **42.3** | 1.86× | 1.02 → 1.01 → **0.81** |
+| **default settings** | 29.21 / 0.878 / 0.130 | 29.09 / 0.877 / 0.130 | -0.12 | 3.07 GB | **1.77 GB** | 151.6 | 149.1 | 115.2 | 81.3 | 77.3 | 70.0 | 62.4 | **31.7** | 1.97× | 0.81 → 0.95 → 0.82 → **0.66** |
+| **absgrad** | 29.32 / 0.885 / 0.116 | 29.25 / 0.884 / 0.116 | -0.07 | 2.52 GB | **1.47 GB** | 139.9 | 137.4 | 105.2 | 75.5 | 70.7 | 63.7 | 59.2 | **31.3** | 1.89× | 0.71 → 0.90 → 0.77 → **0.63** |
+| **antialiased** | 29.19 / 0.876 / 0.132 | 29.25 / 0.877 / 0.133 | +0.06 | 3.19 GB | **1.84 GB** | 146.5 | 144.6 | 108.9 | 74.1 | 74.2 | 65.9 | 59.9 | **30.8** | 1.94× | 0.82 → 1.00 → 0.79 → **0.75** |
+| **mcmc (1 mill)** | 29.45 / 0.882 / 0.131 | 29.49 / 0.882 / 0.130 | +0.04 | 1.14 GB | **0.60 GB** | 112.0 | 112.0 | 83.6 | 64.4 | 61.6 | 57.3 | 53.9 | **30.5** | 1.76× | 0.70 → 0.82 → 0.80 → **0.64** |
+| **mcmc (2 mill)** | 29.80 / 0.890 / 0.115 | 29.85 / 0.890 / 0.115 | +0.05 | 2.24 GB | **1.09 GB** | 156.1 | 156.4 | 134.7 | 97.4 | 95.3 | 88.3 | 85.0 | **48.5** | 1.75× | 1.02 → 1.15 → 1.06 → **0.90** |
+| **mcmc (3 mill)** | 29.97 / 0.894 / 0.109 | 29.96 / 0.894 / 0.109 | -0.01 | 3.55 GB | **1.57 GB** | 210.2 | 210.4 | 187.7 | 127.6 | 126.6 | 117.5 | 115.1 | **65.7** | 1.75× | 1.30 → 1.49 → 1.28 → **1.13** |
+| **absgrad & antialiased** | 29.31 / 0.884 / 0.116 | 29.31 / 0.885 / 0.116 | 0.00 | 2.59 GB | **1.52 GB** | 139.3 | 139.3 | 105.6 | 70.9 | 71.6 | 63.6 | 59.0 | **31.2** | 1.89× | 0.71 → 0.95 → 0.74 → **0.62** |
+| **mcmc & antialiased** | 29.49 / 0.882 / 0.133 | 29.48 / 0.882 / 0.133 | -0.01 | 1.18 GB | **0.60 GB** | 112.3 | 111.5 | 84.2 | 64.6 | 62.2 | 57.0 | 54.2 | **30.8** | 1.76× | 0.71 → 0.83 → 0.79 → **0.64** |
+| **2DGS (no reg.)** | 28.97 / 0.871 / 0.137 | 28.95 / 0.871 / 0.137 | -0.02 | 2.29 GB | **1.43 GB** | 184.5 | 162.3 | 131.4 | 106.5 | 98.2 | 83.6 | 63.3 | **34.8** | 1.82× | 0.89 → 0.91 → 0.71 → **0.57** |
+| **2DGS (normal + dist. reg.)** | 28.14 / 0.855 / 0.172 | 28.13 / 0.855 / 0.172 | -0.01 | 2.44 GB | **1.55 GB** | 191.8 | 169.7 | 151.0 | 130.1 | 110.8 | 86.9 | 78.6 | **42.3** | 1.86× | 1.02 → 1.01 → 0.81 → **0.68** |
 
-> † `v0.1.6` (`001de37`) enabled the persistent compilation cache starting empty, and `v0.1.1`–`v0.1.5` compiled every kernel in every run. ‡ The 3DGS rows of `v0.1.8` were measured with `v0.1.7`, whose 3DGS kernels are the same. `v0.1.8` and `v0.2.1` use the pre-warmed default compilation cache (`~/.cache/splatax/jax`). `v0.2.1` lowers the total pure training time of all 70 runs from `80.6 min` to **`44.1 min`** (**1.83×** faster than `v0.1.8`, **10.20×** faster than `gsplat 1.6.0`) and the peak memory of every configuration by 37% to 56%. Per-scene speedups over `gsplat 1.6.0` span **8.50×–16.41×** for default 3DGS, **10.23×–17.48×** for 2DGS (no reg.), and **9.45×–16.50×** for 2DGS (normal + dist. reg.). Per-configuration PSNR moves by `-0.12` to `+0.06 dB`. The SSIM is that of TorchMetrics, as in the tables above. The render time of `v0.2` is that of the public `render` with the stored parameters, which activates the scales and opacities in every frame. The script of `v0.1` had activated them beforehand. In `v0.2.2`, one kernel does the activations, the projection, and the spherical harmonics colors. Its times were measured with the same script on the same idle GPU: with the models of `v0.2.1` in this table for the default settings and 2DGS, and with models trained again with the same settings for the others, which had not been kept. Each view is rendered only once, so a single measurement varies: measured again at the same time, `v0.2.1` is within 1% of this table with 2DGS, and takes 1.03 ms with the default settings, 8% more than in the table.
+> † `v0.1.6` (`001de37`) enabled the persistent compilation cache starting empty, and `v0.1.1`–`v0.1.5` compiled every kernel in every run. ‡ The 3DGS rows of `v0.1.8` were measured with `v0.1.7`, whose 3DGS kernels are the same. `v0.1.8` and `v0.2.1` use the pre-warmed default compilation cache (`~/.cache/splatax/jax`). `v0.2.1` lowers the total pure training time of all 70 runs from `80.6 min` to **`44.1 min`** (**1.83×** faster than `v0.1.8`, **10.20×** faster than `gsplat 1.6.0`) and the peak memory of every configuration by 37% to 56%. Per-scene speedups over `gsplat 1.6.0` span **8.50×–16.41×** for default 3DGS, **10.23×–17.48×** for 2DGS (no reg.), and **9.45×–16.50×** for 2DGS (normal + dist. reg.). Per-configuration PSNR moves by `-0.12` to `+0.06 dB`. The SSIM is that of TorchMetrics, as in the tables above. The render time of `v0.2` is that of the public `render` with the stored parameters, which activates the scales and opacities in every frame. The script of `v0.1` had activated them beforehand. In `v0.2.2`, one kernel does the activations, the projection, and the spherical harmonics colors. `v0.2.3` learns whether the reserved memory was enough before the image is ready, and no longer waits for this flag and its copy. The times of both were measured with the same script on the same idle GPU: with the models of `v0.2.1` in this table for the default settings and 2DGS, and with models trained again with the same settings for the others, which had not been kept. Each view is rendered only once, so a single measurement varies: at the same time as `v0.2.3`, `v0.2.2` took 0.85 ms with the default settings (0.82 ms at its release), 0.71 ms with 2DGS (0.71 ms at its release), 0.81 ms with regularized 2DGS (0.81 ms at its release). The Room scene of `antialiased` took 1.36 ms while other programs raised the load of the CPU from 2 to 7; the other six scenes take 0.65 ms on average, and 0.81 ms with `v0.2.2`.
 
 ---
 

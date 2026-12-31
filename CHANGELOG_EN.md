@@ -15,6 +15,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Less work for the host while rendering**: with the Pallas backend, `render` and `splatax.inference.render` no longer wait for the image to read whether the reserved memory was enough. A kernel writes the number of (tile, Gaussian) pairs to the memory of the host as soon as they are counted. The functions return then, and the next view can start while the GPU still renders. The kernels are launched one by one instead of as a CUDA graph, so the first one starts earlier, and a call copies nothing to the GPU any more. Measured with Nsight Systems, the time that the host adds to a view in an evaluation goes from 0.42 to 0.17 ms on Garden (4.3M Gaussians), and from 0.43 to 0.19 ms on Counter with 2DGS (0.7M). The images stay the same. Use `jax.block_until_ready` to measure the time of a view.
 - **Compiling the training step and `render`**: XLA no longer tries several implementations of small operations on the GPU. The trials took up to 288 MiB of memory for a moment, more often with JAX 0.12.2. The speed of the kernels stays the same.
 
+### Documentation & Benchmarks
+- The render times of validation views on the evaluation page and in the READMEs are those of this version: 0.66 instead of 0.82 ms on average with the default 3DGS settings (`gsplat 1.6.0`: 6.52 ms), and 0.57–0.68 instead of 0.71–0.81 ms with 2DGS. The training times, the memory, and the quality are still those of the 70 runs of `v0.2.1`, whose training kernels are the same.
+
 ## [0.2.2] - 2026-12-30
 
 ### Performance

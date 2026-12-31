@@ -51,7 +51,7 @@ Everything else is the same as in `v0.2.0`. See [CHANGELOG_EN.md](https://github
 - **Much Faster Rendering Outside `jax.jit`**: `render` now runs a compiled function. A view of Counter (1.2M Gaussians) takes 3 ms instead of 28 ms, and 7 ms instead of 48 ms with its gradient.
 - **Corrected Results**: 2DGS no longer leaves out some of the surfels that are seen almost edge-on. The camera gradient of 2DGS no longer starts from whatever was in memory in trainings with `pose_opt`. The gradient of the 3DGUT depth image contains the depths of the Gaussians.
 
-The Mip-NeRF 360 tables below were measured with `v0.2.1`, which trains in the same way, their render times with `v0.2.2`, and the microbenchmarks with `v0.1.8`. See [CHANGELOG_EN.md](https://github.com/imgengineer/splatax/blob/main/CHANGELOG_EN.md) for all changes.
+The Mip-NeRF 360 tables below were measured with `v0.2.1`, which trains in the same way, their render times with `v0.2.3`, and the microbenchmarks with `v0.1.8`. See [CHANGELOG_EN.md](https://github.com/imgengineer/splatax/blob/main/CHANGELOG_EN.md) for all changes.
 
 ### v0.1.11
 
@@ -218,7 +218,7 @@ The Mip-NeRF 360 end-to-end results below were measured on the **same idle NVIDI
 
 ### Mip-NeRF 360 End-to-End Evaluation (7-Scene Mean, Same RTX 5090)
 
-The evaluation runs `splatax` with the standalone script [examples/benchmarks/eval_m360.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py) and `gsplat 1.6.0` with its own trainers, on all 7 standard Mip-NeRF 360 scenes (`bicycle`, `bonsai`, `counter`, `garden`, `kitchen`, `room`, `stump`; LPIPS with pretrained AlexNet; training and evaluation run in separate processes), with 70 runs per library and **140 runs** in total. Over all 70 30k-step runs (including native NaN-fixed `gsplat` `2dgs_reg`), total pure training time is **`0.73 h` (`44.1 min`), compared with `7.49 h` (`449.3 min`) for `gsplat 1.6.0` (10.20× overall speedup)** (`0.65 h` vs. `6.52 h`, **10.00×** across the 63-run subset). For default 3DGS at 30k steps, training finishes in **`0m32s` (`31.7 s`, 12.60×)** with **61.7% less** peak GPU memory than `gsplat 1.6.0` and **80.3% less** than Inria 3DGS, while 2DGS takes **`0m35s` (12.83×)** unregularized and **`0m42s` (11.81×)** regularized. The render times of validation views (Eval) below are those of `v0.2.2`, whose training programs are the same as those of `v0.2.1`. Per-scene results for all 10 configurations, the progression from `v0.1.1` to `v0.2.2`, and 7-scene fused inference benchmarks with `v0.1.7` (**`2,000–2,168 FPS`**, up to **`2,925 FPS`**) are given in **[docs/eval_en.md](https://github.com/imgengineer/splatax/blob/main/docs/eval_en.md)**.
+The evaluation runs `splatax` with the standalone script [examples/benchmarks/eval_m360.py](https://github.com/imgengineer/splatax/blob/main/examples/benchmarks/eval_m360.py) and `gsplat 1.6.0` with its own trainers, on all 7 standard Mip-NeRF 360 scenes (`bicycle`, `bonsai`, `counter`, `garden`, `kitchen`, `room`, `stump`; LPIPS with pretrained AlexNet; training and evaluation run in separate processes), with 70 runs per library and **140 runs** in total. Over all 70 30k-step runs (including native NaN-fixed `gsplat` `2dgs_reg`), total pure training time is **`0.73 h` (`44.1 min`), compared with `7.49 h` (`449.3 min`) for `gsplat 1.6.0` (10.20× overall speedup)** (`0.65 h` vs. `6.52 h`, **10.00×** across the 63-run subset). For default 3DGS at 30k steps, training finishes in **`0m32s` (`31.7 s`, 12.60×)** with **61.7% less** peak GPU memory than `gsplat 1.6.0` and **80.3% less** than Inria 3DGS, while 2DGS takes **`0m35s` (12.83×)** unregularized and **`0m42s` (11.81×)** regularized. The render times of validation views (Eval) below are those of `v0.2.3`, whose training kernels are the same as those of `v0.2.1` and take the same time within 0.3% with JAX 0.12.2. Per-scene results for all 10 configurations, the progression from `v0.1.1` to `v0.2.3`, and 7-scene fused inference benchmarks with `v0.1.7` (**`2,000–2,168 FPS`**, up to **`2,925 FPS`**) are given in **[docs/eval_en.md](https://github.com/imgengineer/splatax/blob/main/docs/eval_en.md)**.
 
 #### 3DGS Default (7k & 30k)
 
@@ -226,10 +226,10 @@ The evaluation runs `splatax` with the standalone script [examples/benchmarks/ev
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `inria-7k` *(TITAN RTX, hist. JPG)* | 27.23 | 0.829 | 0.204 | 7.73 | 6m06s | 2.37 | — |
 | `gsplat 1.6.0-7k` *(RTX 5090, PNG)* | **27.48** | **0.841** | **0.186** | 3.54 | 1m12s *(72.4 s)* | 2.34 | — |
-| **`splatax v0.2.1-7k`** *(RTX 5090, PNG)* | 27.20 | 0.837 | 0.194 | **1.39** *(-60.8%)* | **0m07s *(10.79×)*** | 2.07 | **0.76** |
+| **`splatax v0.2.1-7k`** *(RTX 5090, PNG)* | 27.20 | 0.837 | 0.194 | **1.39** *(-60.8%)* | **0m07s *(10.79×)*** | 2.07 | **0.61** |
 | `inria-30k` *(TITAN RTX, hist. JPG)* | 28.95 | 0.870 | 0.138 | 8.95 | 37m13s | 3.19 | — |
 | `gsplat 1.6.0-30k` *(RTX 5090, PNG)* | **29.25** | **0.879** | **0.124** | 4.61 | 6m39s *(399.3 s)* | 3.08 | 6.52 |
-| **`splatax v0.2.1-30k`** *(RTX 5090, PNG)* | 29.09 | 0.877 | 0.130 | **1.77** *(-61.7%)* | **0m32s *(12.60×)*** | 2.80 | **0.82** *(7.96×)* |
+| **`splatax v0.2.1-30k`** *(RTX 5090, PNG)* | 29.09 | 0.877 | 0.130 | **1.77** *(-61.7%)* | **0m32s *(12.60×)*** | 2.80 | **0.66** *(9.81×)* |
 
 #### Feature Ablation (30k, Same RTX 5090, vs. `gsplat 1.6.0`)
 
@@ -250,10 +250,10 @@ The evaluation runs `splatax` with the standalone script [examples/benchmarks/ev
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | No Regularization | `inria-30k` *(RTX 4090, hist. JPG)* | 28.73 | 0.860 | 0.148 | 3.73 | 22m16s | — |
 | No Regularization | `gsplat 1.6.0-30k` *(RTX 5090, PNG)* | **29.04** | 0.871 | **0.133** | 3.44 | 7m26s *(446.2 s)* | — |
-| **No Regularization** | **`splatax v0.2.1-30k`** *(RTX 5090, PNG)* | 28.95 | 0.871 | 0.137 | **1.43** *(-58.5%)* | **0m35s *(12.83×)*** | **0.71** |
+| **No Regularization** | **`splatax v0.2.1-30k`** *(RTX 5090, PNG)* | 28.95 | 0.871 | 0.137 | **1.43** *(-58.5%)* | **0m35s *(12.83×)*** | **0.57** |
 | Normal + Distortion Reg | `inria-30k` *(RTX 4090, hist. JPG)* | 28.05 | 0.848 | 0.186 | 3.76 | 22m06s | — |
 | Normal + Distortion Reg | `gsplat 1.6.0-30k` *(RTX 5090, PNG)*\* | 28.03\* | 0.853\* | 0.174\* | 3.49\* | 8m19s *(499.4 s)*\* | — |
-| **Normal + Distortion Reg** | **`splatax v0.2.1-30k`** *(RTX 5090, PNG)* | **28.13** | **0.855** | **0.172** | **1.55** *(-55.6%)* | **0m42s *(11.81×)*** | **0.81** |
+| **Normal + Distortion Reg** | **`splatax v0.2.1-30k`** *(RTX 5090, PNG)* | **28.13** | **0.855** | **0.172** | **1.55** *(-55.6%)* | **0m42s *(11.81×)*** | **0.68** |
 
 > \* As released, `gsplat 1.6.0` with `--normal_loss --dist_loss` diverges on all 7 scenes (`5.70–11.41 dB`) because the backward pass of its fused C++ depth-to-normal operator returns NaN for zero-length normals. The row shows a native rebuild with a 1-line C++ NaN fix in `gsplat/cuda/csrc/Rendering.cpp` (`sqrt(sum.clamp_min(1e-24))`, preserving identical forward values with zero extra passes), so the training times are directly comparable (see the [Mip-NeRF 360 evaluation](https://github.com/imgengineer/splatax/blob/main/docs/eval_en.md)).
 
