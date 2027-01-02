@@ -13,7 +13,9 @@ from ..constants import ALPHA_THRESHOLD, FILTER_INV_SQUARE_2DGS, MAX_ALPHA, MIN_
 from . import half2
 from ._common import (
     _NEG_LOG2E,
+    _bfind_u32,
     _cp_async_16,
+    _ex2_approx_ftz,
     _f32_as_i32,
     _flush_4w_field,
     _ld_shared_v4_f32,
@@ -23,7 +25,8 @@ from ._common import (
 )
 from ._rasterize_2dgs_fwd import (
     _BWD_SPLIT_STRIDE_2DGS,
-    _2dgs_reaches_rect_vals,
+    _2dgs_reaches_rect_with_s2,
+    _2dgs_s2_hi,
     _compute_cofactors_to_smem_v4,
 )
 
@@ -320,7 +323,7 @@ def _backward_2dgs_fused_kernel(
         block_max = cute.max(cute.max(s_wmax[0], s_wmax[1]), cute.max(s_wmax[2], s_wmax[3]))
 
         gc_local = cute.make_rmem_tensor(cdim, cutlass.Float32)
-        gm = cute.make_rmem_tensor(9, cutlass.Float32)
+        gm = cute.make_rmem_tensor(9 if absgrad else 1, cutlass.Float32)
 
         chunk_end = block_max + 1
         if chunk_end > s_bmeta_i[1]:
@@ -391,87 +394,84 @@ def _backward_2dgs_fused_kernel(
                 w_max_c = s_bmeta_i[12 + warp]
                 if chunk_start <= w_max_c:
                     step_l = chunk_start + lane
-                    hit_t = False
-                    hit_b = False
-                    t_max_c = s_bmeta_i[4 + warp]
-                    b_max_c = s_bmeta_i[8 + warp]
-                    if lane < chunk_len and step_l <= w_max_c:
-                        if s_gid[cur_off + lane] >= 0:
-                            if cutlass.const_expr(cull):
-                                sj = (cur_off + lane) * aos_stride
-                                cj = lane * cof_stride
-                                jc00, jc01, jc02, jc10 = _ld_shared_v4_f32(s_cof.iterator + cj)
-                                jc11, jc12, jc20, jc21 = _ld_shared_v4_f32(s_cof.iterator + cj + 4)
-                                jc22 = s_cof[cj + 8]
-                                _, jmx, jmy, jop = _ld_shared_v4_f32(s_aos.iterator + sj + 8)
-                                rcx = s_bmeta_f[warp]
-                                rcy = s_bmeta_f[4 + warp]
-                                hit_t = step_l <= t_max_c and _2dgs_reaches_rect_vals(
-                                    jc00,
-                                    jc01,
-                                    jc02,
-                                    jc10,
-                                    jc11,
-                                    jc12,
-                                    jc20,
-                                    jc21,
-                                    jc22,
-                                    jmx,
-                                    jmy,
-                                    jop,
-                                    rcx,
-                                    rcy - cute.Float32(2.0),
-                                    3.5,
-                                    1.5,
-                                )
-                                hit_b = step_l <= b_max_c and _2dgs_reaches_rect_vals(
-                                    jc00,
-                                    jc01,
-                                    jc02,
-                                    jc10,
-                                    jc11,
-                                    jc12,
-                                    jc20,
-                                    jc21,
-                                    jc22,
-                                    jmx,
-                                    jmy,
-                                    jop,
-                                    rcx,
-                                    rcy + cute.Float32(2.0),
-                                    3.5,
-                                    1.5,
-                                )
-                            else:
-                                hit_t = step_l <= t_max_c
-                                hit_b = step_l <= b_max_c
-                    live_t = cutlass.Uint32(cute.arch.vote_ballot_sync(hit_t))
-                    live_b = cutlass.Uint32(cute.arch.vote_ballot_sync(hit_b))
+                    live_t = cutlass.Uint32(0)
+                    live_b = cutlass.Uint32(0)
+                    h_i = cutlass.Int32(0)
+                    while h_i < cutlass.Int32(2):
+                        h_max_c = s_bmeta_i[4 + warp] if h_i == 0 else s_bmeta_i[8 + warp]
+                        hit_h = False
+                        if lane < chunk_len and step_l <= h_max_c:
+                            if s_gid[cur_off + lane] >= 0:
+                                if cutlass.const_expr(cull):
+                                    sj = (cur_off + lane) * aos_stride
+                                    cj = lane * cof_stride
+                                    jc00, jc01, jc02, jc10 = _ld_shared_v4_f32(s_cof.iterator + cj)
+                                    jc11, jc12, jc20, jc21 = _ld_shared_v4_f32(
+                                        s_cof.iterator + cj + 4
+                                    )
+                                    jc22 = s_cof[cj + 8]
+                                    _, jmx, jmy, jop = _ld_shared_v4_f32(s_aos.iterator + sj + 8)
+                                    rcx = s_bmeta_f[warp]
+                                    rcy = s_bmeta_f[4 + warp] + (
+                                        cute.Float32(-2.0) if h_i == 0 else cute.Float32(2.0)
+                                    )
+                                    hit_h = _2dgs_reaches_rect_with_s2(
+                                        jc00,
+                                        jc01,
+                                        jc02,
+                                        jc10,
+                                        jc11,
+                                        jc12,
+                                        jc20,
+                                        jc21,
+                                        jc22,
+                                        jmx,
+                                        jmy,
+                                        _2dgs_s2_hi(jop),
+                                        rcx,
+                                        rcy,
+                                        3.5,
+                                        1.5,
+                                    )
+                                else:
+                                    hit_h = True
+                        m_h = cutlass.Uint32(cute.arch.vote_ballot_sync(hit_h))
+                        if h_i == 0:
+                            live_t = m_h
+                        else:
+                            live_b = m_h
+                        h_i += 1
                     mine = cutlass.select_(lane >= 16, live_b, live_t)
                     live = live_t | live_b
                     while live != cutlass.Uint32(0):
-                        k = cutlass.Int32(31) - cutlass.Int32(cute.arch.clz(live))
+                        k = _bfind_u32(live)
                         bit_k = cutlass.Uint32(1) << cutlass.Uint32(k)
                         live = live ^ bit_k
                         step = chunk_start + k
-                        for c in cutlass.range_constexpr(cdim):
-                            gc_local[c] = cute.Float32(0.0)
-                        for m_i in cutlass.range_constexpr(9):
-                            gm[m_i] = cute.Float32(0.0)
+                        if cutlass.const_expr(absgrad):
+                            for m_i in cutlass.range_constexpr(9):
+                                gm[m_i] = cute.Float32(0.0)
+                        fac0 = cute.Float32(0.0)
+                        fac1 = cute.Float32(0.0)
+                        g_dep_ex = cute.Float32(0.0)
+                        sz0 = cute.Float32(0.0)
+                        sz1 = cute.Float32(0.0)
+                        sz2 = cute.Float32(0.0)
+                        v1x = cute.Float32(0.0)
+                        v1y = cute.Float32(0.0)
+                        v1z = cute.Float32(0.0)
+                        any_3d = False
                         g_mx = cute.Float32(0.0)
                         g_my = cute.Float32(0.0)
                         g_dx = cute.Float32(0.0)
                         g_dy = cute.Float32(0.0)
                         g_op = cute.Float32(0.0)
-                        gn0 = cute.Float32(0.0)
-                        gn1 = cute.Float32(0.0)
-                        gn2 = cute.Float32(0.0)
                         any_p = False
+                        sb = (cur_off + k) * aos_stride
 
                         if (mine & bit_k) != cutlass.Uint32(0) and (
                             step <= last_a[0] or step <= last_a[1]
                         ):
-                            sb = (cur_off + k) * aos_stride
                             cb = k * cof_stride
                             c00, c01, c02, c10 = _ld_shared_v4_f32(s_cof.iterator + cb)
                             c11, c12, c20, c21 = _ld_shared_v4_f32(s_cof.iterator + cb + 4)
@@ -505,9 +505,11 @@ def _backward_2dgs_fused_kernel(
                                             dx2 + dy * dy
                                         )
                                         use_3d = gw_3d <= gw_2d
-                                        sigma = cute.Float32(0.5) * (gw_3d if use_3d else gw_2d)
-                                        if sigma >= cute.Float32(0.0):
-                                            vis = cute.exp2(cute.Float32(_NEG_LOG2E) * sigma)
+                                        min_gw = gw_3d if use_3d else gw_2d
+                                        if min_gw >= cute.Float32(0.0):
+                                            vis = _ex2_approx_ftz(
+                                                cute.Float32(0.5 * _NEG_LOG2E) * min_gw
+                                            )
                                             raw_a = op * vis
                                             alpha = cute.arch.fmin(cute.Float32(MAX_ALPHA), raw_a)
                                             if alpha >= cute.Float32(ALPHA_THRESHOLD):
@@ -521,6 +523,10 @@ def _backward_2dgs_fused_kernel(
                                                 T_b = T_a[p] * ra
                                                 T_a[p] = T_b
                                                 fac = alpha * T_b
+                                                if cutlass.const_expr(p == 0):
+                                                    fac0 = fac
+                                                else:
+                                                    fac1 = fac
                                                 va_term = (
                                                     s_tfva[p * 128 + tid] * ra
                                                     if cutlass.const_expr(need_tf_vabg)
@@ -530,24 +536,36 @@ def _backward_2dgs_fused_kernel(
                                                     s_aos.iterator + sb + 12
                                                 )
                                                 dot_c = cc0 * vr[p, 0]
-                                                gc_local[0] = gc_local[0] + fac * vr[p, 0]
                                                 z_g = cc0
-                                                for c in cutlass.range_constexpr(1, cdim):
-                                                    cc = s_aos[sb + 15 + c]
-                                                    vc = vr[p, c]
-                                                    gc_local[c] = gc_local[c] + fac * vc
-                                                    dot_c = dot_c + cc * vc
-                                                    if cutlass.const_expr(c == cdim - 1):
-                                                        z_g = cc
+                                                if cutlass.const_expr(
+                                                    cdim >= 2 and aos_stride == 20
+                                                ):
+                                                    cc1, cc2, cc3, _ = _ld_shared_v4_f32(
+                                                        s_aos.iterator + sb + 16
+                                                    )
+                                                    dot_c = dot_c + cc1 * vr[p, 1]
+                                                    if cutlass.const_expr(cdim == 2):
+                                                        z_g = cc1
+                                                    if cutlass.const_expr(cdim >= 3):
+                                                        dot_c = dot_c + cc2 * vr[p, 2]
+                                                        if cutlass.const_expr(cdim == 3):
+                                                            z_g = cc2
+                                                    if cutlass.const_expr(cdim >= 4):
+                                                        dot_c = dot_c + cc3 * vr[p, 3]
+                                                        if cutlass.const_expr(cdim == 4):
+                                                            z_g = cc3
+                                                else:
+                                                    for c in cutlass.range_constexpr(1, cdim):
+                                                        cc = s_aos[sb + 15 + c]
+                                                        dot_c = dot_c + cc * vr[p, c]
+                                                        if cutlass.const_expr(c == cdim - 1):
+                                                            z_g = cc
                                                 if cutlass.const_expr(has_normal_grad):
-                                                    vn0 = vn0_a[p]
-                                                    vn1 = vn1_a[p]
-                                                    vn2 = vn2_a[p]
-                                                    gn0 = gn0 + fac * vn0
-                                                    gn1 = gn1 + fac * vn1
-                                                    gn2 = gn2 + fac * vn2
                                                     dot_c = (
-                                                        dot_c + nor0 * vn0 + nor1 * vn1 + nor2 * vn2
+                                                        dot_c
+                                                        + nor0 * vn0_a[p]
+                                                        + nor1 * vn1_a[p]
+                                                        + nor2 * vn2_a[p]
                                                     )
                                                 va_term = va_term + (dot_c * T_b - bs_a[p] * ra)
                                                 bs_a[p] = bs_a[p] + dot_c * fac
@@ -567,9 +585,7 @@ def _backward_2dgs_fused_kernel(
                                                     va_term = va_term + vd_a[p] * (
                                                         T_b * dD_dw - ra * bd_a[p]
                                                     )
-                                                    gc_local[cdim - 1] = (
-                                                        gc_local[cdim - 1] + vd_a[p] * dD_dz
-                                                    )
+                                                    g_dep_ex = g_dep_ex + vd_a[p] * dD_dz
                                                     sw_a[p] = sw_a[p] + fac
                                                     swz_a[p] = swz_a[p] + fac * z_g
                                                     bd_a[p] = bd_a[p] + fac * dD_dw
@@ -578,42 +594,57 @@ def _backward_2dgs_fused_kernel(
                                                     g_op = g_op + vis * va_term
                                                     v_sigma = -raw_a * va_term
                                                     if use_3d:
-                                                        m00, m01, m02, m10 = _ld_shared_v4_f32(
-                                                            s_aos.iterator + sb
-                                                        )
-                                                        m11, m12, m20, m21 = _ld_shared_v4_f32(
-                                                            s_aos.iterator + sb + 4
-                                                        )
-                                                        m22 = s_aos[sb + 8]
-                                                        hu0 = px_f * m20 - m00
-                                                        hu1 = px_f * m21 - m01
-                                                        hu2 = px_f * m22 - m02
-                                                        hv0 = py_f * m20 - m10
-                                                        hv1 = py_f * m21 - m11
-                                                        hv2 = py_f * m22 - m12
                                                         v_u = v_sigma * u
                                                         v_v = v_sigma * v
                                                         v_zx = v_u * inv_zz
                                                         v_zy = v_v * inv_zz
                                                         v_zz = -(v_u * u + v_v * v) * inv_zz
-                                                        v_hu0 = hv1 * v_zz - hv2 * v_zy
-                                                        v_hu1 = hv2 * v_zx - hv0 * v_zz
-                                                        v_hu2 = hv0 * v_zy - hv1 * v_zx
-                                                        v_hv0 = v_zy * hu2 - v_zz * hu1
-                                                        v_hv1 = v_zz * hu0 - v_zx * hu2
-                                                        v_hv2 = v_zx * hu1 - v_zy * hu0
-                                                        gm[0] = gm[0] - v_hu0
-                                                        gm[1] = gm[1] - v_hu1
-                                                        gm[2] = gm[2] - v_hu2
-                                                        gm[3] = gm[3] - v_hv0
-                                                        gm[4] = gm[4] - v_hv1
-                                                        gm[5] = gm[5] - v_hv2
-                                                        gm[6] = gm[6] + px_f * v_hu0 + py_f * v_hv0
-                                                        gm[7] = gm[7] + px_f * v_hu1 + py_f * v_hv1
-                                                        gm[8] = gm[8] + px_f * v_hu2 + py_f * v_hv2
                                                         if cutlass.const_expr(absgrad):
+                                                            m00, m01, m02, m10 = _ld_shared_v4_f32(
+                                                                s_aos.iterator + sb
+                                                            )
+                                                            m11, m12, m20, m21 = _ld_shared_v4_f32(
+                                                                s_aos.iterator + sb + 4
+                                                            )
+                                                            m22 = s_aos[sb + 8]
+                                                            hu0 = px_f * m20 - m00
+                                                            hu1 = px_f * m21 - m01
+                                                            hu2 = px_f * m22 - m02
+                                                            hv0 = py_f * m20 - m10
+                                                            hv1 = py_f * m21 - m11
+                                                            hv2 = py_f * m22 - m12
+                                                            v_hu0 = hv1 * v_zz - hv2 * v_zy
+                                                            v_hu1 = hv2 * v_zx - hv0 * v_zz
+                                                            v_hu2 = hv0 * v_zy - hv1 * v_zx
+                                                            v_hv0 = v_zy * hu2 - v_zz * hu1
+                                                            v_hv1 = v_zz * hu0 - v_zx * hu2
+                                                            v_hv2 = v_zx * hu1 - v_zy * hu0
+                                                            gm[0] = gm[0] - v_hu0
+                                                            gm[1] = gm[1] - v_hu1
+                                                            gm[2] = gm[2] - v_hu2
+                                                            gm[3] = gm[3] - v_hv0
+                                                            gm[4] = gm[4] - v_hv1
+                                                            gm[5] = gm[5] - v_hv2
+                                                            gm[6] = (
+                                                                gm[6] + px_f * v_hu0 + py_f * v_hv0
+                                                            )
+                                                            gm[7] = (
+                                                                gm[7] + px_f * v_hu1 + py_f * v_hv1
+                                                            )
+                                                            gm[8] = (
+                                                                gm[8] + px_f * v_hu2 + py_f * v_hv2
+                                                            )
                                                             g_dx = g_dx + cute.abs(v_hu2 * m22)
                                                             g_dy = g_dy + cute.abs(v_hv2 * m22)
+                                                        else:
+                                                            any_3d = True
+                                                            sz0 = sz0 + v_zx
+                                                            sz1 = sz1 + v_zy
+                                                            sz2 = sz2 + v_zz
+                                                            if cutlass.const_expr(p == 1):
+                                                                v1x = v_zx
+                                                                v1y = v_zy
+                                                                v1z = v_zz
                                                     else:
                                                         pmx = (
                                                             v_sigma
@@ -630,19 +661,69 @@ def _backward_2dgs_fused_kernel(
 
                         if cute.arch.vote_any_sync(any_p):
                             warp_hit_mask = warp_hit_mask | bit_k
+                            for c in cutlass.range_constexpr(cdim):
+                                gc_local[c] = fac0 * vr[0, c] + fac1 * vr[1, c]
+                            if cutlass.const_expr(distloss):
+                                gc_local[cdim - 1] = gc_local[cdim - 1] + g_dep_ex
+                            gn0 = cute.Float32(0.0)
+                            gn1 = cute.Float32(0.0)
+                            gn2 = cute.Float32(0.0)
+                            if cutlass.const_expr(has_normal_grad):
+                                gn0 = fac0 * vn0_a[0] + fac1 * vn0_a[1]
+                                gn1 = fac0 * vn1_a[0] + fac1 * vn1_a[1]
+                                gn2 = fac0 * vn2_a[0] + fac1 * vn2_a[1]
+                            if cutlass.const_expr(absgrad):
+                                gm0, gm1, gm2 = gm[0], gm[1], gm[2]
+                                gm3, gm4, gm5 = gm[3], gm[4], gm[5]
+                                gm6, gm7, gm8 = gm[6], gm[7], gm[8]
+                            else:
+                                gm0 = cute.Float32(0.0)
+                                gm1 = cute.Float32(0.0)
+                                gm2 = cute.Float32(0.0)
+                                gm3 = cute.Float32(0.0)
+                                gm4 = cute.Float32(0.0)
+                                gm5 = cute.Float32(0.0)
+                                gm6 = cute.Float32(0.0)
+                                gm7 = cute.Float32(0.0)
+                                gm8 = cute.Float32(0.0)
+                                if any_3d:
+                                    m00, m01, m02, m10 = _ld_shared_v4_f32(s_aos.iterator + sb)
+                                    m11, m12, m20, m21 = _ld_shared_v4_f32(s_aos.iterator + sb + 4)
+                                    m22 = s_aos[sb + 8]
+                                    hu0 = px_f * m20 - m00
+                                    hu1 = px_f * m21 - m01
+                                    hu2 = px_f * m22 - m02
+                                    sy0 = py0_f * sz0 + v1x
+                                    sy1 = py0_f * sz1 + v1y
+                                    sy2 = py0_f * sz2 + v1z
+                                    vhu0 = (m21 * sy2 - m22 * sy1) - (m11 * sz2 - m12 * sz1)
+                                    vhu1 = (m22 * sy0 - m20 * sy2) - (m12 * sz0 - m10 * sz2)
+                                    vhu2 = (m20 * sy1 - m21 * sy0) - (m10 * sz1 - m11 * sz0)
+                                    vhv0 = sz1 * hu2 - sz2 * hu1
+                                    vhv1 = sz2 * hu0 - sz0 * hu2
+                                    vhv2 = sz0 * hu1 - sz1 * hu0
+                                    gm0 = -vhu0
+                                    gm1 = -vhu1
+                                    gm2 = -vhu2
+                                    gm3 = -vhv0
+                                    gm4 = -vhv1
+                                    gm5 = -vhv2
+                                    gm6 = px_f * vhu0 + (sy1 * hu2 - sy2 * hu1)
+                                    gm7 = px_f * vhu1 + (sy2 * hu0 - sy0 * hu2)
+                                    gm8 = px_f * vhu2 + (sy0 * hu1 - sy1 * hu0)
                             all_vals = [
                                 g_mx,
                                 g_my,
                                 g_op,
-                                gm[0],
-                                gm[1],
-                                gm[2],
-                                gm[3],
-                                gm[4],
-                                gm[5],
-                                gm[6],
-                                gm[7],
-                                gm[8],
+                                gm0,
+                                gm1,
+                                gm2,
+                                gm3,
+                                gm4,
+                                gm5,
+                                gm6,
+                                gm7,
+                                gm8,
                             ]
                             for c in cutlass.range_constexpr(cdim):
                                 all_vals.append(gc_local[c])

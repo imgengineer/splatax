@@ -21,9 +21,12 @@ from ..constants import (
 )
 from ._common import (
     _NEG_LOG2E,
+    _bfind_u32,
     _cp_async_16,
+    _ex2_approx_ftz,
     _i32_as_f32,
     _ld_shared_v4_f32,
+    _sqrt_approx,
     _st_global_v4_f32,
     _st_shared_v4_f32,
     _syncthreads_or,
@@ -87,7 +90,15 @@ def _2dgs_edge_misses(px_e, py_e, pp, qx_e, qy_e, qq, thr2):
 
 
 @cute.jit
-def _2dgs_reaches_rect_vals(
+def _2dgs_s2_hi(op):
+    """Conservative squared-radius threshold ``2 ln(op / ALPHA_THRESHOLD)`` with float32 slack."""
+    return cute.Float32(2.0 * math.log(2.0)) * cute.log2(
+        op * cute.Float32(1.0 / ALPHA_THRESHOLD)
+    ) * cute.Float32(1.0 + _CULL2D_S2_REL) + cute.Float32(_CULL2D_S2_ABS)
+
+
+@cute.jit
+def _2dgs_reaches_rect_with_s2(
     c00,
     c01,
     c02,
@@ -99,17 +110,13 @@ def _2dgs_reaches_rect_vals(
     c22,
     mx,
     my,
-    op,
+    s2_hi,
     cx,
     cy,
     hx: cutlass.Constexpr,
     hy: cutlass.Constexpr,
 ):
-    """False only if the surfel cannot reach ``ALPHA_THRESHOLD`` inside ``(cx +- hx, cy +- hy)``.
-
-    Combines the affine box test with 4-edge projective quad refinement (exact port of
-    ``_mlir_2dgs_reaches_rect``). NaN or infinite inputs never cull.
-    """
+    """False only if the surfel cannot reach ``ALPHA_THRESHOLD`` inside ``(cx +- hx, cy +- hy)``."""
     dx_c = mx - cx
     dy_c = my - cy
     zxc, zx_a, rx, sx_sz, hxx = _2dgs_plane_bound(c00, c10, c20, dx_c, dy_c, hx, hy)
@@ -118,9 +125,6 @@ def _2dgs_reaches_rect_vals(
     lb_x = _clamp0(zx_a - rx)
     lb_y = _clamp0(zy_a - ry)
     ub_z = zz_a + rz
-    s2_hi = cute.Float32(2.0 * math.log(2.0)) * cute.log2(
-        op * cute.Float32(1.0 / ALPHA_THRESHOLD)
-    ) * cute.Float32(1.0 + _CULL2D_S2_REL) + cute.Float32(_CULL2D_S2_ABS)
     miss_3d = lb_x * lb_x + lb_y * lb_y > s2_hi * (ub_z * ub_z)
     adx = cute.abs(dx_c)
     ady = cute.abs(dy_c)
@@ -145,7 +149,7 @@ def _2dgs_reaches_rect_vals(
         hyy = c21 * cute.Float32(hy)
         hzy = c22 * cute.Float32(hy)
         inv_lb_z = cute.arch.rcp_approx(lb_z)
-        r_hi = cute.sqrt(_clamp0(s2_hi))
+        r_hi = _sqrt_approx(_clamp0(s2_hi))
         e_z = cute.Float32(_CULL2D_Z_REL) * (sz_sz * inv_lb_z)
         e_xy = cute.Float32(3.0 * _CULL2D_Z_REL) * (sxy_sz * inv_lb_z)
         r_tot = r_hi * (cute.Float32(6.0) * e_z + cute.Float32(1.0 + 1e-4)) + e_xy
@@ -180,6 +184,35 @@ def _2dgs_reaches_rect_vals(
         )
         hit = not all_miss
     return hit
+
+
+@cute.jit
+def _2dgs_reaches_rect_vals(
+    c00,
+    c01,
+    c02,
+    c10,
+    c11,
+    c12,
+    c20,
+    c21,
+    c22,
+    mx,
+    my,
+    op,
+    cx,
+    cy,
+    hx: cutlass.Constexpr,
+    hy: cutlass.Constexpr,
+):
+    """False only if the surfel cannot reach ``ALPHA_THRESHOLD`` inside ``(cx +- hx, cy +- hy)``.
+
+    Combines the affine box test with 4-edge projective quad refinement (exact port of
+    ``_mlir_2dgs_reaches_rect``). NaN or infinite inputs never cull.
+    """
+    return _2dgs_reaches_rect_with_s2(
+        c00, c01, c02, c10, c11, c12, c20, c21, c22, mx, my, _2dgs_s2_hi(op), cx, cy, hx, hy
+    )
 
 
 @cute.jit
@@ -580,12 +613,13 @@ def _forward_2dgs_fused_256_kernel(
         half = warp >> 2
         sub_w = warp & 3
         slot_l = half * 32 + lane
+        slot_s = half * 32 + (lane ^ 31)
         if slot_l < batch_len:
             g0 = flatten_ids[start + slot_l]
             if sub_w == 0:
-                s_gid[slot_l] = g0
+                s_gid[slot_s] = g0
             if g0 >= 0:
-                sm0 = slot_l * aos_stride
+                sm0 = slot_s * aos_stride
                 gm0 = g0 * aos_stride
                 _cp_async_16(
                     s_aos.iterator + sm0 + sub_w * 4,
@@ -602,8 +636,9 @@ def _forward_2dgs_fused_256_kernel(
         cute.arch.sync_threads()
         if cutlass.const_expr(save_bwd_state):
             if tid < batch_len:
-                if s_gid[tid] >= 0:
-                    _aos_m_to_cofactors_inplace_v4(s_aos, tid * aos_stride)
+                slot_c = tid ^ 31
+                if s_gid[slot_c] >= 0:
+                    _aos_m_to_cofactors_inplace_v4(s_aos, slot_c * aos_stride)
             cute.arch.sync_threads()
 
         block_active = True
@@ -621,9 +656,9 @@ def _forward_2dgs_fused_256_kernel(
                 if slot_l < next_len:
                     g_n = flatten_ids[s_meta_i[3] + next_rel + slot_l]
                     if sub_w == 0:
-                        s_gid[nxt_off + slot_l] = g_n
+                        s_gid[nxt_off + slot_s] = g_n
                     if g_n >= 0:
-                        sm_n = (nxt_off + slot_l) * aos_stride
+                        sm_n = (nxt_off + slot_s) * aos_stride
                         gm_n = g_n * aos_stride
                         _cp_async_16(
                             s_aos.iterator + sm_n + sub_w * 4,
@@ -641,14 +676,15 @@ def _forward_2dgs_fused_256_kernel(
             for h_idx in cutlass.range_constexpr(2):
                 h_off: cutlass.Constexpr = h_idx * 32
                 if cute.arch.vote_any_sync(not done):
-                    k_l = h_off + lane
+                    # Slot (h_off + lane) stores surfel (h_off + (lane ^ 31)) so MSB = earliest.
+                    k_orig = h_off + (lane ^ 31)
                     hit_l = False
                     neg = False
-                    if k_l < batch_len:
-                        if s_gid[cur_off + k_l] < 0:
+                    if k_orig < batch_len:
+                        if s_gid[cur_off + h_off + lane] < 0:
                             neg = True
                         elif cutlass.const_expr(cull):
-                            sj = (cur_off + k_l) * aos_stride
+                            sj = (cur_off + h_off + lane) * aos_stride
                             jc00, jc01, jc02, jc10 = _ld_shared_v4_f32(s_aos.iterator + sj)
                             jc11, jc12, jc20, jc21 = _ld_shared_v4_f32(s_aos.iterator + sj + 4)
                             jc22, jmx, jmy, jop = _ld_shared_v4_f32(s_aos.iterator + sj + 8)
@@ -675,13 +711,11 @@ def _forward_2dgs_fused_256_kernel(
                     neg_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(neg))
                     live = cutlass.Uint32(cute.arch.vote_ballot_sync(hit_l))
                     if neg_mask != cutlass.Uint32(0):
-                        n_before = cutlass.Int32(cute.arch.clz(cute.arch.brev(neg_mask)))
-                        live = live & (
-                            (cutlass.Uint32(1) << cutlass.Uint32(n_before)) - cutlass.Uint32(1)
-                        )
+                        first_neg = _bfind_u32(neg_mask)
+                        live = live & (cutlass.Uint32(0xFFFFFFFE) << cutlass.Uint32(first_neg))
                     while live != cutlass.Uint32(0) and not done:
-                        k_bit = cutlass.Int32(cute.arch.clz(cute.arch.brev(live)))
-                        live = live & (live - cutlass.Uint32(1))
+                        k_bit = _bfind_u32(live)
+                        live = live ^ (cutlass.Uint32(1) << cutlass.Uint32(k_bit))
                         k = h_off + k_bit
                         sb = (cur_off + k) * aos_stride
                         c00, c01, c02, c10 = _ld_shared_v4_f32(s_aos.iterator + sb)
@@ -698,11 +732,11 @@ def _forward_2dgs_fused_256_kernel(
                             v = zy * inv_zz
                             gw_3d = u * u + v * v
                             gw_2d = cute.Float32(FILTER_INV_SQUARE_2DGS) * (dx * dx + dy * dy)
-                            sigma = cute.Float32(0.5) * cute.arch.fmin(gw_3d, gw_2d)
-                            if sigma >= cute.Float32(0.0):
+                            min_gw = cute.arch.fmin(gw_3d, gw_2d)
+                            if min_gw >= cute.Float32(0.0):
                                 alpha = cute.arch.fmin(
                                     cute.Float32(MAX_ALPHA),
-                                    op * cute.exp2(cute.Float32(_NEG_LOG2E) * sigma),
+                                    op * _ex2_approx_ftz(cute.Float32(0.5 * _NEG_LOG2E) * min_gw),
                                 )
                                 if alpha >= cute.Float32(ALPHA_THRESHOLD):
                                     fac = alpha * T
@@ -715,21 +749,36 @@ def _forward_2dgs_fused_256_kernel(
                                         )
                                         acc0 = acc0 + fac * sc0
                                         z_g = sc0
-                                        if cutlass.const_expr(cdim >= 2):
+                                        if cutlass.const_expr(cdim >= 2 and aos_stride == 20):
+                                            sc1, sc2, sc3, _ = _ld_shared_v4_f32(
+                                                s_aos.iterator + sb + 16
+                                            )
+                                            acc1 = acc1 + fac * sc1
+                                            if cutlass.const_expr(cdim == 2):
+                                                z_g = sc1
+                                            if cutlass.const_expr(cdim >= 3):
+                                                acc2 = acc2 + fac * sc2
+                                                if cutlass.const_expr(cdim == 3):
+                                                    z_g = sc2
+                                            if cutlass.const_expr(cdim >= 4):
+                                                acc3 = acc3 + fac * sc3
+                                                if cutlass.const_expr(cdim == 4):
+                                                    z_g = sc3
+                                        elif cutlass.const_expr(cdim >= 2):
                                             sc1 = s_aos[sb + 16]
                                             acc1 = acc1 + fac * sc1
                                             if cutlass.const_expr(cdim == 2):
                                                 z_g = sc1
-                                        if cutlass.const_expr(cdim >= 3):
-                                            sc2 = s_aos[sb + 17]
-                                            acc2 = acc2 + fac * sc2
-                                            if cutlass.const_expr(cdim == 3):
-                                                z_g = sc2
-                                        if cutlass.const_expr(cdim >= 4):
-                                            sc3 = s_aos[sb + 18]
-                                            acc3 = acc3 + fac * sc3
-                                            if cutlass.const_expr(cdim == 4):
-                                                z_g = sc3
+                                            if cutlass.const_expr(cdim >= 3):
+                                                sc2 = s_aos[sb + 17]
+                                                acc2 = acc2 + fac * sc2
+                                                if cutlass.const_expr(cdim == 3):
+                                                    z_g = sc2
+                                            if cutlass.const_expr(cdim >= 4):
+                                                sc3 = s_aos[sb + 18]
+                                                acc3 = acc3 + fac * sc3
+                                                if cutlass.const_expr(cdim == 4):
+                                                    z_g = sc3
                                         if cutlass.const_expr(compute_aux):
                                             n0 = n0 + fac * sn0
                                             n1 = n1 + fac * sn1
@@ -744,7 +793,7 @@ def _forward_2dgs_fused_256_kernel(
                                             if T > cute.Float32(0.5):
                                                 med = z_g
                                         T = next_T
-                                        last_local = rel_base + k
+                                        last_local = rel_base + h_off + (k_bit ^ 31)
                     if neg_mask != cutlass.Uint32(0):
                         done = True
 
@@ -791,8 +840,9 @@ def _forward_2dgs_fused_256_kernel(
                 if has_next and block_active:
                     nxt_off_c = nxt * fwd_batch
                     if tid < next_len:
-                        if s_gid[nxt_off_c + tid] >= 0:
-                            _aos_m_to_cofactors_inplace_v4(s_aos, (nxt_off_c + tid) * aos_stride)
+                        slot_nc = nxt_off_c + (tid ^ 31)
+                        if s_gid[slot_nc] >= 0:
+                            _aos_m_to_cofactors_inplace_v4(s_aos, slot_nc * aos_stride)
                     cute.arch.sync_threads()
             cur = nxt
             rel_base = next_rel
@@ -1000,7 +1050,7 @@ def _forward_2dgs_kernel(
                         if sigma >= cute.Float32(0.0):
                             alpha = cute.arch.fmin(
                                 cute.Float32(MAX_ALPHA),
-                                s_op[k] * cute.exp2(cute.Float32(_NEG_LOG2E) * sigma),
+                                s_op[k] * _ex2_approx_ftz(cute.Float32(_NEG_LOG2E) * sigma),
                             )
                             if alpha >= cute.Float32(ALPHA_THRESHOLD):
                                 next_T = T * (cute.Float32(1.0) - alpha)
