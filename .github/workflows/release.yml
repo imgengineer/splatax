@@ -31,11 +31,24 @@ jobs:
           assert pkg_ver == tag_ver, f"Tag v{tag_ver} != pyproject.toml version {pkg_ver}"
           print(f"Verified release version: {pkg_ver}")
           PY
-      - name: Check uv.lock, Ruff check & format check
+      - name: Check uv.lock, Ruff, mypy & SPDX headers
         run: |
           uv lock --check
           uvx ruff check src tests examples
           uvx ruff format --check src tests examples
+          uvx mypy src/splatax
+          python3 - <<'PY'
+          import pathlib, subprocess, sys
+          files = subprocess.check_output(["git", "ls-files", "*.py"], text=True).splitlines()
+          missing = [
+              f for f in files
+              if "SPDX-License-Identifier" not in pathlib.Path(f).read_text(encoding="utf-8")[:400]
+          ]
+          if missing:
+              print("Missing SPDX-License-Identifier header:", *missing, sep="\n  ", file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified SPDX headers on {len(files)} Python files.")
+          PY
       - name: Install CPU-only environment (skipping CUDA wheels on CPU runner)
         run: |
           uv venv --python 3.12
@@ -50,13 +63,17 @@ jobs:
               if base not in deps:
                   deps.append(base)
           deps.extend(data["dependency-groups"]["dev"])
+          deps.extend(data["dependency-groups"]["docs"])
           subprocess.check_call(["uv", "pip", "install", *deps])
           subprocess.check_call(["uv", "pip", "install", "--no-deps", "-e", "."])
           PY
-      - name: Run CPU pytest subset
+      - name: Run CPU pytest subset and strict bilingual Sphinx build
         env:
           JAX_PLATFORMS: cpu
-        run: uv run --no-sync pytest tests -m "not gpu and not cute" -q -n 4
+        run: |
+          uv run --no-sync pytest tests -m "not gpu and not cute" -q -n 4
+          uv run --no-sync sphinx-build -b html docs/source docs/_build/html -W --keep-going
+          uv run --no-sync sphinx-build -b html docs/source_en docs/_build/html/en -W --keep-going
 
   build:
     name: Build Distribution Artifacts
