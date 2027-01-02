@@ -57,7 +57,7 @@ Settings
 --------
 
 .. autoclass:: TrainConfig
-   :members: fast
+   :members: fast, scaled_steps
 
 .. autofunction:: parse_resolution_schedule_arg
 

@@ -14,6 +14,7 @@ import numpy as np
 from ..data._loading import DEFAULT_NUM_WORKERS
 from ..densify import DefaultStrategy, FastStrategy, MCMCStrategy
 from ..rendering._config import DepthMode, RenderMethod
+from ._scaling import StepScaler
 
 PostProcessing = Literal["none", "bilateral_grid", "ppisp"]
 Storage = Literal["compact", "float32", "rmsprop_row"]
@@ -294,6 +295,34 @@ class TrainConfig:
             raise ValueError("depth_loss=True requires normal_loss_depth='expected'")
         if self.antialiased and self.method != "3dgs":
             raise ValueError(f"antialiased=True requires method='3dgs', got {self.method!r}")
+
+    def scaled_steps(self, factor: float) -> TrainConfig:
+        """Return the settings for a training that lasts ``factor`` times as many steps.
+
+        As in gsplat, multiply step numbers by the factor and truncate towards zero.
+        This scales the total, SH degree interval and strategy schedule, plus splatax
+        training phases. Rates, image counts, thresholds and Gaussian limits stay fixed.
+        Pass the original, unscaled settings once, including when resuming a checkpoint.
+        """
+        scale = StepScaler(factor)
+        total = scale.total(self.max_steps)
+        if factor == 1:
+            return self
+        return dataclasses.replace(
+            self,
+            max_steps=total,
+            sh_degree_interval=scale.period(self.sh_degree_interval),
+            strategy=scale.strategy(self.strategy),
+            means_lr_delay_steps=scale(self.means_lr_delay_steps),
+            batch_schedule=tuple((scale(s), n) for s, n in self.batch_schedule),
+            resolution_schedule=tuple((scale(s), f) for s, f in self.resolution_schedule),
+            shn_active_start_iter=scale(self.shn_active_start_iter),
+            shn_active_update_every=scale.period(self.shn_active_update_every),
+            tile_bwd_start_iter=scale(self.tile_bwd_start_iter),
+            tile_bwd_stop_iter=None
+            if self.tile_bwd_stop_iter is None
+            else scale(self.tile_bwd_stop_iter),
+        )
 
     @classmethod
     def fast(

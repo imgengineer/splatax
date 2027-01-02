@@ -33,7 +33,7 @@ import itertools
 import math
 import time
 from collections.abc import Callable, Generator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
@@ -69,6 +69,7 @@ from splatax.losses import fused_l1_ssim_loss, total_variation_loss
 from splatax.metrics import psnr, ssim
 from splatax.nn import BilateralGrid, apply_bilateral_grid
 from splatax.optim import selective_adam
+from splatax.train._scaling import StepScaler
 
 
 @dataclass
@@ -124,6 +125,7 @@ class Config:
     seed: int = 42
     cache_images: bool | Literal["auto"] = "auto"
     num_workers: int = DEFAULT_NUM_WORKERS
+    steps_scaler: float = 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -462,6 +464,14 @@ def run_training(cfg: Config) -> dict[str, float]:
     if cfg.deterministic and cfg.use_bilateral_grid:
         # The bilateral grid's backward scatter-adds every pixel's gradient into its cells.
         raise ValueError("--deterministic does not support --use_bilateral_grid")
+    scale = StepScaler(cfg.steps_scaler)
+    cfg = replace(
+        cfg,
+        max_steps=scale.total(cfg.max_steps),
+        sh_degree_interval=scale.period(cfg.sh_degree_interval),
+        save_steps=list(map(scale, cfg.save_steps)),
+        steps_scaler=1.0,
+    )
     dataset = load_dataset(cfg)
     normalize = cfg.ncore_normalize_world_space if cfg.data_type == "ncore" else cfg.normalize
     shared = {"method": cfg.method, "strategy": cfg.strategy, "normalize": normalize}
@@ -469,7 +479,7 @@ def run_training(cfg: Config) -> dict[str, float]:
 
     # A continued training keeps its learning rates.
     scene_scale = dataset.scene_scale if saved is None else saved["scene_scale"]
-    strategy = make_strategy(cfg)
+    strategy = scale.strategy(make_strategy(cfg))
     init, train_step = make_train_step(cfg, strategy, scene_scale)
     gaussians = Gaussians.from_points(
         dataset.points,
@@ -592,6 +602,15 @@ def main() -> None:
         "--resume_from", type=Path, default=None, help="Checkpoint file of an earlier training"
     )
     parser.add_argument("--max_steps", type=int, default=200)
+    parser.add_argument(
+        "--steps-scaler",
+        "--steps_scaler",
+        type=float,
+        default=1.0,
+        help="Multiply the training, SH, refinement, save and evaluation schedules by this "
+        "factor after applying the strategy defaults (gsplat convention, default: 1).",
+    )
+
     parser.add_argument("--sh_degree", type=int, default=3)
     parser.add_argument(
         "--means_lr_final",
@@ -670,6 +689,10 @@ def main() -> None:
         # The settings of 3DGS-MCMC. Options given on the command line take precedence.
         parser.set_defaults(init_opacity=0.5, init_scale=0.1, opacity_reg=0.01, scale_reg=0.01)
         args = parser.parse_args()
+    try:
+        StepScaler(args.steps_scaler).total(args.max_steps)
+    except ValueError as exc:
+        parser.error(str(exc))
     args.cache_images = parse_cache_images_arg(args.cache_images)
     run_training(Config(**vars(args)))
 

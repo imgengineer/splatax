@@ -295,6 +295,9 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 uv run splatax-train /path/to/colmap --mode 3dgs --strategy mcmc --normalize --test-every 8 \
   --means-lr-final 1.6e-6 --checkpoint-dir results/ckpts --output splats.ply
 
+# 大型场景按比例延长训练和增密阶段。以下命令训练 60,000 步。
+uv run splatax-train /path/to/colmap --steps 30000 --steps-scaler 2 --output results/large.ply
+
 # 1,000 步训练并减小模型。去掉 --fewer-gaussians 可对照原 fast 设置。
 uv run splatax-train /path/to/MipNerf360/garden --factor 4 --test-every 8 \
   --strategy fast --fewer-gaussians --output results/garden.ply

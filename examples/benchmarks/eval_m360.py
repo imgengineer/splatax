@@ -685,6 +685,7 @@ def run_train(
     out_dir: Path,
     *,
     max_steps: int = 30_000,
+    steps_scaler: float = 1.0,
     seed: int = 42,
     cache_images: bool | Literal["auto"] = "auto",
     num_workers: int = 4,
@@ -712,6 +713,7 @@ def run_train(
     from splatax.data import ColmapDataset, ColmapParser, training_images
     from splatax.densify import DefaultStrategy, MCMCStrategy
     from splatax.train import Batch, TrainConfig, create_state, train_step
+    from splatax.train._scaling import StepScaler
 
     spec = CONFIGS[config_name]
     strategy: DefaultStrategy | MCMCStrategy
@@ -729,45 +731,6 @@ def run_train(
             post_prune_stop_iter=post_prune_stop_iter,
             post_prune_opa=post_prune_opa,
         )
-    factor = SCENE_FACTORS[scene_name]
-    scene_dir = data_root / scene_name
-    scene_out = out_dir / config_name / scene_name
-    scene_out.mkdir(parents=True, exist_ok=True)
-
-    t_load0 = time.perf_counter()
-    parser = ColmapParser(
-        str(scene_dir), factor=factor, normalize=True, test_every=8, prefer_png=prefer_png
-    )
-    train_ds = ColmapDataset(parser, split="train")
-    val_ds = ColmapDataset(parser, split="val")
-    n_train = len(train_ds)
-    n_val = len(val_ds)
-
-    train_frames = train_ds.to_frames(load_depths=False)
-    train_cameras = [f.camera.to_cameras() for f in train_frames]
-    h, w = int(train_frames[0].camera.height), int(train_frames[0].camera.width)
-
-    resources = contextlib.ExitStack()
-    images = resources.enter_context(
-        training_images(
-            train_frames,
-            steps=stop_step or max_steps,
-            seed=seed,
-            cache_images=cache_images,
-            num_workers=num_workers,
-            memory_kind="device" if resolution_schedule else None,
-        )
-    )
-    load_s = time.perf_counter() - t_load0
-
-    scene_scale = float(parser.scene_scale) * 1.1
-    gaussians = Gaussians.from_points(
-        parser.points,
-        parser.points_rgb / 255.0,
-        sh_degree=3,
-        opacity=float(spec["init_opacity"]),
-        scale=float(spec["init_scale"]),
-    )
     # The default densification of 3DGS ends above 2**20 Gaussians on every scene (smallest measured:
     # absgrad on counter, 1.05M), so this floor only skips smaller capacities on the way. 2DGS scenes
     # can end below it (counter: 0.74M). MCMC starts with its final capacity on a GPU.
@@ -806,13 +769,53 @@ def run_train(
         seed=seed,
         bucket_min_size=bucket_min_size,
         bucket_step=bucket_step,
+    ).scaled_steps(steps_scaler)
+    scale = StepScaler(steps_scaler)
+    factor = SCENE_FACTORS[scene_name]
+    scene_dir = data_root / scene_name
+    scene_out = out_dir / config_name / scene_name
+    scene_out.mkdir(parents=True, exist_ok=True)
+
+    t_load0 = time.perf_counter()
+    parser = ColmapParser(
+        str(scene_dir), factor=factor, normalize=True, test_every=8, prefer_png=prefer_png
+    )
+    train_ds = ColmapDataset(parser, split="train")
+    val_ds = ColmapDataset(parser, split="val")
+    n_train = len(train_ds)
+    n_val = len(val_ds)
+
+    train_frames = train_ds.to_frames(load_depths=False)
+    train_cameras = [f.camera.to_cameras() for f in train_frames]
+    h, w = int(train_frames[0].camera.height), int(train_frames[0].camera.width)
+
+    resources = contextlib.ExitStack()
+    images = resources.enter_context(
+        training_images(
+            train_frames,
+            steps=stop_step or cfg.max_steps,
+            seed=seed,
+            cache_images=cache_images,
+            num_workers=num_workers,
+            memory_kind="device" if resolution_schedule else None,
+        )
+    )
+    load_s = time.perf_counter() - t_load0
+
+    scene_scale = float(parser.scene_scale) * 1.1
+    gaussians = Gaussians.from_points(
+        parser.points,
+        parser.points_rgb / 255.0,
+        sh_degree=3,
+        opacity=float(spec["init_opacity"]),
+        scale=float(spec["init_scale"]),
     )
     state = create_state(gaussians, cfg, scene_scale=scene_scale, num_views=n_train)
     del gaussians
 
-    eval_steps = [s for s in spec["eval_steps"] if s <= max_steps]
-    if max_steps not in eval_steps:
-        eval_steps.append(max_steps)
+    eval_steps = [s for s in map(scale, spec["eval_steps"]) if 0 < s <= cfg.max_steps]
+    if cfg.max_steps not in eval_steps:
+        eval_steps.append(cfg.max_steps)
     save_targets = {s - 1: s for s in eval_steps}
     checkpoints: dict[str, dict[str, Any]] = {}
     gpu = jax.devices()[0]
@@ -871,6 +874,9 @@ def run_train(
                 )
 
     train_stats = {
+        "steps_scaler": steps_scaler,
+        "max_steps": cfg.max_steps,
+        "sh_degree_interval": cfg.sh_degree_interval,
         "config": config_name,
         "scene": scene_name,
         "mode": spec["mode"],
@@ -889,16 +895,16 @@ def run_train(
         "storage": storage,
         "shN_update_every": shN_update_every,
         "shn_active_ratio": shn_active_ratio,
-        "shn_active_start_iter": shn_active_start_iter,
-        "shn_active_update_every": shn_active_update_every,
+        "shn_active_start_iter": cfg.shn_active_start_iter,
+        "shn_active_update_every": cfg.shn_active_update_every,
         "tile_bwd_keep_ratio": tile_bwd_keep_ratio,
-        "tile_bwd_start_iter": tile_bwd_start_iter,
-        "tile_bwd_stop_iter": tile_bwd_stop_iter,
-        "resolution_schedule": [list(pair) for pair in resolution_schedule],
+        "tile_bwd_start_iter": cfg.tile_bwd_start_iter,
+        "tile_bwd_stop_iter": cfg.tile_bwd_stop_iter,
+        "resolution_schedule": [list(pair) for pair in cfg.resolution_schedule],
         "bucket_step": bucket_step,
         "grow_budget_max": grow_budget_max,
-        "post_prune_every": post_prune_every,
-        "post_prune_stop_iter": post_prune_stop_iter,
+        "post_prune_every": getattr(cfg.strategy, "post_prune_every", 0),
+        "post_prune_stop_iter": getattr(cfg.strategy, "post_prune_stop_iter", 0),
         "post_prune_opa": post_prune_opa,
         "preload_s": load_s,
         # Training times include compilation; a warm persistent cache removes most of it.
@@ -1022,6 +1028,28 @@ def _load_cfg_stats(
 
 
 def format_report(out_dir: Path, scenes: list[str]) -> str:
+    # A scaled checkpoint can fall on a published step by coincidence. Use
+    # the recorded step numbers whenever the schedules differ from the reference.
+    stats = {name: _load_cfg_stats(out_dir, name, scenes) for name in CONFIGS}
+    if any(r.get("steps_scaler", 1.0) != 1.0 for group in stats.values() for r in group.values()):
+        lines = [
+            "# Training schedules",
+            "",
+            "| Configuration | Scene | Step | PSNR | SSIM | LPIPS | Gaussians | Time (s) |",
+            "|---|---|---:|---:|---:|---:|---:|---:|",
+        ]
+        for name, group in stats.items():
+            for scene, result in group.items():
+                for m in result["eval"].values():
+                    lines.append(
+                        f"| {name} | {scene} | {m['step']} | {m['psnr']:.3f} | "
+                        f"{m['ssim']:.4f} | {m['lpips']:.4f} | {m['num_gs']} | "
+                        f"{m['train_time_s']:.2f} |"
+                    )
+        report = "\n".join(lines) + "\n"
+        (out_dir / "full_eval_tables.md").write_text(report)
+        return report
+
     lines: list[str] = []
 
     def _avg_ref(d: dict[str, float], keys: list[str]) -> float:
@@ -1031,7 +1059,7 @@ def format_report(out_dir: Path, scenes: list[str]) -> str:
         s = round(sec)
         return f"{s // 60}m{s % 60:02d}s"
 
-    st_def = _load_cfg_stats(out_dir, "default", scenes)
+    st_def = stats["default"]
     done_def = [s for s in scenes if s in st_def]
     if done_def:
         lines.append(f"# Table 1: 3DGS Default ({len(done_def)}/{len(scenes)} scenes)")
@@ -1135,7 +1163,7 @@ def format_report(out_dir: Path, scenes: list[str]) -> str:
     )
     lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for ck in ablation_keys:
-        st_c = _load_cfg_stats(out_dir, ck, scenes)
+        st_c = stats[ck]
         done_c = [s for s in scenes if s in st_c and "30k" in st_c[s]["eval"]]
         ref = GSPLAT_REF_ABLATION[ck]
         if len(done_c) == len(scenes):
@@ -1150,8 +1178,8 @@ def format_report(out_dir: Path, scenes: list[str]) -> str:
                 f"**{sum(x['train_time_s'] for x in vals) / len(vals) / 60.0:.2f}** | {ref['time_min']:.2f} |"
             )
 
-    st_2d_nr = _load_cfg_stats(out_dir, "2dgs_noreg", scenes)
-    st_2d_rg = _load_cfg_stats(out_dir, "2dgs_reg", scenes)
+    st_2d_nr = stats["2dgs_noreg"]
+    st_2d_rg = stats["2dgs_reg"]
     done_nr = [s for s in scenes if s in st_2d_nr and "30k" in st_2d_nr[s]["eval"]]
     done_rg = [s for s in scenes if s in st_2d_rg and "30k" in st_2d_rg[s]["eval"]]
     if done_nr or done_rg:
@@ -1247,6 +1275,13 @@ def main() -> None:
     ap.add_argument("--data-root", type=Path, default=Path("data/360_v2"))
     ap.add_argument("--out-dir", type=Path, default=Path("results/m360_eval"))
     ap.add_argument("--max-steps", type=int, default=30_000)
+    ap.add_argument(
+        "--steps-scaler",
+        "--steps_scaler",
+        type=float,
+        default=1.0,
+        help="Scale training steps, SH, refinement and checkpoint schedules as in gsplat.",
+    )
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument(
         "--cache-images",
@@ -1378,9 +1413,11 @@ def main() -> None:
 
     from splatax.data import parse_cache_images_arg
     from splatax.train import parse_resolution_schedule_arg
+    from splatax.train._scaling import StepScaler
 
     cache_images_val = parse_cache_images_arg(args.cache_images)
     try:
+        StepScaler(args.steps_scaler).total(args.max_steps)
         resolution_schedule = parse_resolution_schedule_arg(args.resolution_schedule)
     except ValueError as exc:
         ap.error(str(exc))
@@ -1392,6 +1429,7 @@ def main() -> None:
             args.data_root,
             args.out_dir,
             max_steps=args.max_steps,
+            steps_scaler=args.steps_scaler,
             seed=args.seed,
             cache_images=cache_images_val,
             num_workers=args.num_workers,
@@ -1452,6 +1490,8 @@ def main() -> None:
                         str(args.out_dir),
                         "--max-steps",
                         str(args.max_steps),
+                        "--steps-scaler",
+                        str(args.steps_scaler),
                         "--seed",
                         str(args.seed),
                         "--cache-images",

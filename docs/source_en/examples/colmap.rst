@@ -40,6 +40,39 @@ Checkpoints (``--checkpoint-dir``) are optional:
        --factor 4 --normalize --test-every 8 \
        --deterministic --steps 30000 --output results/garden_det.ply
 
+Scaling a large training run
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``--steps-scaler`` (also ``--steps_scaler``) scales a training schedule as in gsplat.
+For example, with twice as many training images, use a factor of 2 to sample each
+image about as often.
+
+.. code-block:: bash
+
+   uv run splatax-train /path/to/large_scene --steps 30000 --steps-scaler 2 \
+       --test-every 8 --eval-steps 7000 --save-steps 7000 \
+       --checkpoint-dir results/large/ckpts --output results/large/splats.ply
+
+This run trains for 60,000 steps, saving and evaluating at 14,000 and 60,000.
+The default strategy refines every 200 steps after step 1,000 and before 30,000.
+It resets opacity every 6,000 steps. The SH degree increases every 2,000 steps.
+
+* Presets and explicit options are resolved first. Multiplication truncates towards zero.
+  The factor defaults to 1 and must be finite and positive. At least one step must remain.
+  Active intervals have a minimum of one step. Disabled intervals and negative MCMC noise
+  cutoffs are preserved.
+* Learning-rate endpoints, Gaussian limits, the validation split and the 2DGS regularization
+  start steps stay unchanged. Resolution switches, post-densification pruning, the position
+  learning-rate delay, SH row selection and tile sampling follow the scaled schedule.
+* Resume with the same base steps and multiplier. Use the actual checkpoint path, such as
+  ``results/large/ckpts/step_014000``. In Python,
+  ``TrainConfig(max_steps=30000).scaled_steps(2)`` returns a new configuration.
+  Pass actual save and evaluation steps when calling ``train_and_evaluate`` directly.
+
+``--strategy fast`` also scales batch transitions and periodic pruning while preserving
+the number of images per batch. With ``--strategy fast --fewer-gaussians --steps-scaler 3``,
+training lasts 3,000 steps and the final pruning step is 2,250.
+
 .. _fast-training:
 
 Training within 1,000 Steps (``--strategy fast``)

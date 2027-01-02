@@ -30,6 +30,7 @@ from ..densify import DefaultStrategy, FastStrategy, MCMCStrategy
 from ._compilation_cache import enable_compilation_cache
 from ._config import Storage, TrainConfig, parse_resolution_schedule_arg
 from ._loop import train_and_evaluate
+from ._scaling import StepScaler
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -73,6 +74,14 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--steps", type=int, default=30_000, help="Default: 30000, with --strategy fast 1000"
+    )
+    parser.add_argument(
+        "--steps-scaler",
+        "--steps_scaler",
+        type=float,
+        default=1.0,
+        help="Multiply the training, SH, refinement, save and evaluation schedules by this "
+        "factor after applying the strategy defaults (gsplat convention, default: 1).",
     )
     parser.add_argument("--mode", choices=("3dgs", "2dgs", "3dgut"), default="3dgs")
     parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
@@ -388,7 +397,10 @@ def main(argv: list[str] | None = None) -> None:
     if args.strategy != "default" and (args.grow_budget_max is not None or args.post_prune_every):
         parser.error("--grow-budget-max and --post-prune-every require --strategy default")
     try:
-        config = _config(args)
+        scale = StepScaler(args.steps_scaler)
+        config = _config(args).scaled_steps(scale.factor)
+        save_steps = tuple(dict.fromkeys((*map(scale, args.save_steps), config.max_steps)))
+        eval_steps = tuple(dict.fromkeys((*map(scale, args.eval_steps), config.max_steps)))
     except ValueError as exc:
         parser.error(str(exc))
     if not args.no_compilation_cache:
@@ -436,8 +448,8 @@ def main(argv: list[str] | None = None) -> None:
         output_ply=args.output,
         checkpoint_dir=args.checkpoint_dir,
         resume_from=args.resume_from,
-        save_steps=(*args.save_steps, args.steps),
-        eval_steps=(*args.eval_steps, args.steps),
+        save_steps=save_steps,
+        eval_steps=eval_steps,
     )
 
 

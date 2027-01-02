@@ -37,6 +37,33 @@
        --factor 4 --normalize --test-every 8 \
        --deterministic --steps 30000 --output results/garden_det.ply
 
+大型场景的训练步数
+^^^^^^^^^^^^^^^^^^
+
+``--steps-scaler``（也可写成 ``--steps_scaler``）按 gsplat 的规则缩放训练计划。
+例如，训练图像数量约为原来的两倍时，可以用系数 2 保持相近的每张图像采样次数。
+
+.. code-block:: bash
+
+   uv run splatax-train /path/to/large_scene --steps 30000 --steps-scaler 2 \
+       --test-every 8 --eval-steps 7000 --save-steps 7000 \
+       --checkpoint-dir results/large/ckpts --output results/large/splats.ply
+
+本例训练 60,000 步，在第 14,000 和 60,000 步保存与评测。默认策略从第 1,000 步后开始
+增密，在第 30,000 步停止，间隔为 200 步。每 6,000 步重置不透明度，每 2,000 步提高一阶球谐。
+
+* 先解析预设和命令行覆盖值，再乘一次系数并向零取整。系数默认为 1，必须为有限正数，
+  缩放后至少要有一步。启用的周期最短为一步，禁用的周期和 MCMC 的负数噪声截止值保持原样。
+* 学习率的起止值、高斯数量上限、验证集划分和 2DGS 正则项的开始步号保持不变。
+  分辨率切换、增密后的剪枝、位置学习率延迟、球谐活跃行和瓦片采样的时间点随之缩放。
+* 续训时沿用原来的基础步数和系数。``--resume-from`` 指向实际检查点，例如
+  ``results/large/ckpts/step_014000``。Python 可用
+  ``TrainConfig(max_steps=30000).scaled_steps(2)`` 得到新配置。
+  直接调用 ``train_and_evaluate`` 时，保存和评测列表传入实际步号。
+
+``--strategy fast`` 还会缩放每批图像数切换和周期剪枝的时间点，保持每批图像数不变。
+``--strategy fast --fewer-gaussians --steps-scaler 3`` 训练 3,000 步，末次剪枝在步号 2,250。
+
 .. _fast-training:
 
 1,000 步以内的训练（``--strategy fast``）

@@ -295,6 +295,9 @@ Training, the reproducible benchmarks, and the built-in profiler are run as foll
 uv run splatax-train /path/to/colmap --mode 3dgs --strategy mcmc --normalize --test-every 8 \
   --means-lr-final 1.6e-6 --checkpoint-dir results/ckpts --output splats.ply
 
+# Extend training and densification for a larger scene. This runs 60,000 steps.
+uv run splatax-train /path/to/colmap --steps 30000 --steps-scaler 2 --output results/large.ply
+
 # Train a smaller model in 1,000 steps. Omit --fewer-gaussians for the original fast settings.
 uv run splatax-train /path/to/MipNerf360/garden --factor 4 --test-every 8 \
   --strategy fast --fewer-gaussians --output results/garden.ply

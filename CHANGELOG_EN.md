@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- `splatax-train --steps-scaler` and `TrainConfig.scaled_steps()` scale training, refinement and SH schedules as in gsplat. The CLI also scales save and evaluation steps.
 - `splatax-train --strategy fast --fewer-gaussians` and `TrainConfig.fast(fewer_gaussians=True)` limit growth, learn higher spherical harmonics earlier, penalize opacity entropy in stages and prune by importance and opacity at 75% of training. The usual fast settings stay unchanged. Compare both with `examples/benchmarks/bench_fast_training.py`.
 - **Training within 1,000 steps**: `splatax-train --strategy fast` and `TrainConfig.fast()` reach the quality of the default training of 30,000 steps in 1,000. The means of seven Mip-NeRF 360 scenes are a PSNR of 29.15 dB, an SSIM of 0.883 and an LPIPS of 0.127, against 29.09 dB, 0.877 and 0.130, with 1.66 million Gaussians instead of 2.80 million. `--steps` scales all points in time: on Counter, Kitchen, Garden and Bicycle, the mean PSNR after 2,000 steps is 0.6 dB above that of the default training. The settings follow [InstantGS](https://arxiv.org/abs/2612.29510), without the parts that had no effect in ablations.
 - `splatax.densify.FastStrategy`, which splits Gaussians along their longest axis and regularly removes those with the least effect on the loss.
