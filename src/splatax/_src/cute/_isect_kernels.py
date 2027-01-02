@@ -145,32 +145,40 @@ def _emit_one_coop(
         if disc < 0.0 and a > 0.0 and c > 0.0 and op >= cute.Float32(ALPHA_THRESHOLD):
             t = cute.min(
                 cute.Float32(GAUSSIAN_EXTEND * GAUSSIAN_EXTEND),
-                2.0 * cute.log(op / cute.Float32(ALPHA_THRESHOLD)),
+                cute.Float32(2.0) * cute.log(op * cute.Float32(1.0 / ALPHA_THRESHOLD)),
             )
             if t > 0.0:
-                px = mx - 0.5
-                py = my - 0.5
-                x_ext = cute.sqrt(cute.max(-t * c / disc, cute.Float32(0.0)))
-                y_ext = cute.sqrt(cute.max(-t * a / disc, cute.Float32(0.0)))
+                inv_ts_c = cute.arch.rcp_approx(cute.Float32(tile_size))
+                inv_disc_c = (-t) * cute.arch.rcp_approx(disc)
+                px = mx - cute.Float32(0.5)
+                py = my - cute.Float32(0.5)
+                x_ext = cute.sqrt(cute.max(inv_disc_c * c, cute.Float32(0.0)))
+                y_ext = cute.sqrt(cute.max(inv_disc_c * a, cute.Float32(0.0)))
                 xmin, xmax = px - x_ext, px + x_ext
                 ymin, ymax = py - y_ext, py + y_ext
-                x0 = cute.max(0, cute.min(tile_width, cutlass.Int32(cute.floor(xmin / tile_size))))
+                x0 = cute.max(0, cute.min(tile_width, cutlass.Int32(cute.floor(xmin * inv_ts_c))))
                 x1 = cute.max(
                     0,
-                    cute.min(tile_width, cutlass.Int32(cute.floor((xmax + tile_size) / tile_size))),
+                    cute.min(
+                        tile_width,
+                        cutlass.Int32(cute.floor((xmax + cute.Float32(tile_size)) * inv_ts_c)),
+                    ),
                 )
-                y0 = cute.max(0, cute.min(tile_height, cutlass.Int32(cute.floor(ymin / tile_size))))
+                y0 = cute.max(0, cute.min(tile_height, cutlass.Int32(cute.floor(ymin * inv_ts_c))))
                 y1 = cute.max(
                     0,
                     cute.min(
-                        tile_height, cutlass.Int32(cute.floor((ymax + tile_size) / tile_size))
+                        tile_height,
+                        cutlass.Int32(cute.floor((ymax + cute.Float32(tile_size)) * inv_ts_c)),
                     ),
                 )
                 if x1 > x0 and y1 > y0:
-                    argmin_x = py + b * x_ext / c
-                    argmax_x = py - b * x_ext / c
-                    argmin_y = px + b * y_ext / a
-                    argmax_y = px - b * y_ext / a
+                    bx_c = b * x_ext * cute.arch.rcp_approx(c)
+                    by_a = b * y_ext * cute.arch.rcp_approx(a)
+                    argmin_x = py + bx_c
+                    argmax_x = py - bx_c
+                    argmin_y = px + by_a
+                    argmax_y = px - by_a
                     is_y = (y1 - y0) < (x1 - x0)
                     u0, u1, v0, v1 = x0, x1, y0, y1
                     bu_min, bu_max, bv_min, bv_max = xmin, xmax, ymin, ymax
@@ -205,11 +213,14 @@ def _emit_one_coop(
                             if line <= arg_max and arg_max < next_line:
                                 emax = bv_max
                             first_u = cute.max(
-                                v0, cute.min(v1, cutlass.Int32(cute.floor(emin / tile_size)))
+                                v0, cute.min(v1, cutlass.Int32(cute.floor(emin * inv_ts_c)))
                             )
                             end_u = cute.min(
                                 v1,
-                                cute.max(v0, cutlass.Int32(cute.floor(emax / tile_size) + 1)),
+                                cute.max(
+                                    v0,
+                                    cutlass.Int32(cute.floor(emax * inv_ts_c) + cute.Float32(1.0)),
+                                ),
                             )
                             if end_u > first_u:
                                 len_u = end_u - first_u
