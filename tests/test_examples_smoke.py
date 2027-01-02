@@ -577,6 +577,22 @@ def test_simple_viewer_goes_on_after_a_failed_render(monkeypatch, capsys):
     assert capsys.readouterr().err.count("RuntimeError: out of memory") == 1
 
 
+def test_simple_viewer_renders_synthetic_scene():
+    import simple_viewer
+
+    from splatax.data import ColmapCamera
+
+    gaussians = simple_viewer._synthetic_gaussians(num_points=64)
+    w2c = np.eye(4, dtype=np.float32)
+    w2c[2, 3] = 3.2
+    cam = ColmapCamera(world_to_camera=w2c, fx=48.0, fy=48.0, cx=24.0, cy=24.0, width=48, height=48)
+    assert simple_viewer.UnifiedViewerRenderer(gaussians, mode="3dgs").render(cam).shape == (
+        48,
+        48,
+        3,
+    )
+
+
 def _write_mini_endonerf_capture(root: Path, frames: int = 6, size: int = 32) -> Path:
     """A static camera at z = -2.5 in front of a plane at depth 3 whose color changes with time."""
     for name in ("images", "depth", "masks"):

@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Comprehensive parity tests for API exports, SH3 32B/16B codec, distributed
-rasterization, full @jax.jit compilation, CuTe GPU kernels, and JAX/NNX examples.
+"""Comprehensive parity tests for SH3 32B/16B codec, distributed rasterization,
+full @jax.jit compilation, and CuTe GPU kernels.
 """
 
 from __future__ import annotations
@@ -20,7 +20,6 @@ import pytest
 from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, inference, ops, render
 from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
 from splatax.cameras import SpinningDirection, SpinningLidar
-from splatax.data import ColmapCamera
 from splatax.inference._sh_codec import compress_sh3, decompress_sh3
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -581,62 +580,3 @@ def test_cute_projection_and_sh_parity_fwd_bwd():
 # ---------------------------------------------------------------------------
 # 6. Examples smoke test (portable CPU/GPU)
 # ---------------------------------------------------------------------------
-
-
-def test_examples_smoke(tmp_path: Path):
-    ex_dir = str(REPO_ROOT / "examples")
-    if ex_dir not in sys.path:
-        sys.path.insert(0, ex_dir)
-
-    from dynamic_surgical_trainer import Config as DynConfig, run_dynamic_training
-    from image_fitting import SimpleTrainer, make_default_target
-    from lib_bilagrid import BilateralGrid, BilateralGridCP4D, slice as bg_slice, slice4d
-    from sample_inference import run_inference_demo
-    from simple_trainer import Config as Train3DConfig, run_training
-    from simple_viewer import UnifiedViewerRenderer, _synthetic_gaussians
-
-    bg = BilateralGrid(num=2, grid_X=4, grid_Y=4, grid_W=4)
-    out = bg_slice(bg, jnp.ones((8, 8, 2)) * 0.5, jnp.ones((8, 8, 3)) * 0.3, jnp.array([0]))
-    assert jnp.allclose(out["rgb"], 0.3, atol=1e-5)
-    bg4 = BilateralGridCP4D(grid_X=4, grid_Y=4, grid_Z=4, grid_W=4, rank=2)
-    assert slice4d(bg4, jnp.zeros((4, 3)), jnp.ones((4, 3)) * 0.5)["rgb"].shape == (4, 3)
-
-    _, loss_img = SimpleTrainer(make_default_target(32, 32), num_points=64).train(
-        iterations=2, log_every=2
-    )
-    assert np.isfinite(loss_img)
-
-    m_inf = run_inference_demo(
-        output_dir=tmp_path / "inf", width=48, height=48, num_views=1, sh_compression="32b"
-    )
-    assert m_inf["sh_bytes_per_gaussian"] <= 32.1
-
-    gaussians = _synthetic_gaussians(num_points=64)
-    cam = ColmapCamera(
-        world_to_camera=np.eye(4, dtype=np.float32)
-        + np.array([[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 3.2], [0, 0, 0, 0]], dtype=np.float32),
-        fx=48.0,
-        fy=48.0,
-        cx=24.0,
-        cy=24.0,
-        width=48,
-        height=48,
-    )
-    assert UnifiedViewerRenderer(gaussians, mode="3dgs").render(cam).shape == (48, 48, 3)
-
-    r3 = run_training(Train3DConfig(max_steps=2, use_bilateral_grid=True, log_every=2))
-    r2 = run_training(
-        Train3DConfig(method="2dgs", max_steps=2, normal_start_iter=0, dist_start_iter=0)
-    )
-    rd = run_dynamic_training(
-        DynConfig(
-            coarse_steps=1,
-            fine_steps=2,
-            num_frames=3,
-            width=32,
-            height=32,
-            init_max_points=64,
-            log_every=3,
-        )
-    )
-    assert np.isfinite(r3["loss"]) and np.isfinite(r2["loss"]) and np.isfinite(rd["loss"])

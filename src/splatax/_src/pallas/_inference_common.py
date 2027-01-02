@@ -32,11 +32,9 @@ from ..constants import (
 )
 from ._ptx import (
     _memref_ptr,
-    _ptx_abs,
     _ptx_lg2_approx,
     _ptx_rcp_approx,
     _ptx_rsqrt_approx,
-    _ptx_sqrt_approx,
 )
 
 _LN2: float = 0.6931471805599453
@@ -56,9 +54,6 @@ _CULL_SIGMA_ABS: float = 1.0e-3
 
 
 _CULL_EXTENT_REL: float = 2.0e-3
-
-
-_CULL_EXTENT_ABS: float = 1.0e-3
 
 
 def _ptx_half2_pack(x: ir.Value, y: ir.Value) -> ir.Value:
@@ -254,68 +249,6 @@ def _mlir_eval_sh_bases_0_to_3(
                     ]
                 )
     return bv
-
-
-def _mlir_reaches_rect(
-    mx: ir.Value,
-    my: ir.Value,
-    c0: ir.Value,
-    c1: ir.Value,
-    c2: ir.Value,
-    op: ir.Value,
-    cx: ir.Value,
-    cy: ir.Value,
-    hx: float,
-    hy: float,
-) -> ir.Value:
-    """Return ``i1``: False only if Gaussian cannot reach ``alpha >= ALPHA_THRESHOLD`` in rect."""
-    f32 = ir.F32Type.get()
-    i1 = ir.IntegerType.get_signless(1)
-    c0_f = arith.constant(f32, 0.0)
-    c1_f = arith.constant(f32, 1.0)
-    c1_i1 = arith.constant(i1, 1)
-
-    cc = arith.mulf(c0, c2)
-    det = arith.subf(cc, arith.mulf(c1, c1))
-    # Conservative culling already carries 2e-3 relative margin >> 1-ULP SFU approx error.
-    inv = _ptx_rcp_approx(det)
-    s2_num = math_d.fma(
-        arith.constant(f32, float(2.0 * math.log(2.0))),
-        _ptx_lg2_approx(arith.mulf(op, arith.constant(f32, float(1.0 / ALPHA_THRESHOLD)))),
-        arith.constant(f32, float(2.0 * _CULL_SIGMA_ABS)),
-    )
-    s2_den = math_d.fma(arith.constant(f32, float(-_CULL_SIGMA_REL)), arith.mulf(cc, inv), c1_f)
-    s2 = arith.mulf(s2_num, _ptx_rcp_approx(s2_den))
-    s2_inv = arith.mulf(s2, inv)
-    rx = math_d.fma(
-        _ptx_sqrt_approx(arith.mulf(s2_inv, c2)),
-        arith.constant(f32, float(1.0 + _CULL_EXTENT_REL)),
-        arith.constant(f32, float(hx + _CULL_EXTENT_ABS)),
-    )
-    ry = math_d.fma(
-        _ptx_sqrt_approx(arith.mulf(s2_inv, c0)),
-        arith.constant(f32, float(1.0 + _CULL_EXTENT_REL)),
-        arith.constant(f32, float(hy + _CULL_EXTENT_ABS)),
-    )
-    pos_def = arith.andi(
-        arith.andi(
-            arith.cmpf(arith.CmpFPredicate.OGT, c0, c0_f),
-            arith.cmpf(arith.CmpFPredicate.OGT, det, c0_f),
-        ),
-        arith.cmpf(arith.CmpFPredicate.OLT, cc, arith.mulf(arith.constant(f32, _CULL_Q_MAX), det)),
-    )
-    out_box = arith.ori(
-        arith.ori(
-            arith.cmpf(arith.CmpFPredicate.OLT, s2, c0_f),
-            arith.cmpf(arith.CmpFPredicate.OGT, _ptx_abs(arith.subf(mx, cx)), rx),
-        ),
-        arith.cmpf(arith.CmpFPredicate.OGT, _ptx_abs(arith.subf(my, cy)), ry),
-    )
-    miss = arith.ori(
-        arith.cmpf(arith.CmpFPredicate.OLE, op, c0_f),
-        arith.andi(pos_def, out_box),
-    )
-    return arith.xori(miss, c1_i1)
 
 
 def _mlir_cull_limit_f16_safe(c0: ir.Value, c1: ir.Value, c2: ir.Value, op: ir.Value) -> ir.Value:

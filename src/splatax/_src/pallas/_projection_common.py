@@ -94,31 +94,3 @@ def _mlir_rot_spec2_bound(
     )
     frob2 = arith.addf(rn0, arith.addf(rn1, rn2))
     return arith.select(is_orth, arith.constant(f32, 1.005), frob2)
-
-
-def _mlir_cov_from_rot_scale(
-    q00: ir.Value,
-    q01: ir.Value,
-    q02: ir.Value,
-    q10: ir.Value,
-    q11: ir.Value,
-    q12: ir.Value,
-    q20: ir.Value,
-    q21: ir.Value,
-    q22: ir.Value,
-    sx: ir.Value,
-    sy: ir.Value,
-    sz: ir.Value,
-) -> tuple[ir.Value, ...]:
-    """Compute symmetric 3D covariance ``(s00, s01, s02, s11, s12, s22)`` from ``Q`` and ``s``."""
-    m00, m01, m02 = arith.mulf(q00, sx), arith.mulf(q01, sy), arith.mulf(q02, sz)
-    m10, m11, m12 = arith.mulf(q10, sx), arith.mulf(q11, sy), arith.mulf(q12, sz)
-    m20, m21, m22 = arith.mulf(q20, sx), arith.mulf(q21, sy), arith.mulf(q22, sz)
-    return (
-        math_d.fma(m00, m00, math_d.fma(m01, m01, arith.mulf(m02, m02))),
-        math_d.fma(m00, m10, math_d.fma(m01, m11, arith.mulf(m02, m12))),
-        math_d.fma(m00, m20, math_d.fma(m01, m21, arith.mulf(m02, m22))),
-        math_d.fma(m10, m10, math_d.fma(m11, m11, arith.mulf(m12, m12))),
-        math_d.fma(m10, m20, math_d.fma(m11, m21, arith.mulf(m12, m22))),
-        math_d.fma(m20, m20, math_d.fma(m21, m21, arith.mulf(m22, m22))),
-    )

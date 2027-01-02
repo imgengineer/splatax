@@ -93,11 +93,6 @@ def add(a, b):
 
 
 @cute.jit
-def sub(a, b):
-    return binary(a, b, "sub.rn.f16x2")
-
-
-@cute.jit
 def mul(a, b):
     return binary(a, b, "mul.rn.f16x2")
 
