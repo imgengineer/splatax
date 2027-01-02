@@ -269,12 +269,12 @@ def _emit_tiles_kernel(
     out_tile_keys: cute.Tensor,
     out_fids: cute.Tensor,
     n_entries: int,
-    n_gauss_per_img: int,
+    n_gauss_per_img: cutlass.Constexpr,
     ordered: cutlass.Constexpr,
     tile_size: int,
-    tile_width: int,
+    tile_width: cutlass.Constexpr,
     tile_height: int,
-    tile_n_bits: int,
+    tile_n_bits: cutlass.Constexpr,
     max_pairs: int,
     use_accutile: cutlass.Constexpr,
     has_vis_count: cutlass.Constexpr,
@@ -453,12 +453,12 @@ def _emit_tiles_accutile_kernel(
     out_tile_keys: cute.Tensor,
     out_fids: cute.Tensor,
     n_entries: int,
-    n_gauss_per_img: int,
+    n_gauss_per_img: cutlass.Constexpr,
     ordered: cutlass.Constexpr,
     tile_size: int,
-    tile_width: int,
+    tile_width: cutlass.Constexpr,
     tile_height: int,
-    tile_n_bits: int,
+    tile_n_bits: cutlass.Constexpr,
     max_pairs: int,
     tsm1: float,
     inv_ts: float,
@@ -469,6 +469,7 @@ def _emit_tiles_accutile_kernel(
     has_lp: cutlass.Constexpr,
     use_aos_geom: cutlass.Constexpr = False,
     inline_meta: cutlass.Constexpr = False,
+    multi_img: cutlass.Constexpr = False,
 ):
     """Hybrid AccuTile emitter: warp-staged 4x4 inline_meta + per-thread (<32) + warp-coop (>=32)."""
     tid, _, _ = cute.arch.thread_idx()
@@ -495,67 +496,92 @@ def _emit_tiles_accutile_kernel(
 
         if cutlass.const_expr(inline_meta):
             is_inl = raw_cnt < cutlass.Int32(0)
-            all_inl = cutlass.Uint32(cute.arch.vote_ballot_sync(is_inl)) == cutlass.Uint32(
-                0xFFFFFFFF
-            )
+            all_inl = cutlass.Uint32(
+                cute.arch.vote_ballot_sync(raw_cnt <= cutlass.Int32(0))
+            ) == cutlass.Uint32(0xFFFFFFFF)
             tw_m4 = tile_width - cutlass.Int32(4)
             if all_inl:
                 u_raw = cutlass.Uint32(raw_cnt)
                 t0 = cutlass.Int32(u_raw & cutlass.Uint32(0x7FFF))
-                mask = (u_raw >> cutlass.Uint32(15)) & cutlass.Uint32(0xFFFF)
+                mask = (
+                    (u_raw >> cutlass.Uint32(15)) & cutlass.Uint32(0xFFFF)
+                    if is_inl
+                    else cutlass.Uint32(0)
+                )
                 cnt_a = cutlass.Int32(cute.arch.popc(mask))
-                end_a = end_offsets_ord[j]
+                j_safe = cute.min(j, eff_n - cutlass.Int32(1))
+                end_a = end_offsets_ord[j_safe]
                 slot_a = end_a - cnt_a
-                fid_a = order[j] if cutlass.const_expr(ordered) else j
                 w_start = cute.arch.shuffle_sync(slot_a, 0)
                 w_end = cute.arch.shuffle_sync(end_a, 31)
                 w_tot = w_end - w_start
-                w_sm = warp * 512
-                rel_sl = slot_a - w_start
-                rem_m = mask
-                while rem_m != cutlass.Uint32(0):
-                    bit_i = cutlass.Int32(cute.arch.clz(cute.arch.brev(rem_m)))
-                    rem_m = rem_m & (rem_m - cutlass.Uint32(1))
-                    dy_i = bit_i >> cutlass.Int32(2)
-                    tk_i = t0 + bit_i + dy_i * tw_m4
-                    _store_tile_key(s_keys, w_sm + rel_sl, cutlass.Uint32(tk_i))
-                    s_fids[w_sm + rel_sl] = fid_a
-                    rel_sl += 1
-                cute.arch.sync_warp()
-                if w_start >= 0 and w_start < max_pairs:
-                    safe_tot = cute.min(w_tot, max_pairs - w_start)
-                    p = lane
-                    while p < safe_tot:
-                        g_sl = w_start + p
-                        out_tile_keys[g_sl] = s_keys[w_sm + p]
-                        out_fids[g_sl] = s_fids[w_sm + p]
-                        p += 32
+                if w_tot > 0 and w_start < max_pairs:
+                    w_sm = warp * 512
+                    if is_inl:
+                        fid_a = order[j] if cutlass.const_expr(ordered) else j
+                        prefix_a = cutlass.Uint32(0)
+                        if cutlass.const_expr(multi_img):
+                            i_a = vis_ids[fid_a] if cutlass.const_expr(has_compact_vis) else fid_a
+                            prefix_a = cutlass.Uint32(i_a // n_gauss_per_img) << cutlass.Uint32(
+                                tile_n_bits
+                            )
+                        rel_sl = slot_a - w_start
+                        rem_m = mask
+                        while rem_m != cutlass.Uint32(0):
+                            bit_i = cutlass.Int32(cute.arch.clz(cute.arch.brev(rem_m)))
+                            rem_m = rem_m & (rem_m - cutlass.Uint32(1))
+                            dy_i = bit_i >> cutlass.Int32(2)
+                            tk_i = cutlass.Uint32(t0 + bit_i + dy_i * tw_m4)
+                            if cutlass.const_expr(multi_img):
+                                tk_i = prefix_a | tk_i
+                            _store_tile_key(s_keys, w_sm + rel_sl, tk_i)
+                            s_fids[w_sm + rel_sl] = fid_a
+                            rel_sl += 1
+                    cute.arch.sync_warp()
+                    if w_start >= 0:
+                        safe_tot = cute.min(w_tot, max_pairs - w_start)
+                        p = lane
+                        while p < safe_tot:
+                            g_sl = w_start + p
+                            out_tile_keys[g_sl] = s_keys[w_sm + p]
+                            out_fids[g_sl] = s_fids[w_sm + p]
+                            p += 32
                 cnt = cutlass.Int32(0)
-            elif is_inl:
-                u_raw = cutlass.Uint32(raw_cnt)
-                t0 = cutlass.Int32(u_raw & cutlass.Uint32(0x7FFF))
-                mask = (u_raw >> cutlass.Uint32(15)) & cutlass.Uint32(0xFFFF)
-                cnt_b = cutlass.Int32(cute.arch.popc(mask))
-                g_sl = end_offsets_ord[j] - cnt_b
-                fid_b = order[j] if cutlass.const_expr(ordered) else j
-                rem_m = mask
-                while rem_m != cutlass.Uint32(0):
-                    bit_i = cutlass.Int32(cute.arch.clz(cute.arch.brev(rem_m)))
-                    rem_m = rem_m & (rem_m - cutlass.Uint32(1))
-                    dy_i = bit_i >> cutlass.Int32(2)
-                    tk_i = t0 + bit_i + dy_i * tw_m4
-                    if g_sl >= 0 and g_sl < max_pairs:
-                        _store_tile_key(out_tile_keys, g_sl, cutlass.Uint32(tk_i))
-                        out_fids[g_sl] = fid_b
-                    g_sl += 1
-                cnt = cutlass.Int32(0)
+            else:
+                if is_inl:
+                    u_raw = cutlass.Uint32(raw_cnt)
+                    t0 = cutlass.Int32(u_raw & cutlass.Uint32(0x7FFF))
+                    mask = (u_raw >> cutlass.Uint32(15)) & cutlass.Uint32(0xFFFF)
+                    cnt_b = cutlass.Int32(cute.arch.popc(mask))
+                    g_sl = end_offsets_ord[j] - cnt_b
+                    fid_b = order[j] if cutlass.const_expr(ordered) else j
+                    prefix_b = cutlass.Uint32(0)
+                    if cutlass.const_expr(multi_img):
+                        i_b = vis_ids[fid_b] if cutlass.const_expr(has_compact_vis) else fid_b
+                        prefix_b = cutlass.Uint32(i_b // n_gauss_per_img) << cutlass.Uint32(
+                            tile_n_bits
+                        )
+                    rem_m = mask
+                    while rem_m != cutlass.Uint32(0):
+                        bit_i = cutlass.Int32(cute.arch.clz(cute.arch.brev(rem_m)))
+                        rem_m = rem_m & (rem_m - cutlass.Uint32(1))
+                        dy_i = bit_i >> cutlass.Int32(2)
+                        tk_i = cutlass.Uint32(t0 + bit_i + dy_i * tw_m4)
+                        if cutlass.const_expr(multi_img):
+                            tk_i = prefix_b | tk_i
+                        if g_sl >= 0 and g_sl < max_pairs:
+                            _store_tile_key(out_tile_keys, g_sl, tk_i)
+                            out_fids[g_sl] = fid_b
+                        g_sl += 1
+                    cnt = cutlass.Int32(0)
 
+        large_min: cutlass.Constexpr = 16 if inline_meta else 32
         if cnt > 0:
             offset = end_offsets_ord[j] - cnt
             fid_val = order[j] if cutlass.const_expr(ordered) else j
 
-        # Fast zero-SMEM per-thread path for small Gaussians (0 < cnt < 32).
-        if cnt > 0 and cnt < 32:
+        # Fast zero-SMEM per-thread path for small Gaussians (0 < cnt < large_min).
+        if cnt > 0 and cnt < large_min:
             i_val = vis_ids[fid_val] if cutlass.const_expr(has_compact_vis) else fid_val
             img_id = i_val // n_gauss_per_img
             if cutlass.const_expr(has_ell or has_lp):
@@ -617,8 +643,10 @@ def _emit_tiles_accutile_kernel(
                     True,
                 )
 
-        # Zero-SMEM 32-lane warp-cooperative v-coalesced emit for giant Gaussians (cnt >= 32).
-        big_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(cnt >= 32))
+        # 32-lane warp-cooperative emit for large Gaussians (cnt >= large_min).
+        # When inline_meta=True, reuse the already-allocated 512-entry per-warp SMEM staging
+        # buffer for 100% coalesced global flushes across all 32 strips at once.
+        big_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(cnt >= large_min))
         while big_mask != cutlass.Uint32(0):
             src_l = cutlass.Int32(cute.arch.clz(cute.arch.brev(big_mask)))
             big_mask = big_mask & (big_mask - cutlass.Uint32(1))
@@ -875,29 +903,95 @@ def _emit_tiles_accutile_kernel(
                                     pref_u = inc_u - len_u
                                     chunk_tot = cute.arch.shuffle_sync(inc_u, 31)
 
-                                    u_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(len_u > 0))
-                                    while u_mask != cutlass.Uint32(0):
-                                        ul = cutlass.Int32(cute.arch.clz(cute.arch.brev(u_mask)))
-                                        u_mask = u_mask & (u_mask - cutlass.Uint32(1))
-                                        u_cur = u_base + ul
-                                        fu = cute.arch.shuffle_sync(first_u, ul)
-                                        lu = cute.arch.shuffle_sync(len_u, ul)
-                                        pu = cute.arch.shuffle_sync(pref_u, ul)
-                                        base_s = cur_off + pu
-                                        p = lane
-                                        while p < lu:
-                                            slot = base_s + p
-                                            if slot >= 0 and slot < max_pairs:
-                                                v_cur = fu + p
-                                                tid_v = (
-                                                    u_cur * tile_width + v_cur
-                                                    if is_y
-                                                    else v_cur * tile_width + u_cur
+                                    if chunk_tot > 0:
+                                        if cutlass.const_expr(inline_meta):
+                                            if chunk_tot <= 512:
+                                                w_sm = warp * 512
+                                                if len_u > 0:
+                                                    for v_off in range(len_u):
+                                                        v_cur = first_u + v_off
+                                                        tid_v = (
+                                                            u * tile_width + v_cur
+                                                            if is_y
+                                                            else v_cur * tile_width + u
+                                                        )
+                                                        s_pos = w_sm + pref_u + v_off
+                                                        _store_tile_key(
+                                                            s_keys,
+                                                            s_pos,
+                                                            prefix_l | cutlass.Uint32(tid_v),
+                                                        )
+                                                        s_fids[s_pos] = fid_l
+                                                cute.arch.sync_warp()
+                                                if cur_off >= 0 and cur_off < max_pairs:
+                                                    safe_tot = cute.min(
+                                                        chunk_tot, max_pairs - cur_off
+                                                    )
+                                                    p = lane
+                                                    while p < safe_tot:
+                                                        slot = cur_off + p
+                                                        out_tile_keys[slot] = s_keys[w_sm + p]
+                                                        out_fids[slot] = s_fids[w_sm + p]
+                                                        p += 32
+                                                cute.arch.sync_warp()
+                                            else:
+                                                u_mask = cutlass.Uint32(
+                                                    cute.arch.vote_ballot_sync(len_u > 0)
                                                 )
-                                                key_v = prefix_l | cutlass.Uint32(tid_v)
-                                                _store_tile_key(out_tile_keys, slot, key_v)
-                                                out_fids[slot] = fid_l
-                                            p += 32
+                                                while u_mask != cutlass.Uint32(0):
+                                                    ul = cutlass.Int32(
+                                                        cute.arch.clz(cute.arch.brev(u_mask))
+                                                    )
+                                                    u_mask = u_mask & (u_mask - cutlass.Uint32(1))
+                                                    u_cur = u_base + ul
+                                                    fu = cute.arch.shuffle_sync(first_u, ul)
+                                                    lu = cute.arch.shuffle_sync(len_u, ul)
+                                                    pu = cute.arch.shuffle_sync(pref_u, ul)
+                                                    base_s = cur_off + pu
+                                                    p = lane
+                                                    while p < lu:
+                                                        slot = base_s + p
+                                                        if slot >= 0 and slot < max_pairs:
+                                                            v_cur = fu + p
+                                                            tid_v = (
+                                                                u_cur * tile_width + v_cur
+                                                                if is_y
+                                                                else v_cur * tile_width + u_cur
+                                                            )
+                                                            key_v = prefix_l | cutlass.Uint32(tid_v)
+                                                            _store_tile_key(
+                                                                out_tile_keys, slot, key_v
+                                                            )
+                                                            out_fids[slot] = fid_l
+                                                        p += 32
+                                        else:
+                                            u_mask = cutlass.Uint32(
+                                                cute.arch.vote_ballot_sync(len_u > 0)
+                                            )
+                                            while u_mask != cutlass.Uint32(0):
+                                                ul = cutlass.Int32(
+                                                    cute.arch.clz(cute.arch.brev(u_mask))
+                                                )
+                                                u_mask = u_mask & (u_mask - cutlass.Uint32(1))
+                                                u_cur = u_base + ul
+                                                fu = cute.arch.shuffle_sync(first_u, ul)
+                                                lu = cute.arch.shuffle_sync(len_u, ul)
+                                                pu = cute.arch.shuffle_sync(pref_u, ul)
+                                                base_s = cur_off + pu
+                                                p = lane
+                                                while p < lu:
+                                                    slot = base_s + p
+                                                    if slot >= 0 and slot < max_pairs:
+                                                        v_cur = fu + p
+                                                        tid_v = (
+                                                            u_cur * tile_width + v_cur
+                                                            if is_y
+                                                            else v_cur * tile_width + u_cur
+                                                        )
+                                                        key_v = prefix_l | cutlass.Uint32(tid_v)
+                                                        _store_tile_key(out_tile_keys, slot, key_v)
+                                                        out_fids[slot] = fid_l
+                                                    p += 32
                                     cur_off += chunk_tot
                                     u_base += 32
 
@@ -919,12 +1013,12 @@ def launch_emit_tiles(
     out_fids: cute.Tensor,
     *,
     n_entries: int,
-    n_gauss_per_img: int,
+    n_gauss_per_img: cutlass.Constexpr,
     ordered: cutlass.Constexpr,
     tile_size: int,
-    tile_width: int,
+    tile_width: cutlass.Constexpr,
     tile_height: int,
-    tile_n_bits: int,
+    tile_n_bits: cutlass.Constexpr,
     max_pairs: int,
     tsm1: float,
     inv_ts: float,
@@ -937,6 +1031,7 @@ def launch_emit_tiles(
     has_lp: cutlass.Constexpr = False,
     use_aos_geom: cutlass.Constexpr = False,
     inline_meta: cutlass.Constexpr = False,
+    multi_img: cutlass.Constexpr = False,
 ):
     if cutlass.const_expr(use_accutile and (not coalesced_emit or has_ell or has_lp)):
         _emit_tiles_accutile_kernel(
@@ -969,6 +1064,7 @@ def launch_emit_tiles(
             has_lp,
             use_aos_geom,
             inline_meta,
+            multi_img,
         ).launch(grid=[(n_entries + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream)
     else:
         _emit_tiles_kernel(

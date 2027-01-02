@@ -141,6 +141,7 @@ def _get_emit_call(
     inv_lp_sq: float = 0.0,
     use_aos_geom: bool = False,
     inline_meta: bool = False,
+    multi_img: bool = False,
 ):
     from cutlass.jax import cutlass_call
 
@@ -173,6 +174,7 @@ def _get_emit_call(
         has_lp=has_lp,
         use_aos_geom=use_aos_geom,
         inline_meta=inline_meta,
+        multi_img=multi_img,
     )
 
 
@@ -262,11 +264,9 @@ def should_use_inline_meta_3dgs_cute(
         and not has_ell
         and not has_lp
         and not x64
-        and n_imgs_total == 1
         and tile_width * tile_height <= 32767
         and num_tile_keys <= 65534
         and use_radix
-        and n_entries >= _COMPACT_VIS_IDS_MIN
         and not eff_coalesced
     )
 
@@ -389,12 +389,13 @@ def isect_tiles_cute(
         )
         counts = count_call(m2d_1d, rad_1d, con_1d, opa_1d, ell_1d)
 
-    def _plain_counts() -> Array:
-        if not use_inline_meta:
-            return counts
-        u = counts.astype(jnp.uint32)
+    def _decode_inline(raw: Array) -> Array:
+        u = raw.astype(jnp.uint32)
         m = jnp.bitwise_and(jnp.right_shift(u, jnp.uint32(15)), jnp.uint32(0xFFFF))
-        return jnp.where(counts < 0, jax.lax.population_count(m).astype(jnp.int32), counts)
+        return jnp.where(raw < 0, jax.lax.population_count(m).astype(jnp.int32), raw)
+
+    def _plain_counts() -> Array:
+        return _decode_inline(counts) if use_inline_meta else counts
 
     # Depth-first ordering: for large scenes (>= _COMPACT_VIS_IDS_MIN), visible-only compaction +
     # dynamic-count CuTe depth radix sort saves 150-255 us/step over full-N CUB sort.
@@ -421,7 +422,8 @@ def isect_tiles_cute(
             (dep_1d, jnp.arange(n_entries, dtype=jnp.int32)), num_keys=1, is_stable=True
         )
         counts_ord = counts[order]
-        end_offsets_ord = _isect_end_offsets(counts_ord, tile_width * tile_height)
+        counts_for_scan = _decode_inline(counts_ord) if use_inline_meta else counts_ord
+        end_offsets_ord = _isect_end_offsets(counts_for_scan, tile_width * tile_height)
         pair_count = end_offsets_ord[-1]
         vis_count_arg = jnp.zeros((1,), dtype=jnp.int32)
         has_vis_count = False
@@ -552,6 +554,7 @@ def isect_tiles_cute(
             inv_lp_sq=inv_lp_sq,
             use_aos_geom=use_aos_geom,
             inline_meta=use_inline_meta,
+            multi_img=n_imgs_total > 1,
         )
         tile_keys, flatten_ids = emit_call(
             m2d_1d,
