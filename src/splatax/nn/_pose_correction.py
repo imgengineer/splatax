@@ -5,9 +5,7 @@
 
 from __future__ import annotations
 
-import jax
 import jax.numpy as jnp
-from flax import nnx
 from jax import Array
 
 from .._src.cameras import Cameras
@@ -53,35 +51,9 @@ def correct_poses(embeds: Array, cameras: Cameras, view_ids: Array) -> Cameras:
     )
 
 
-class PoseCorrection(nnx.Module):
-    """A learned motion of each view, which corrects the pose of its camera.
-
-    Args:
-        num_views: Number of views.
-        init: Initializer of the motions. By default, they are zero and keep the poses.
-        rngs: Random keys for ``init``.
-
-    Attributes:
-        embeds: Motions in the form that :func:`correct_poses` takes, ``(num_views, 9)``.
-    """
-
-    def __init__(
-        self,
-        num_views: int,
-        *,
-        init: nnx.Initializer = nnx.initializers.zeros,
-        rngs: nnx.Rngs | None = None,
-    ) -> None:
-        key = jax.random.key(0) if rngs is None else rngs.params()
-        self.embeds = nnx.Param(init(key, (num_views, 9), jnp.float32))
-
-    def __call__(self, cameras: Cameras, view_ids: Array) -> Cameras:
-        """Move ``C`` cameras by the corrections of the views ``view_ids``, ``(C,)``."""
-        return correct_poses(self.embeds.get_value(), cameras, view_ids)
-
-    def regularization_loss(self) -> Array:
-        """Mean of the squared entries of the motions."""
-        return jnp.mean(self.embeds.get_value() ** 2)
+def _initial_pose_embeds(num_views: int) -> Array:
+    """Zero per-view pose-correction embeddings ``(num_views, 9)``."""
+    return jnp.zeros((num_views, 9), dtype=jnp.float32)
 
 
-__all__ = ["PoseCorrection", "correct_poses", "rotation_6d_to_matrix"]
+__all__ = ["correct_poses", "rotation_6d_to_matrix"]

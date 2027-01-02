@@ -12,10 +12,10 @@ from typing import get_args
 
 import jax
 import jax.numpy as jnp
-from flax import struct
 from jax import Array
 
 from .._src.constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND
+from .._src.pytree import PyTreeNode, field
 from ..gaussians import ActivatedGaussians, Gaussians
 from ..rendering._common import sh_coefficients, sh_degree_of
 from ..rendering._config import RenderConfig
@@ -25,7 +25,7 @@ _FLOAT16_MAX = float(jnp.finfo(jnp.float16).max)
 _BLOCK = 128
 
 
-class PackedGaussians(struct.PyTreeNode):
+class PackedGaussians(PyTreeNode):
     """``N`` Gaussians in the form that :func:`~splatax.inference.render` reads.
 
     An immutable pytree made by :func:`~splatax.inference.pack`.
@@ -49,8 +49,8 @@ class PackedGaussians(struct.PyTreeNode):
     colors: Array
     sh_scales: Array | None
     block_bounds: Array
-    sh_degree: int | None = struct.field(pytree_node=False)
-    sh_compression: SHCompression = struct.field(pytree_node=False)
+    sh_degree: int | None = field(pytree_node=False)
+    sh_compression: SHCompression = field(pytree_node=False)
 
     @property
     def num_gaussians(self) -> int:

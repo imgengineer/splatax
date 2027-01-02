@@ -15,10 +15,10 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-from flax import struct
 from jax import Array
 
 from .._src.cameras import FThetaPolynomialType, WindshieldDistortion, _eval_bivariate_poly
+from .._src.pytree import PyTreeNode, field
 
 _EPS = 1e-12
 
@@ -66,7 +66,7 @@ def _scaled_center(center: Array, scale: Array, offset: Array) -> Array:
     return (center + 0.5) * scale - 0.5 - offset
 
 
-class OpenCVPinholeProjection(struct.PyTreeNode):
+class OpenCVPinholeProjection(PyTreeNode):
     """Pinhole projection with the radial, tangential and thin prism distortion of OpenCV.
 
     Attributes:
@@ -83,7 +83,7 @@ class OpenCVPinholeProjection(struct.PyTreeNode):
     radial_coeffs: Array
     tangential_coeffs: Array
     thin_prism_coeffs: Array
-    resolution: tuple[int, int] = struct.field(pytree_node=False)
+    resolution: tuple[int, int] = field(pytree_node=False)
 
     def validate(self) -> None:
         """Raise ``ValueError`` for parameters with wrong shapes."""
@@ -170,7 +170,7 @@ class OpenCVPinholeProjection(struct.PyTreeNode):
         )
 
 
-class OpenCVFisheyeProjection(struct.PyTreeNode):
+class OpenCVFisheyeProjection(PyTreeNode):
     """Equidistant fisheye projection of OpenCV.
 
     Attributes:
@@ -190,10 +190,10 @@ class OpenCVFisheyeProjection(struct.PyTreeNode):
     focal_length: Array
     forward_poly: Array
     approx_backward_factor: Array
-    resolution: tuple[int, int] = struct.field(pytree_node=False)
-    newton_iterations: int = struct.field(pytree_node=False, default=10)
-    max_angle: float = struct.field(pytree_node=False, default=math.pi / 2)
-    min_2d_norm: float = struct.field(pytree_node=False, default=1e-6)
+    resolution: tuple[int, int] = field(pytree_node=False)
+    newton_iterations: int = field(pytree_node=False, default=10)
+    max_angle: float = field(pytree_node=False, default=math.pi / 2)
+    min_2d_norm: float = field(pytree_node=False, default=1e-6)
 
     def validate(self) -> None:
         """Raise ``ValueError`` for parameters with wrong shapes."""
@@ -268,7 +268,7 @@ def _ray_at_angle(theta: Array, direction: Array, central: Array) -> Array:
     return jnp.where(central[..., None], axis, _normalize(ray))
 
 
-class FThetaProjection(struct.PyTreeNode):
+class FThetaProjection(PyTreeNode):
     """Fisheye projection with polynomials between angle and distance.
 
     Attributes:
@@ -291,13 +291,13 @@ class FThetaProjection(struct.PyTreeNode):
     pixeldist_to_angle_poly: Array
     angle_to_pixeldist_poly: Array
     A: Array
-    resolution: tuple[int, int] = struct.field(pytree_node=False)
-    reference_poly: FThetaPolynomialType = struct.field(
+    resolution: tuple[int, int] = field(pytree_node=False)
+    reference_poly: FThetaPolynomialType = field(
         pytree_node=False, default=FThetaPolynomialType.PIXELDIST_TO_ANGLE
     )
-    newton_iterations: int = struct.field(pytree_node=False, default=3)
-    max_angle: float = struct.field(pytree_node=False, default=math.pi / 2)
-    min_2d_norm: float = struct.field(pytree_node=False, default=1e-6)
+    newton_iterations: int = field(pytree_node=False, default=3)
+    max_angle: float = field(pytree_node=False, default=math.pi / 2)
+    min_2d_norm: float = field(pytree_node=False, default=1e-6)
 
     def validate(self) -> None:
         """Raise ``ValueError`` for parameters with wrong shapes."""

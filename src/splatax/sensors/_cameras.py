@@ -10,15 +10,15 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-from flax import struct
 from jax import Array
 
 from .._src.cameras import ShutterType, WindshieldDistortion
+from .._src.pytree import PyTreeNode, field
 from ..geometry import DynamicPose, Pose
 from ._projections import CameraProjection, through_windshield
 
 
-class Camera(struct.PyTreeNode):
+class Camera(PyTreeNode):
     """A camera as an immutable pytree of its parameters.
 
     Attributes:
@@ -29,7 +29,7 @@ class Camera(struct.PyTreeNode):
 
     projection: CameraProjection
     windshield: WindshieldDistortion | None = None
-    shutter: ShutterType = struct.field(pytree_node=False, default=ShutterType.GLOBAL)
+    shutter: ShutterType = field(pytree_node=False, default=ShutterType.GLOBAL)
 
     @property
     def resolution(self) -> tuple[int, int]:

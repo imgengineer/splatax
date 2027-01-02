@@ -10,15 +10,15 @@ import math
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax import struct
 from jax import Array
 
+from ._src.pytree import PyTreeNode
 from .data._points import knn_scale_init
 
 _SH_C0 = 0.28209479177387814
 
 
-class ActivatedGaussians(struct.PyTreeNode):
+class ActivatedGaussians(PyTreeNode):
     """Gaussians given by the values that rendering uses.
 
     :func:`~splatax.render` takes them in place of :class:`Gaussians`, for example when a network
@@ -41,7 +41,7 @@ class ActivatedGaussians(struct.PyTreeNode):
     shN: Array | None = None
 
 
-class Gaussians(struct.PyTreeNode):
+class Gaussians(PyTreeNode):
     """``N`` Gaussians with unconstrained parameters.
 
     An immutable pytree that ``jax.grad`` and Optax work on directly. Scales are stored as

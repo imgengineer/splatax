@@ -10,16 +10,16 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-from flax import struct
 from jax import Array
 
 from .._src import ops
 from .._src.backend import use_cute, use_pallas
 from .._src.lidar import SpinningLidar
 from .._src.pure_jax.isect import _build_sparse_tile_layout, _isect_tiles_sparse
+from .._src.pytree import PyTreeNode, field
 
 
-class TileIntersections(struct.PyTreeNode):
+class TileIntersections(PyTreeNode):
     """The Gaussians that each tile composites, from front to back.
 
     Attributes:
@@ -45,12 +45,12 @@ class TileIntersections(struct.PyTreeNode):
     num_pairs: Array
     required: Array
     overflow: Array
-    width: int = struct.field(pytree_node=False)
-    height: int = struct.field(pytree_node=False)
-    tile_size: int = struct.field(pytree_node=False)
+    width: int = field(pytree_node=False)
+    height: int = field(pytree_node=False)
+    tile_size: int = field(pytree_node=False)
 
 
-class PixelSubset(struct.PyTreeNode):
+class PixelSubset(PyTreeNode):
     """Selected pixels of ``n_images`` images, grouped by tile.
 
     Attributes:
@@ -71,10 +71,10 @@ class PixelSubset(struct.PyTreeNode):
     pixel_masks: Array
     last_pixels: Array
     order: Array
-    n_images: int = struct.field(pytree_node=False)
-    width: int = struct.field(pytree_node=False)
-    height: int = struct.field(pytree_node=False)
-    tile_size: int = struct.field(pytree_node=False)
+    n_images: int = field(pytree_node=False)
+    width: int = field(pytree_node=False)
+    height: int = field(pytree_node=False)
+    tile_size: int = field(pytree_node=False)
 
     @classmethod
     def create(
@@ -105,7 +105,7 @@ class PixelSubset(struct.PyTreeNode):
         return cls(tile_ids, masks, last_pixels, order, n_images, width, height, tile_size)
 
 
-class SparseTileIntersections(struct.PyTreeNode):
+class SparseTileIntersections(PyTreeNode):
     """The Gaussians that each tile of a :class:`PixelSubset` composites, from front to back.
 
     Attributes:

@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
-from flax import struct
 from jax import Array
 from jax.typing import ArrayLike
 
+from .._src.pytree import PyTreeNode
 from ._quaternion import (
     quat_conjugate,
     quat_from_matrix,
@@ -23,7 +23,7 @@ from ._quaternion import (
 )
 
 
-class Pose(struct.PyTreeNode):
+class Pose(PyTreeNode):
     """Rigid transforms, for example from the frame of a sensor to the world.
 
     An immutable pytree. ``a @ b`` applies ``b`` first. Leading dimensions broadcast.
@@ -88,7 +88,7 @@ class Pose(struct.PyTreeNode):
         return quat_rotate(quat_normalize(self.rotation), directions)
 
 
-class DynamicPose(struct.PyTreeNode):
+class DynamicPose(PyTreeNode):
     """Motion with constant velocity from one pose to another.
 
     Attributes:

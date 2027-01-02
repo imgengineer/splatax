@@ -8,10 +8,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal, get_args
 
-from flax import struct
 from jax import Array
 
 from .._src.cameras import UnscentedTransform
+from .._src.pytree import PyTreeNode
 from ..ops._tiles import TileIntersections
 
 RenderMethod = Literal["3dgs", "2dgs", "3dgut"]
@@ -153,7 +153,7 @@ class RenderConfig:
         return 8 if self.method == "3dgut" and min(width, height) < 1080 else 16
 
 
-class RenderInfo(struct.PyTreeNode):
+class RenderInfo(PyTreeNode):
     """Projected Gaussians of a rendered image, returned with ``RenderConfig(info=True)``.
 
     The arrays hold zeros for Gaussians that are not visible.
@@ -184,7 +184,7 @@ class RenderInfo(struct.PyTreeNode):
     tiles: TileIntersections
 
 
-class RenderOutput(struct.PyTreeNode):
+class RenderOutput(PyTreeNode):
     """Images returned by :func:`~splatax.render`.
 
     ``...`` stands for the batch dimensions of the Gaussians. Images that

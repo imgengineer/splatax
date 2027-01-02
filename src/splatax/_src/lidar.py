@@ -12,8 +12,9 @@ from enum import Enum
 
 import jax.numpy as jnp
 import numpy as np
-from flax import struct
 from jax import Array
+
+from .pytree import PyTreeNode, field
 
 
 class SpinningDirection(Enum):
@@ -77,7 +78,7 @@ class FOV:
         return self.start - self.span
 
 
-class LidarTiling(struct.PyTreeNode):
+class LidarTiling(PyTreeNode):
     """Angular tile layout of a :class:`SpinningLidar`.
 
     The fields of view are divided into ``n_bins_elevation`` by ``n_bins_azimuth`` tiles, with
@@ -104,8 +105,8 @@ class LidarTiling(struct.PyTreeNode):
     cdf_dense_ray_mask: Array
     tiles_pack_info: Array
     tiles_to_elements_map: Array
-    n_bins_azimuth: int = struct.field(pytree_node=False)
-    n_bins_elevation: int = struct.field(pytree_node=False)
+    n_bins_azimuth: int = field(pytree_node=False)
+    n_bins_elevation: int = field(pytree_node=False)
 
     @property
     def cdf_resolution_elevation(self) -> int:
@@ -118,7 +119,7 @@ class LidarTiling(struct.PyTreeNode):
         return int(self.cdf_dense_ray_mask.shape[-1]) - 1
 
 
-class SpinningLidar(struct.PyTreeNode):
+class SpinningLidar(PyTreeNode):
     """Spinning LiDAR with one elevation and one azimuth offset per row.
 
     A pytree with the lookup tables needed for rendering; build it with :meth:`create`.
@@ -144,10 +145,10 @@ class SpinningLidar(struct.PyTreeNode):
     row_azimuth_offsets_rad: Array
     angles_to_columns_map: Array
     tiling: LidarTiling
-    fov_vert_rad: FOV = struct.field(pytree_node=False)
-    fov_horiz_rad: FOV = struct.field(pytree_node=False)
-    fov_eps_rad: float = struct.field(pytree_node=False)
-    spinning_direction: SpinningDirection = struct.field(pytree_node=False)
+    fov_vert_rad: FOV = field(pytree_node=False)
+    fov_horiz_rad: FOV = field(pytree_node=False)
+    fov_eps_rad: float = field(pytree_node=False)
+    spinning_direction: SpinningDirection = field(pytree_node=False)
 
     @classmethod
     def create(

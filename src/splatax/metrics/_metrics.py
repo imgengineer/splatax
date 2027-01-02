@@ -27,11 +27,11 @@ from typing import Any, Literal
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax import struct
 from jax import Array
 
 from .._src.compilation import jit
 from .._src.numerics import NO_AUTOTUNING
+from .._src.pytree import PyTreeNode, field
 from ._color_correct import color_correct_quadratic
 
 #: LPIPS backbones accepted by :class:`LPIPS`, either ``"alex"`` (AlexNet) or ``"vgg"`` (VGG16).
@@ -63,16 +63,16 @@ _VGG_TORCH_STAGES: tuple[tuple[tuple[int, int] | None, tuple[tuple[int, int, int
 )
 
 
-class _ConvOp(struct.PyTreeNode):
+class _ConvOp(PyTreeNode):
     weight: Array | np.ndarray  # [O, I, kH, kW]
     bias: Array | np.ndarray  # [O]
-    stride: int = struct.field(pytree_node=False, default=1)
-    padding: int | Literal["SAME"] = struct.field(pytree_node=False, default="SAME")
+    stride: int = field(pytree_node=False, default=1)
+    padding: int | Literal["SAME"] = field(pytree_node=False, default="SAME")
 
 
-class _LPIPSStage(struct.PyTreeNode):
-    pool_kernel: int | None = struct.field(pytree_node=False)
-    pool_stride: int | None = struct.field(pytree_node=False)
+class _LPIPSStage(PyTreeNode):
+    pool_kernel: int | None = field(pytree_node=False)
+    pool_stride: int | None = field(pytree_node=False)
     convs: tuple[_ConvOp, ...]
     lin_weight: Array | np.ndarray  # [C_out]
 

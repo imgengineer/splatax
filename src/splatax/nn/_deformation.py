@@ -11,7 +11,10 @@ import itertools
 from flax import nnx
 from jax import Array
 
+from .._src.pytree import register_flax_serialization
 from ..gaussians import Gaussians
+
+register_flax_serialization()
 
 
 class DeformNetwork(nnx.Module):

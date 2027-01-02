@@ -14,6 +14,10 @@ import jax.numpy as jnp
 from flax import nnx
 from jax import Array
 
+from .._src.pytree import register_flax_serialization
+
+register_flax_serialization()
+
 _AXES = tuple(itertools.combinations(range(4), 2))  # xy, xz, xt, yz, yt, zt
 
 

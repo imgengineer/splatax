@@ -12,7 +12,6 @@ from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
-from flax import struct
 from jax import Array
 from jax.typing import DTypeLike
 
@@ -20,6 +19,7 @@ from .._src.backend import use_cute, use_pallas
 from .._src.cameras import Cameras
 from .._src.ops.intersection import encode_tile_offsets, intersect_tiles
 from .._src.ops.rasterization import rasterize_3dgs
+from .._src.pytree import PyTreeNode
 from ..gaussians import ActivatedGaussians
 from ..rendering._capacity import render_compiled
 from ..rendering._config import RenderConfig
@@ -38,7 +38,7 @@ _SETTINGS = (
 )
 
 
-class InferenceOutput(struct.PyTreeNode):
+class InferenceOutput(PyTreeNode):
     """Image returned by :func:`~splatax.inference.render`.
 
     Attributes:

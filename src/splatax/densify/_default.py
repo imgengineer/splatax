@@ -11,16 +11,16 @@ import math
 from typing import Any, TypeVar
 
 import jax.numpy as jnp
-from flax import struct
 from jax import Array
 
+from .._src.pytree import PyTreeNode, field
 from ._ops_common import apply_change, find_gaussians, reset_opacities
 from ._ops_default import RefinementLimits, plan_refinement
 
 _Params = TypeVar("_Params")
 
 
-class DefaultStats(struct.PyTreeNode):
+class DefaultStats(PyTreeNode):
     """Statistics of the training steps since the last refinement.
 
     Attributes:
@@ -34,7 +34,7 @@ class DefaultStats(struct.PyTreeNode):
     grad2d: Array
     count: Array
     radii: Array | None = None
-    num_initial: int = struct.field(pytree_node=False, default=0)
+    num_initial: int = field(pytree_node=False, default=0)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

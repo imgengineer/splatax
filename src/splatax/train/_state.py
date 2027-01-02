@@ -13,11 +13,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-from flax import nnx, struct
 from jax import Array
 
 from .._src.backend import use_pallas
 from .._src.compilation import zeros
+from .._src.pytree import PyTreeNode, field
 from ..densify import (
     DefaultStats,
     DefaultStrategy,
@@ -28,7 +28,9 @@ from ..densify import (
 from ..densify._ops_mcmc import num_new_gaussians
 from ..densify._padding import resized, resized_gaussians
 from ..gaussians import Gaussians
-from ..nn import PPISP, BilateralGrid, PoseCorrection
+from ..nn._bilateral_grid import _initial_bilateral_grid
+from ..nn._pose_correction import _initial_pose_embeds
+from ..nn._ppisp import _initial_ppisp_params
 from ..optim._selective_adam import MomentStorage, moment_specs
 from ._config import Storage, TrainConfig
 from ._pairs import PairBuffer, empty_record
@@ -53,7 +55,7 @@ class AuxState(NamedTuple):
     post_opt_state: Any = None
 
 
-class TrainState(struct.PyTreeNode):
+class TrainState(PyTreeNode):
     """Model, optimizer and strategy between two training steps.
 
     An immutable pytree that :func:`create_state` makes and :func:`train_step` maps to the next one.
@@ -101,8 +103,8 @@ class TrainState(struct.PyTreeNode):
     sorted_at: int
     planned_capacity: int
     pairs: PairBuffer
-    config: TrainConfig = struct.field(pytree_node=False)
-    scene_scale: float = struct.field(pytree_node=False)
+    config: TrainConfig = field(pytree_node=False)
+    scene_scale: float = field(pytree_node=False)
 
     @property
     def gaussians(self) -> Gaussians:
@@ -250,7 +252,8 @@ def empty_stats(
     has_stats = uses_stats(config, step)
     is_used = (has_stats, has_stats, uses_radii(config, step))
     specs = [((capacity if used else 1,), jnp.float32) for used in is_used]
-    return DefaultStats(*zeros(device, *specs), num_initial)
+    grad2d, count, radii = zeros(device, *specs)
+    return DefaultStats(grad2d, count, radii, num_initial)
 
 
 def pose_optimizer(learning_rate: float, weight_decay: float) -> optax.GradientTransformation:
@@ -269,12 +272,12 @@ def post_learning_rate(config: TrainConfig) -> float:
 def _initial_aux(config: TrainConfig, num_views: int, num_cameras: int) -> AuxState:
     pose = post = pose_state = post_state = None
     if config.pose_opt:
-        pose = PoseCorrection(num_views).embeds.get_value()
+        pose = _initial_pose_embeds(num_views)
         pose_state = pose_optimizer(config.pose_opt_lr, config.pose_opt_reg).init(pose)
     if config.post_processing == "bilateral_grid":
-        post = BilateralGrid(num_views, config.bilateral_grid_shape).grids.get_value()
+        post = _initial_bilateral_grid(num_views, config.bilateral_grid_shape)
     elif config.post_processing == "ppisp":
-        post = nnx.to_pure_dict(nnx.state(PPISP(num_cameras, num_views)))
+        post = _initial_ppisp_params(num_cameras, num_views)
     if post is not None:
         post_state = post_optimizer(post_learning_rate(config)).init(post)
     return AuxState(pose, pose_state, post, post_state)

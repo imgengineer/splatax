@@ -14,7 +14,6 @@ from enum import IntEnum
 from typing import Literal, NamedTuple, get_args
 
 import jax.numpy as jnp
-from flax import struct
 from jax import Array
 
 from .constants import ANGLE_TO_PIXEL_SCALING_FACTOR
@@ -35,6 +34,7 @@ from .numerics import (
     _solve_monotonic,
     safe_normalize,
 )
+from .pytree import PyTreeNode, field
 
 CameraModel = Literal["pinhole", "ortho", "fisheye", "ftheta", "lidar"]
 
@@ -149,7 +149,7 @@ class FThetaLens:
             raise ValueError("linear_cde must have length 3")
 
 
-class WindshieldDistortion(struct.PyTreeNode):
+class WindshieldDistortion(PyTreeNode):
     """Windshield distortion of camera rays given by bivariate polynomials.
 
     A unit ray ``r`` has the angles ``phi = asin(r_x)`` and ``theta = asin(r_y)``. A horizontal
@@ -175,7 +175,7 @@ class WindshieldDistortion(struct.PyTreeNode):
     vertical_poly_inverse: Array
 
 
-class Cameras(struct.PyTreeNode):
+class Cameras(PyTreeNode):
     """``C`` cameras that share an image size and a camera model.
 
     A pytree: the arrays are leaves, so ``jax.grad`` can optimize the poses, and the image size and
@@ -205,16 +205,16 @@ class Cameras(struct.PyTreeNode):
 
     viewmats: Array
     Ks: Array
-    width: int = struct.field(pytree_node=False)
-    height: int = struct.field(pytree_node=False)
-    model: CameraModel = struct.field(pytree_node=False, default="pinhole")
+    width: int = field(pytree_node=False)
+    height: int = field(pytree_node=False)
+    model: CameraModel = field(pytree_node=False, default="pinhole")
     radial_coeffs: Array | None = None
     tangential_coeffs: Array | None = None
     thin_prism_coeffs: Array | None = None
-    ftheta: FThetaLens | None = struct.field(pytree_node=False, default=None)
+    ftheta: FThetaLens | None = field(pytree_node=False, default=None)
     windshield: WindshieldDistortion | None = None
     lidar: SpinningLidar | None = None
-    shutter: ShutterType = struct.field(pytree_node=False, default=ShutterType.GLOBAL)
+    shutter: ShutterType = field(pytree_node=False, default=ShutterType.GLOBAL)
     viewmats_end: Array | None = None
     rays: Array | None = None
 
@@ -266,8 +266,8 @@ class Cameras(struct.PyTreeNode):
             raise ValueError(f"Ks must have shape [..., C, 3, 3], got {self.Ks.shape}")
         if self.model not in get_args(CameraModel):
             raise ValueError(f"Unknown camera model {self.model!r}; use {get_args(CameraModel)}")
-        for model, field in (("lidar", self.lidar), ("ftheta", self.ftheta)):
-            if (self.model == model) != (field is not None):
+        for model, value in (("lidar", self.lidar), ("ftheta", self.ftheta)):
+            if (self.model == model) != (value is not None):
                 raise ValueError(f"model={model!r} and the field {model!r} belong together")
         if self.lidar is not None and (self.width, self.height) != (
             self.lidar.n_columns,

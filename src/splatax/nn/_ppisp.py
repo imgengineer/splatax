@@ -8,7 +8,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import jax.numpy as jnp
-from flax import nnx
 from jax import Array
 
 from .._src.backend import use_pallas
@@ -97,42 +96,15 @@ def ppisp_regularization_loss(params: dict[str, Array], cfg: PPISPConfig) -> Arr
     )
 
 
-class PPISP(nnx.Module):
-    """A model of how cameras turn light into colors, which evens out differences between views.
-
-    It applies the exposure of the view, the vignetting of the camera, the color matrix and offset of
-    the view, and the tone curve of the camera. The initial parameters only clip the colors to [0, 1].
-
-    Args:
-        num_cameras: Number of cameras ``D``.
-        num_views: Number of views ``V``.
-        config: Weights of the regularization.
-
-    Attributes:
-        exposure: Exposures as powers of two, ``(V,)``.
-        vignetting: Coefficients of the second, fourth and sixth power of the radius, ``(D, 3)``.
-        color_matrix_delta: Color matrices minus the identity, ``(V, 3, 3)``.
-        color_bias: Offsets of the colors, ``(V, 3)``.
-        crf_gamma_delta: Logarithms of the exponents of the tone curves, ``(D, 3)``.
-    """
-
-    def __init__(
-        self, num_cameras: int, num_views: int, config: PPISPConfig = PPISPConfig()
-    ) -> None:
-        self.config = config
-        self.exposure = nnx.Param(jnp.zeros((num_views,), dtype=jnp.float32))
-        self.vignetting = nnx.Param(jnp.zeros((num_cameras, 3), dtype=jnp.float32))
-        self.color_matrix_delta = nnx.Param(jnp.zeros((num_views, 3, 3), dtype=jnp.float32))
-        self.color_bias = nnx.Param(jnp.zeros((num_views, 3), dtype=jnp.float32))
-        self.crf_gamma_delta = nnx.Param(jnp.zeros((num_cameras, 3), dtype=jnp.float32))
-
-    def __call__(self, rgb: Array, view_ids: Array, camera_ids: Array) -> Array:
-        """Correct images ``(B, H, W, 3)`` of the given views and cameras, both ``(B,)``."""
-        return apply_ppisp(nnx.to_pure_dict(nnx.state(self)), rgb, view_ids, camera_ids)
-
-    def regularization_loss(self) -> Array:
-        """Weighted sum of the mean squares of the parameters."""
-        return ppisp_regularization_loss(nnx.to_pure_dict(nnx.state(self)), self.config)
+def _initial_ppisp_params(num_cameras: int, num_views: int) -> dict[str, Array]:
+    """Identity PPISP parameter dictionary matching :class:`PPISP`."""
+    return {
+        "exposure": jnp.zeros((num_views,), dtype=jnp.float32),
+        "vignetting": jnp.zeros((num_cameras, 3), dtype=jnp.float32),
+        "color_matrix_delta": jnp.zeros((num_views, 3, 3), dtype=jnp.float32),
+        "color_bias": jnp.zeros((num_views, 3), dtype=jnp.float32),
+        "crf_gamma_delta": jnp.zeros((num_cameras, 3), dtype=jnp.float32),
+    }
 
 
-__all__ = ["PPISP", "PPISPConfig", "apply_ppisp", "ppisp_regularization_loss"]
+__all__ = ["PPISPConfig", "apply_ppisp", "ppisp_regularization_loss"]

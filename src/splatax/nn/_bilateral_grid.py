@@ -9,11 +9,9 @@ import math
 
 import jax.numpy as jnp
 import numpy as np
-from flax import nnx
 from jax import Array
 
 from .._src.backend import use_pallas
-from ..losses._losses import total_variation_loss
 
 _RGB2GRAY_WEIGHT = np.array([0.299, 0.587, 0.114], dtype=np.float32)
 
@@ -93,29 +91,11 @@ def apply_bilateral_grid(
     return jnp.einsum("...ij,...j->...i", affine[..., :3], rgb) + affine[..., 3]
 
 
-class BilateralGrid(nnx.Module):
-    """A color transform of each view that varies with the position and the luminance of a pixel.
-
-    Args:
-        num_views: Number of views.
-        shape: Number of grid points along the width, the height and the luminance.
-
-    Attributes:
-        grids: Affine transforms, ``(num_views, 12, L, Y, X)``. The initial ones are the identity.
-    """
-
-    def __init__(self, num_views: int, shape: tuple[int, int, int] = (16, 16, 8)) -> None:
-        width, height, luminance = shape
-        identity = jnp.eye(3, 4, dtype=jnp.float32).reshape(1, 12, 1, 1, 1)
-        self.grids = nnx.Param(jnp.tile(identity, (num_views, 1, luminance, height, width)))
-
-    def __call__(self, rgb: Array, view_ids: Array) -> Array:
-        """Transform images ``(B, H, W, 3)`` of the views ``view_ids``, ``(B,)``."""
-        return apply_bilateral_grid(self.grids.get_value(), rgb, view_ids)
-
-    def regularization_loss(self) -> Array:
-        """Total variation of the grids, see :func:`~splatax.losses.total_variation_loss`."""
-        return total_variation_loss(self.grids.get_value())
+def _initial_bilateral_grid(num_views: int, shape: tuple[int, int, int] = (16, 16, 8)) -> Array:
+    """Identity per-view bilateral grid parameters ``(num_views, 12, L, Y, X)``."""
+    width, height, luminance = shape
+    identity = jnp.eye(3, 4, dtype=jnp.float32).reshape(1, 12, 1, 1, 1)
+    return jnp.tile(identity, (num_views, 1, luminance, height, width))
 
 
-__all__ = ["BilateralGrid", "apply_bilateral_grid"]
+__all__ = ["apply_bilateral_grid"]
