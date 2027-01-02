@@ -14,7 +14,7 @@
 - `splatax-train --strategy fast --fewer-gaussians` 和 `TrainConfig.fast(fewer_gaussians=True)` 限制模型大小，提前学习高阶球谐系数，分阶段惩罚不透明度熵，并在训练进度达到 75% 时根据影响和不透明度再剪枝一次。原有快速训练设置不变。可用 `examples/benchmarks/bench_fast_training.py` 比较两者的训练耗时和画质。
 - **1,000 步以内的训练**：`splatax-train --strategy fast` 与 `TrainConfig.fast()` 用 1,000 步达到默认训练 30,000 步的质量。Mip-NeRF 360 七个场景的平均值为 PSNR 29.15 dB、SSIM 0.883、LPIPS 0.127，默认训练为 29.09 dB、0.877、0.130；高斯平均 166 万个，默认训练为 280 万个。`--steps` 按比例缩放其中的所有时间点：在 Counter、Kitchen、Garden 与 Bicycle 上，2,000 步的平均 PSNR 比默认训练高 0.6 dB。这些设置来自 [InstantGS](https://arxiv.org/abs/2612.29510) 的思路，去掉了消融实验中没有作用的部分。
 - `splatax.densify.FastStrategy`：沿最长轴分裂高斯，并定期去掉对损失影响最小的高斯。
-- `TrainConfig` 的 `batch_schedule`（每步的图像数）、`scales_lr_final`、`opacities_lr_final`、`quats_lr_final`、`ssim_window`、`l2_lambda` 与 `min_transmittance`。像素的透射率降到 `min_transmittance` 时，后面的高斯就不再参与：`TrainConfig.fast()` 用 1e-3，默认训练用 1e-4，每步用时因此减少 5%。
+- `TrainConfig` 的 `batch_schedule`（每步的图像数）、`scales_lr_final`、`opacities_lr_final`、`quats_lr_final`、`ssim_window`、`l2_lambda` 与 `min_transmittance`。像素的透射率降到 `min_transmittance` 时，后面的高斯就不再参与（Pallas、CuTe 与纯 JAX 后端全部支持）：`TrainConfig.fast()` 用 1e-3，默认训练用 1e-4，每步用时因此减少 5%。
 - `train_step` 可以接收多个 `Batch`，它们的图像组成一步，不需要先拼接。
 - `fused_l1_ssim_loss` 的 `window_size` 与 `l2_lambda`。GPU 核函数支持 3 到 11 像素的窗口与任意权重，此前只支持 11 像素与 `ssim_lambda=0.2`。
 

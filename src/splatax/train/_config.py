@@ -122,9 +122,8 @@ class TrainConfig:
         tile_bwd_start_iter: First step with this sampling.
         tile_bwd_stop_iter: First step after this sampling. ``None`` samples until the end.
         min_transmittance: The training leaves out what lies behind the Gaussian at which the
-            transmittance of a pixel would fall to this. Larger values take less time. Only the
-            Pallas backend can use another value than the default, for ``"3dgs"`` with tiles of 16
-            pixels.
+            transmittance of a pixel would fall to this. Larger values take less time. Supported
+            across all backends for ``"3dgs"`` (on Pallas, for tiles of 16 pixels).
         adam_bias_correction: Whether to correct the bias of the Adam moments.
         ssim_lambda: Weight of the SSIM term in the image loss
             ``(1 - ssim_lambda) * L1 + ssim_lambda * (1 - SSIM) + l2_lambda * L2``.

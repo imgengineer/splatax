@@ -12,6 +12,7 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
+from ..constants import TRANSMITTANCE_THRESHOLD
 from ..numerics import _normalize_backgrounds, _normalize_tile_masks
 from ..vma import vary_outputs, vma_bwd, vma_fwd
 from ._rasterize_3dgs_bwd import (
@@ -134,6 +135,7 @@ def _get_rast3d_fwd_call(
     has_radii: bool = False,
     has_vis_words: bool = False,
     has_compact_vis: bool = False,
+    min_transmittance: float = TRANSMITTANCE_THRESHOLD,
 ):
     from cutlass.jax import cutlass_call
 
@@ -181,6 +183,7 @@ def _get_rast3d_fwd_call(
         has_compact_vis=has_compact_vis,
         split_ckpts=split,
         split_stride=_BWD_SPLIT_STRIDE,
+        min_transmittance=float(min_transmittance),
     )
 
 
@@ -251,7 +254,7 @@ def _get_rast3d_bwd_call(
 
 @functools.partial(
     jax.custom_vjp,
-    nondiff_argnums=tuple(range(12, 31)),
+    nondiff_argnums=tuple(range(12, 32)),
 )
 @vary_outputs
 def _rast3d_cute_op(
@@ -286,6 +289,7 @@ def _rast3d_cute_op(
     has_vis_words: bool,
     mask_sh_grad: bool,
     has_compact_vis: bool,
+    min_transmittance: float,
 ):
     del carrier, has_carrier, has_alpha_grad, skip_zero, mask_sh_grad
     fwd = _get_rast3d_fwd_call(
@@ -305,6 +309,7 @@ def _rast3d_cute_op(
         has_radii,
         has_vis_words,
         has_compact_vis,
+        min_transmittance,
     )
     order = _tile_order_arg(off_a, pc_a, tile_size, n_imgs * tw * th, n_isects, has_pair_count)
     rgb, alpha, *_ = fwd(
@@ -359,6 +364,7 @@ def _rast3d_cute_fwd(
     has_vis_words,
     mask_sh_grad,
     has_compact_vis,
+    min_transmittance,
 ):
     del carrier, has_carrier, has_alpha_grad, mask_sh_grad
     rad_a = rad_a.value
@@ -389,6 +395,7 @@ def _rast3d_cute_fwd(
         has_radii,
         has_vis_words,
         has_compact_vis,
+        min_transmittance,
     )
     order = _tile_order_arg(off_a, pc_a, tile_size, n_imgs * tw * th, n_isects, has_pair_count)
     rgb, alpha, final_t, last_local, packed_attrs, ck_cnt, ck_meta, ck_buf, t_lseg = fwd(
@@ -453,10 +460,11 @@ def _rast3d_cute_bwd(
     has_vis_words,
     mask_sh_grad,
     has_compact_vis,
+    min_transmittance,
     res,
     cotangents,
 ):
-    del has_pair_count, has_radii
+    del has_pair_count, has_radii, min_transmittance
     (
         m2d,
         con,
@@ -566,6 +574,7 @@ def rasterize_3dgs_cute(
     skip_invisible_zero: bool = False,
     mask_sh_grad: bool = False,
     sh3: tuple[Array, Array, Array, Array] | None = None,
+    min_transmittance: float = TRANSMITTANCE_THRESHOLD,
 ) -> tuple[Array, Array]:
     """CuTe GPU 3DGS rasterizer with SMEM batching, warp-vote skip, and exact custom_vjp.
 
@@ -715,6 +724,7 @@ def rasterize_3dgs_cute(
         has_vis_words,
         bool(mask_sh_grad and D == 3),
         has_compact_vis,
+        float(min_transmittance),
     )
     return (
         rgb.reshape(*batch_img_shape, image_height, image_width, D),

@@ -109,8 +109,9 @@ def rasterize_3dgs(
             instead of the first four arguments. These then only take the gradients.
         _grad_rows: Internal, Pallas only. Zeros for each Gaussian, which take the gradients of the
             first four arguments together, as ``GaussianGradients.rows``.
-        _min_transmittance: Internal, Pallas only. Transmittance at which the compositing stops
-            instead of ``1e-4``, for ``tile_size=16`` and at most 8 channels.
+        _min_transmittance: Internal. Transmittance at which 3DGS compositing stops instead of
+            ``1e-4`` (all backends; on Pallas, applies to ``tile_size=16`` with at most 8
+            channels).
 
     Returns:
         ``(render_colors, render_alphas)`` of shapes ``(..., C, image_height, image_width, D)``
@@ -178,6 +179,7 @@ def rasterize_3dgs(
             skip_invisible_zero=_skip_invisible_zero,
             mask_sh_grad=_mask_sh_grad,
             sh3=_pack_sh3,
+            min_transmittance=_min_transmittance,
         )
     if _pack_sh3 is not None:
         raise ValueError("_pack_sh3 is only supported on the CuTe or Pallas backend")
@@ -197,6 +199,7 @@ def rasterize_3dgs(
         masks=masks,
         absgrad=absgrad,
         absgrad_carrier=absgrad_carrier,
+        min_transmittance=_min_transmittance,
     )
 
 

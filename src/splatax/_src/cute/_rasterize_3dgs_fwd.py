@@ -16,7 +16,6 @@ from ..constants import (
     ALPHA_THRESHOLD,
     MAX_ALPHA,
     SH_C0,
-    TRANSMITTANCE_THRESHOLD,
 )
 from ._common import (
     _NEG_LOG2E,
@@ -523,6 +522,7 @@ def _forward_3dgs_kernel(
     use_lpt: cutlass.Constexpr,
     split_ckpts: cutlass.Constexpr,
     split_stride: cutlass.Constexpr,
+    min_transmittance: cutlass.Constexpr,
 ):
     """16x16 (or smaller) tile forward rasterizer.
 
@@ -775,7 +775,7 @@ def _forward_3dgs_kernel(
                                     ALPHA_THRESHOLD
                                 )
                                 next_T = T * (cute.Float32(1.0) - alpha)
-                                keep = next_T > cute.Float32(TRANSMITTANCE_THRESHOLD)
+                                keep = next_T > cute.Float32(min_transmittance)
                                 if hit and keep:
                                     fac = alpha * T
                                     if cutlass.const_expr(use_scalar_acc):
@@ -822,7 +822,7 @@ def _forward_3dgs_kernel(
                                     )
                                     if alpha >= cute.Float32(ALPHA_THRESHOLD):
                                         next_T = T * (cute.Float32(1.0) - alpha)
-                                        if next_T <= cute.Float32(TRANSMITTANCE_THRESHOLD):
+                                        if next_T <= cute.Float32(min_transmittance):
                                             done = True
                                         else:
                                             fac = alpha * T
@@ -923,7 +923,7 @@ def _forward_3dgs_kernel(
                             )
                             if alpha >= cute.Float32(ALPHA_THRESHOLD):
                                 next_T = T * (cute.Float32(1.0) - alpha)
-                                if next_T <= cute.Float32(TRANSMITTANCE_THRESHOLD):
+                                if next_T <= cute.Float32(min_transmittance):
                                     done = True
                                 else:
                                     fac = alpha * T
@@ -1098,6 +1098,7 @@ def launch_forward_3dgs(
     has_compact_vis: cutlass.Constexpr,
     split_ckpts: cutlass.Constexpr,
     split_stride: cutlass.Constexpr,
+    min_transmittance: cutlass.Constexpr,
 ):
     if cutlass.const_expr(split_ckpts > 0):
         _zero_i32_kernel(out_ckpt_cnt).launch(grid=[1, 1, 1], block=[32, 1, 1], stream=stream)
@@ -1155,6 +1156,7 @@ def launch_forward_3dgs(
         use_lpt,
         split_ckpts,
         split_stride,
+        min_transmittance,
     ).launch(
         grid=[n_images * tiles_x * tiles_y, 1, 1],
         block=[block_sz, 1, 1],

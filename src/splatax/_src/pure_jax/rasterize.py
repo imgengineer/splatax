@@ -29,6 +29,7 @@ def _rasterize_3dgs_fwd_core(
     image_width: int,
     image_height: int,
     tile_size: int,
+    min_transmittance: float = TRANSMITTANCE_THRESHOLD,
 ) -> tuple[Array, Array, Array, Array]:
     """Forward 3DGS alpha compositing returning (rgb [I,H,W,D], alpha [I,H,W,1], final_T, last_id)."""
     n_imgs, TH, TW = isect_offsets.shape
@@ -58,7 +59,7 @@ def _rasterize_3dgs_fwd_core(
 
         def cond_fn(carry):
             idx, _, T, _ = carry
-            return (idx < end) & (T > TRANSMITTANCE_THRESHOLD)
+            return (idx < end) & (T > min_transmittance)
 
         def body_fn(carry):
             idx, pix_out, T, last_id = carry
@@ -73,7 +74,7 @@ def _rasterize_3dgs_fwd_core(
             alpha = jnp.minimum(MAX_ALPHA, safe_opa[g] * vis)
             valid = (~is_pad) & (sigma >= 0.0) & (alpha >= ALPHA_THRESHOLD)
             next_T = T * (1.0 - alpha)
-            stop = is_pad | (valid & (next_T <= TRANSMITTANCE_THRESHOLD))
+            stop = is_pad | (valid & (next_T <= min_transmittance))
             take = valid & (~stop)
             fac = jnp.where(take, alpha * T, 0.0)
             pix_out = pix_out + fac * safe_col[g]
@@ -290,6 +291,7 @@ def _rasterize_to_pixels(
     absgrad: bool = False,
     *,
     absgrad_carrier: Array | None = None,
+    min_transmittance: float = TRANSMITTANCE_THRESHOLD,
 ) -> tuple[Array, Array]:
     """Differentiable pure-JAX 3DGS tile rasterizer with custom_vjp and optional absgrad."""
     offsets_shape = isect_offsets.shape
@@ -346,6 +348,7 @@ def _rasterize_to_pixels(
             image_width,
             image_height,
             tile_size,
+            min_transmittance,
         )
         return rgb, alpha
 
@@ -363,6 +366,7 @@ def _rasterize_to_pixels(
             image_width,
             image_height,
             tile_size,
+            min_transmittance,
         )
         return (rgb, alpha), (m2d, con, col, opa, bg, off_a, fid_a, msk_a, final_T, last_id)
 

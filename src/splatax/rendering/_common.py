@@ -51,8 +51,7 @@ class StepOptions(NamedTuple):
         camera_space_normals: Leave normals in camera space.
         depth_normals: Return the normals of the rendered depth.
         raw_depth: Return the accumulated depth even for ``depth="expected"``.
-        min_transmittance: Transmittance at which a pixel stops, where possible: in the Pallas kernels
-            of 3DGS with tiles of 16 pixels.
+        min_transmittance: Transmittance at which a pixel stops in 3DGS rasterization.
     """
 
     camera_grad: bool = True

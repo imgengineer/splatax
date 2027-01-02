@@ -255,13 +255,12 @@ def test_small_images_keep_their_size(tmp_path: Path):
     assert [x.factor for x in schedule] == [1, 1]
 
 
-@pytest.mark.gpu
-@pytest.mark.pallas
-def test_the_smallest_transmittance_changes_the_images_of_a_step():
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_the_smallest_transmittance_changes_the_images_of_a_step(backend):
     gaussians, _, parts = _three_views()
     gaussians = gaussians.replace(logit_opacities=jnp.full(60, 1.0))
     losses = {}
-    with _backend_env("pallas"):
+    with _backend_env(backend):
         for limit in (1e-4, 0.5):
             config = TrainConfig(sh_degree=1, min_transmittance=limit)
             for name, batch in (("one", parts[0]), ("several", parts)):
@@ -272,6 +271,29 @@ def test_the_smallest_transmittance_changes_the_images_of_a_step():
     assert TrainConfig.fast().min_transmittance == 1e-3
     with pytest.raises(ValueError, match="min_transmittance must be in"):
         TrainConfig(min_transmittance=0.0)
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+@pytest.mark.cute
+@pytest.mark.parametrize("limit", [1e-3, 0.5])
+def test_min_transmittance_matches_across_all_backends(limit):
+    gaussians, _, parts = _three_views()
+    gaussians = gaussians.replace(logit_opacities=jnp.full(60, 1.0))
+    config = TrainConfig(sh_degree=1, storage="float32", min_transmittance=limit)
+    results = {}
+    for backend in ("jax", "cute", "pallas"):
+        with _backend_env(backend):
+            state, losses = run_steps(create_state(gaussians, config), parts[0], range(2))
+            results[backend] = (losses, state_arrays(state))
+    ref_losses, ref_state = results["jax"]
+    for backend in ("cute", "pallas"):
+        losses, arrays = results[backend]
+        np.testing.assert_allclose(losses, ref_losses, rtol=1e-4, atol=1e-6, err_msg=backend)
+        for field, want in ref_state.items():
+            np.testing.assert_allclose(
+                arrays[field], want, rtol=2e-3, atol=2e-5, err_msg=f"{backend}: {field}"
+            )
 
 
 def test_opacity_entropy_windows_and_validation():
