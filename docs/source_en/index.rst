@@ -63,12 +63,15 @@ Installation
 
 *splatax* requires **Python >= 3.12**. On Linux with CUDA 13,
 `uv <https://docs.astral.sh/uv/>`_ automatically installs ``jax[cuda13]>=0.12.2,<0.12.3``,
-a commit of the main branch of flax, ``grain>=0.2.19``, and ``orbax-checkpoint>=0.12.12``. CUDA 13
-needs NVIDIA driver 580 or newer. The GPU tests and benchmarks run on an RTX 5090.
+``grain>=0.2.19``, and ``orbax-checkpoint>=0.12.12``, with no ``flax`` or ``git`` required for
+the core package. CUDA 13 needs NVIDIA driver 580 or newer. The GPU tests and benchmarks run on an
+RTX 5090.
 
 The CuTe DSL backend is optional: the ``cute`` extra installs ``nvidia-cutlass-dsl[cu13]>=4.9.0``,
 which has a proprietary NVIDIA license. GPUs older than ``sm_90`` need it, as does
-``SPLATAX_BACKEND=cute``.
+``SPLATAX_BACKEND=cute``. The Flax NNX module wrappers in :mod:`splatax.nn` are also optional via
+the ``nn`` extra (pure-JAX functions in :mod:`splatax.nn` and :mod:`splatax.train` do not require
+``flax``).
 
 To install *splatax* from source:
 
@@ -92,6 +95,7 @@ Alternatively, install in editable mode with ``pip``:
 
    pip install -e .           # Default install (CUDA 13 + Pallas Mosaic GPU)
    pip install -e ".[cute]"   # With the CuTe DSL backend
+   pip install -e ".[nn]"     # With optional Flax NNX modules
    pip install -e ".[ncore]"  # With NVIDIA NCore v4 support
 
 .. note::
@@ -102,11 +106,13 @@ Alternatively, install in editable mode with ``pip``:
 
    .. code-block:: bash
 
-      pip install chex "flax @ git+https://github.com/google/flax@0cd5f1fae8df4b72833ecb2d3d8ab966ac62a811" grain "jax>=0.12.2,<0.12.3" optax orbax-checkpoint pillow plyfile scipy viser
+      pip install chex grain "jax>=0.12.2,<0.12.3" optax orbax-checkpoint pillow plyfile scipy viser
       pip install --no-deps -e .
 
-   **flax version**: ``flax 0.12.12``, the latest release, cannot be imported with JAX 0.12.2. A
-   commit of its main branch that corrects this is installed instead, which needs ``git``.
+   **Optional flax note**: ``flax 0.12.12`` on PyPI cannot yet be imported with JAX 0.12.2, so
+   ``[tool.uv.sources]`` temporarily resolves the optional/dev ``flax`` extra from a fixed upstream
+   commit (``uv sync --extra nn`` handles this automatically with ``git``). Core installation needs
+   neither ``flax`` nor ``git``.
 
 Quickstart
 ----------

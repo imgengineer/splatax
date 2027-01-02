@@ -36,9 +36,9 @@ splatax
 安装
 ----
 
-*splatax* 需要 **Python >= 3.12**。在配置 CUDA 13 的 Linux 环境中，使用 `uv <https://docs.astral.sh/uv/>`_ 会自动安装 ``jax[cuda13]>=0.12.2,<0.12.3``、flax 主分支的一个固定提交、``grain>=0.2.19`` 与 ``orbax-checkpoint>=0.12.12``。CUDA 13 需要 580 或更新版本的 NVIDIA 驱动；GPU 测试与评测均在 RTX 5090 上进行。
+*splatax* 需要 **Python >= 3.12**。在配置 CUDA 13 的 Linux 环境中，使用 `uv <https://docs.astral.sh/uv/>`_ 会自动安装 ``jax[cuda13]>=0.12.2,<0.12.3``、``grain>=0.2.19`` 与 ``orbax-checkpoint>=0.12.12`` 等核心依赖，默认安装无需 ``flax`` 或 ``git``。CUDA 13 需要 580 或更新版本的 NVIDIA 驱动；GPU 测试与评测均在 RTX 5090 上进行。
 
-CuTe DSL 后端是可选的，由 ``cute`` 附加依赖安装 ``nvidia-cutlass-dsl[cu13]>=4.9.0``\ （NVIDIA 专有许可）。早于 ``sm_90`` 的 GPU 以及 ``SPLATAX_BACKEND=cute`` 需要它。
+CuTe DSL 后端是可选的，由 ``cute`` 附加依赖安装 ``nvidia-cutlass-dsl[cu13]>=4.9.0``\ （NVIDIA 专有许可）。早于 ``sm_90`` 的 GPU 以及 ``SPLATAX_BACKEND=cute`` 需要它。:mod:`splatax.nn` 中的 Flax NNX 模块也是可选的，由 ``nn`` 附加依赖安装 ``flax``\ （纯 JAX 函数与 :mod:`splatax.train` 均不依赖 ``flax``）。
 
 安装命令如下：
 
@@ -62,6 +62,7 @@ CuTe DSL 后端是可选的，由 ``cute`` 附加依赖安装 ``nvidia-cutlass-d
 
    pip install -e .           # 默认安装（CUDA 13 + Pallas Mosaic GPU）
    pip install -e ".[cute]"   # 包含 CuTe DSL 后端
+   pip install -e ".[nn]"     # 包含可选的 Flax NNX 模块
    pip install -e ".[ncore]"  # 包含 NVIDIA NCore v4 支持
 
 .. note::
@@ -70,10 +71,10 @@ CuTe DSL 后端是可选的，由 ``cute`` 附加依赖安装 ``nvidia-cutlass-d
 
    .. code-block:: bash
 
-      pip install chex "flax @ git+https://github.com/google/flax@0cd5f1fae8df4b72833ecb2d3d8ab966ac62a811" grain "jax>=0.12.2,<0.12.3" optax orbax-checkpoint pillow plyfile scipy viser
+      pip install chex grain "jax>=0.12.2,<0.12.3" optax orbax-checkpoint pillow plyfile scipy viser
       pip install --no-deps -e .
 
-   **flax 版本**：最新的发布版 ``flax 0.12.12`` 在 JAX 0.12.2 下无法导入，因此安装 flax 主分支上已经修正的一个提交。安装时需要 ``git``。
+   **可选 flax 提示**：由于 PyPI 上的 ``flax 0.12.12`` 在 JAX 0.12.2 下尚无法导入，仓库在 ``[tool.uv.sources]`` 中暂将可选/开发用的 ``flax`` 指向已修复的上游提交（使用 ``uv sync --extra nn`` 时自动解析，需要 ``git``）；核心安装无需 ``flax`` 或 ``git``。
 
 快速上手
 --------

@@ -30,6 +30,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `FastStrategy` breaks ties in row order to avoid exceeding the pruning budget or leaving unfilled split slots. It retains at least one Gaussian even when every opacity falls below the threshold.
 
 ### Changed
+- **Decoupled core from `flax` and removed the Git URL dependency pin**: all core immutable pytree dataclasses (`Gaussians`, `Cameras`, `TrainState`, etc.) now use a pure-JAX `jax.tree_util.register_dataclass` base instead of `flax.struct.PyTreeNode`, and `splatax.train` initializes auxiliary pose/appearance state directly in JAX. `flax` is now an optional `splatax[nn]` extra (required only for the five Flax NNX module classes in `splatax.nn`), leaving core `[project].dependencies` free of direct Git URLs and requiring no `git` for installation.
 - With a `resolution_schedule`, `train_and_evaluate` and `splatax-train` downsample the images in the threads that load them and round them to 8 bits. The GPU no longer does that in each step.
 - The package no longer ships `LICENSE.fused_ssim`: the old loss kernel was a port of fused-ssim, and the new one contains none of its code.
 

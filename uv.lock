@@ -3293,7 +3293,6 @@ version = "0.2.3"
 source = { editable = "." }
 dependencies = [
     { name = "chex" },
-    { name = "flax" },
     { name = "grain" },
     { name = "jax" },
     { name = "jax", extra = ["cuda13"], marker = "sys_platform == 'linux'" },
@@ -3318,15 +3317,20 @@ ncore = [
     { name = "universal-pathlib" },
     { name = "zarr" },
 ]
+nn = [
+    { name = "flax" },
+]
 
 [package.dev-dependencies]
 dev = [
+    { name = "flax" },
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "pytest-xdist" },
     { name = "ruff" },
 ]
 docs = [
+    { name = "flax" },
     { name = "furo" },
     { name = "myst-parser" },
     { name = "sphinx", version = "9.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
@@ -3341,7 +3345,7 @@ requires-dist = [
     { name = "cbor2", marker = "extra == 'ncore'" },
     { name = "chex", specifier = ">=0.1.92" },
     { name = "dataclasses-json", marker = "extra == 'ncore'" },
-    { name = "flax", git = "https://github.com/google/flax?rev=0cd5f1fae8df4b72833ecb2d3d8ab966ac62a811" },
+    { name = "flax", marker = "extra == 'nn'", git = "https://github.com/google/flax?rev=0cd5f1fae8df4b72833ecb2d3d8ab966ac62a811" },
     { name = "grain", specifier = ">=0.2.19" },
     { name = "jax", marker = "sys_platform != 'linux'", specifier = ">=0.12.2,<0.12.3" },
     { name = "jax", extras = ["cuda13"], marker = "sys_platform == 'linux'", specifier = ">=0.12.2,<0.12.3" },
@@ -3358,16 +3362,18 @@ requires-dist = [
     { name = "viser", specifier = ">=1.1.1" },
     { name = "zarr", marker = "extra == 'ncore'", specifier = "<3" },
 ]
-provides-extras = ["cute", "ncore"]
+provides-extras = ["cute", "ncore", "nn"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "flax", git = "https://github.com/google/flax?rev=0cd5f1fae8df4b72833ecb2d3d8ab966ac62a811" },
     { name = "pytest", specifier = ">=9.1.1" },
     { name = "pytest-cov", specifier = ">=7.1.0" },
     { name = "pytest-xdist", specifier = ">=3.9.0" },
     { name = "ruff", specifier = ">=0.16.9" },
 ]
 docs = [
+    { name = "flax", git = "https://github.com/google/flax?rev=0cd5f1fae8df4b72833ecb2d3d8ab966ac62a811" },
     { name = "furo", specifier = ">=2024.8.6" },
     { name = "myst-parser", specifier = ">=4.0.0" },
     { name = "sphinx", specifier = ">=8.1.0" },

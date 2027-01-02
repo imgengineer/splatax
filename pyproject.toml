@@ -38,8 +38,6 @@ classifiers = [
 ]
 dependencies = [
     "chex>=0.1.92",
-    # The main branch, because flax 0.12.12, the latest release, cannot be imported under jax 0.12.2.
-    "flax @ git+https://github.com/google/flax@0cd5f1fae8df4b72833ecb2d3d8ab966ac62a811",
     "grain>=0.2.19",
     "jax[cuda13]>=0.12.2,<0.12.3; sys_platform == 'linux'",
     "jax>=0.12.2,<0.12.3; sys_platform != 'linux'",
@@ -73,6 +71,10 @@ ncore = [
     "simplejpeg",
     "dataclasses-json",
 ]
+# Optional Flax NNX modules in splatax.nn (BilateralGrid, PoseCorrection, PPISP, HexPlaneField, DeformNetwork).
+nn = [
+    "flax>=0.12.0",
+]
 
 [project.scripts]
 splatax-train = "splatax.train:main"
@@ -85,12 +87,14 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "flax>=0.12.0",
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",
     "pytest-xdist>=3.9.0",
     "ruff>=0.16.9",
 ]
 docs = [
+    "flax>=0.12.0",
     "furo>=2024.8.6",
     "myst-parser>=4.0.0",
     "sphinx>=8.1.0",
@@ -177,3 +181,7 @@ exclude = ["^src/splatax/_src/(pallas|cute)/"]
 [[tool.mypy.overrides]]
 module = ["splatax._src.pallas.*", "splatax._src.cute.*"]
 ignore_errors = true
+
+[tool.uv.sources]
+# flax 0.12.12 on PyPI cannot be imported under jax 0.12.2; drop this override once flax>=0.12.13 is released.
+flax = { git = "https://github.com/google/flax", rev = "0cd5f1fae8df4b72833ecb2d3d8ab966ac62a811" }

@@ -3,9 +3,11 @@ Neural Modules
 
 .. py:module:: splatax.nn
 
-:mod:`splatax.nn` has `Flax NNX <https://flax.readthedocs.io>`_ modules that are trained together
-with Gaussians. Functions such as :func:`correct_poses` do the same with plain arrays, for training
-loops that keep all parameters in a pytree.
+:mod:`splatax.nn` provides optional `Flax NNX <https://flax.readthedocs.io>`_ modules (via the
+``splatax[nn]`` extra) trained together with Gaussians. Pure-JAX functions such as
+:func:`correct_poses`, :func:`apply_bilateral_grid`, and :func:`apply_ppisp` perform the same
+operations on plain arrays without requiring ``flax``, for training loops that keep all parameters
+in a pytree.
 
 Training a Network with Gaussians
 ---------------------------------

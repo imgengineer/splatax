@@ -30,6 +30,7 @@
 - `FastStrategy` 按行号打破分数相同的并列，避免周期剪枝超出预算或分裂时浪费空位。即使所有高斯都低于不透明度门槛，也至少保留一个。
 
 ### 变更
+- **核心解耦 `flax` 与解除 Git URL 依赖钉死**：全部核心不可变 pytree 数据类（`Gaussians`、`Cameras`、`TrainState` 等）已从 `flax.struct.PyTreeNode` 迁移至纯 JAX 的 `jax.tree_util.register_dataclass` 实现，`splatax.train` 也不再在初始化辅助状态时依赖 `flax.nnx`。`flax` 降级为可选的 `splatax[nn]` 附加依赖（仅 `splatax.nn` 中的 5 个 Flax NNX 模块需要），核心安装不再包含 Git URL 或需要 `git`。
 - `train_and_evaluate` 与 `splatax-train` 使用 `resolution_schedule` 时，由加载图像的线程缩小图像并舍入为 8 位，不再在每一步中由 GPU 计算。
 - 安装包不再附带 `LICENSE.fused_ssim`：旧的损失核移植自 fused-ssim，新的核不含其中的代码。
 

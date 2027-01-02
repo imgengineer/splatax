@@ -54,10 +54,11 @@ names from private modules (``_name.py``), and ``_src`` holds what they share.
 Principles
 ----------
 
-- **Pytrees and pure functions.** Data is in immutable pytrees (``flax.struct.PyTreeNode`` or named
-  tuples), settings in frozen dataclasses that can be static arguments of ``jax.jit``. A function
-  returns new values and does not change its arguments. Checks of values belong in a ``validate``
-  method, because JAX also builds pytrees from other objects than arrays.
+- **Pytrees and pure functions.** Data is in immutable pytrees (internal ``PyTreeNode`` registered
+  with ``jax.tree_util.register_dataclass``, or named tuples), settings in frozen dataclasses that
+  can be static arguments of ``jax.jit``. A function returns new values and does not change its
+  arguments. Checks of values belong in a ``validate`` method, because JAX also builds pytrees from
+  other objects than arrays.
 - **Static shapes.** If the size of an intermediate array depends on the values, reserve a fixed
   size, and return how much was needed, as ``render`` does with ``overflow``. Never drop anything
   silently.

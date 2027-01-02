@@ -178,8 +178,9 @@ The first public release, providing a complete Gaussian Splatting stack for JAX 
 
 **Requirements**:
 - **Python**: `>= 3.12`
-- **Default GPU Stack (Linux + CUDA 13)**: Installs `jax[cuda13]>=0.12.2,<0.12.3`, which enables the Pallas Mosaic GPU backend, alongside a commit of the main branch of flax, `grain>=0.2.19`, and `orbax-checkpoint>=0.12.12`. CUDA 13 needs NVIDIA driver 580 or newer. The GPU tests and benchmarks run on an RTX 5090
+- **Default GPU Stack (Linux + CUDA 13)**: Installs `jax[cuda13]>=0.12.2,<0.12.3` (enabling the Pallas Mosaic GPU backend), `grain>=0.2.19`, and `orbax-checkpoint>=0.12.12`, with no `flax` or `git` required. CUDA 13 needs NVIDIA driver 580 or newer. The GPU tests and benchmarks run on an RTX 5090
 - **CuTe DSL Backend (Optional)**: The `cute` extra installs `nvidia-cutlass-dsl[cu13]>=4.9.0`, which has a proprietary NVIDIA license. GPUs older than `sm_90` need it, as does `SPLATAX_BACKEND=cute`
+- **Flax NNX Modules (Optional)**: Pure-JAX functions in `splatax.nn` (`apply_ppisp`, `apply_bilateral_grid`, `correct_poses`, etc.) and `splatax.train` do not require `flax`; install the `nn` extra only when using the Flax NNX module wrappers (`BilateralGrid`, `PoseCorrection`, `PPISP`, `HexPlaneField`, `DeformNetwork`)
 - **Environments without a GPU (CPU / macOS)**: On macOS, the CPU build of `jax` is installed automatically and the Pure JAX backend is used; Linux hosts without an NVIDIA GPU can install without the CUDA wheels as described below, or force CPU execution with `JAX_PLATFORMS=cpu`
 
 Installing from source with [uv](https://docs.astral.sh/uv/) is recommended:
@@ -203,13 +204,14 @@ Alternatively, install in editable mode with `pip`:
 ```bash
 pip install -e .           # Default install (CUDA 13 + Pallas Mosaic GPU)
 pip install -e ".[cute]"   # With the CuTe DSL backend
+pip install -e ".[nn]"     # With optional Flax NNX modules
 pip install -e ".[ncore]"  # With NVIDIA NCore v4 support
 ```
 
 > **Linux without a GPU**: To skip the CUDA 13 dependencies, install only the CPU core dependencies:
-> `pip install chex "flax @ git+https://github.com/google/flax@0cd5f1fae8df4b72833ecb2d3d8ab966ac62a811" grain "jax>=0.12.2,<0.12.3" optax orbax-checkpoint pillow plyfile scipy viser && pip install --no-deps -e .`
+> `pip install chex grain "jax>=0.12.2,<0.12.3" optax orbax-checkpoint pillow plyfile scipy viser && pip install --no-deps -e .`
 
-> **flax version**: `flax 0.12.12`, the latest release, cannot be imported with JAX 0.12.2. A commit of its main branch that corrects this is installed instead, which needs `git`.
+> **Optional `flax` note**: Because `flax 0.12.12` on PyPI cannot yet be imported with JAX 0.12.2, `[tool.uv.sources]` temporarily resolves the optional/dev `flax` dependency from a fixed upstream commit (`uv sync --extra nn` handles this automatically with `git`); the core package needs neither `flax` nor `git`.
 
 The runtime backend is controlled by the `SPLATAX_BACKEND` environment variable. Pallas Mosaic GPU and CuTe DSL each implement the complete operator set; `auto` selects exactly one of them according to the device architecture and never falls back from one GPU backend to the other on a per-operator basis:
 - `auto` *(default)*: uses Pallas Mosaic GPU on Hopper/Blackwell (`sm_90+`) and newer GPUs, CuTe DSL on Ampere/Ada GPUs (`sm_8x`; without the `cute` extra it warns and uses Pure JAX), and Pure JAX on older GPUs, on CPU, for `float64` inputs, and for parameter combinations that the GPU kernels do not support (for example `tile_size > 16`).

@@ -178,8 +178,9 @@
 
 **环境要求**：
 - **Python**：`>= 3.12`
-- **默认 GPU 加速环境（Linux + CUDA 13）**：默认安装 `jax[cuda13]>=0.12.2,<0.12.3`（启用 Pallas Mosaic GPU 后端），以及 flax 主分支的一个固定提交、`grain>=0.2.19`、`orbax-checkpoint>=0.12.12` 等组件；CUDA 13 需要 580 或更新版本的 NVIDIA 驱动。GPU 测试与评测均在 RTX 5090 上进行
+- **默认 GPU 加速环境（Linux + CUDA 13）**：默认安装 `jax[cuda13]>=0.12.2,<0.12.3`（启用 Pallas Mosaic GPU 后端）、`grain>=0.2.19`、`orbax-checkpoint>=0.12.12` 等核心组件，无需安装 `flax` 或 `git`；CUDA 13 需要 580 或更新版本的 NVIDIA 驱动。GPU 测试与评测均在 RTX 5090 上进行
 - **CuTe DSL 后端（可选）**：由 `cute` 附加依赖安装 `nvidia-cutlass-dsl[cu13]>=4.9.0`（NVIDIA 专有许可）；早于 `sm_90` 的 GPU 以及 `SPLATAX_BACKEND=cute` 需要安装
+- **Flax NNX 模块（可选）**：`splatax.nn` 的纯 JAX 函数（`apply_ppisp`、`apply_bilateral_grid`、`correct_poses` 等）与 `splatax.train` 均不依赖 `flax`；仅使用 `BilateralGrid`、`PoseCorrection`、`PPISP`、`HexPlaneField`、`DeformNetwork` 等 Flax NNX 模块时需要 `nn` 附加依赖
 - **无 GPU 环境（CPU / macOS）**：在 macOS 上自动安装 CPU 版 `jax` 并使用 Pure JAX 后端；无 GPU 的 Linux 主机可按下文说明以 `--no-deps` 方式安装 CPU 版本，或通过 `JAX_PLATFORMS=cpu` 强制在 CPU 上运行
 
 推荐使用 [uv](https://docs.astral.sh/uv/) 从源码安装：
@@ -203,13 +204,14 @@ uv sync --extra cute --extra ncore --group dev
 ```bash
 pip install -e .           # 默认安装（CUDA 13 + Pallas Mosaic GPU）
 pip install -e ".[cute]"   # 附加 CuTe DSL 后端
+pip install -e ".[nn]"     # 附加 Flax NNX 模块支持
 pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 ```
 
 > **无 GPU 的 Linux 环境**：如需跳过 CUDA 13 相关依赖，可仅安装 CPU 版核心依赖：
-> `pip install chex "flax @ git+https://github.com/google/flax@0cd5f1fae8df4b72833ecb2d3d8ab966ac62a811" grain "jax>=0.12.2,<0.12.3" optax orbax-checkpoint pillow plyfile scipy viser && pip install --no-deps -e .`
+> `pip install chex grain "jax>=0.12.2,<0.12.3" optax orbax-checkpoint pillow plyfile scipy viser && pip install --no-deps -e .`
 
-> **flax 版本**：最新的发布版 `flax 0.12.12` 在 JAX 0.12.2 下无法导入，因此安装 flax 主分支上已经修正的一个提交。安装时需要 `git`。
+> **可选 `flax` 提示**：由于 PyPI 上 `flax 0.12.12` 在 JAX 0.12.2 下尚无法导入，仓库在 `[tool.uv.sources]` 中暂将可选/开发用的 `flax` 指向已修复的上游提交；使用 `uv sync --extra nn` 会自动解析（需 `git`），而核心安装无需 `flax` 或 `git`。
 
 运行时后端由环境变量 `SPLATAX_BACKEND` 控制。Pallas Mosaic GPU 与 CuTe DSL 均完整覆盖全部算子；`auto` 模式按设备架构互斥选择其一，不会在两套 GPU 后端之间逐算子回退：
 - `auto` *（默认）*：在 Hopper/Blackwell（`sm_90+`）及更新架构的 GPU 上统一使用 Pallas Mosaic GPU；在 Ampere/Ada（`sm_8x`）GPU 上统一使用 CuTe DSL（未安装 `cute` 附加依赖时给出警告并使用 Pure JAX）；在更早架构的 GPU 与 CPU 上、`float64` 精度下，以及 GPU 核函数不支持的参数组合（如 `tile_size > 16`）下使用 Pure JAX。

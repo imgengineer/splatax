@@ -3,7 +3,7 @@
 
 .. py:module:: splatax.nn
 
-:mod:`splatax.nn` 提供与高斯一起训练的 `Flax NNX <https://flax.readthedocs.io>`_ 模块。:func:`correct_poses` 等函数对普通数组执行相同的运算，适合把所有参数放在一个 pytree 中的训练循环。
+:mod:`splatax.nn` 提供与高斯一起训练的可选 `Flax NNX <https://flax.readthedocs.io>`_ 模块（需安装附加依赖 ``splatax[nn]``）。:func:`correct_poses`、:func:`apply_bilateral_grid` 与 :func:`apply_ppisp` 等纯 JAX 函数对普通数组执行相同的运算，不依赖 ``flax``，适合把所有参数放在一个 pytree 中的训练循环。
 
 与高斯一起训练网络
 ------------------

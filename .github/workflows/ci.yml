@@ -69,16 +69,21 @@ jobs:
         run: |
           uv venv --python ${{ matrix.python-version }}
           python3 - <<'PY'
-          import subprocess, tomllib
+          import re, subprocess, tomllib
           data = tomllib.load(open("pyproject.toml", "rb"))
+          uv_sources = data.get("tool", {}).get("uv", {}).get("sources", {})
           deps = []
-          for raw in data["project"]["dependencies"]:
+          for raw in (*data["project"]["dependencies"], *data["dependency-groups"]["dev"]):
               base = raw.split(";", 1)[0].strip()
               if base.startswith("jax[cuda"):
                   base = "jax" + base[base.index("]") + 1:]
+              name = re.split(r"[<>=!~\[ ]", base, maxsplit=1)[0].lower()
+              if name in uv_sources and "git" in uv_sources[name]:
+                  src = uv_sources[name]
+                  rev = f"@{src['rev']}" if "rev" in src else ""
+                  base = f"{name} @ git+{src['git']}{rev}"
               if base not in deps:
                   deps.append(base)
-          deps.extend(data["dependency-groups"]["dev"])
           subprocess.check_call(["uv", "pip", "install", *deps])
           subprocess.check_call(["uv", "pip", "install", "--no-deps", "-e", "."])
           PY
@@ -141,6 +146,14 @@ jobs:
           assert not bad, f"Unexpected extraneous files in sdist: {bad}"
           with zipfile.ZipFile(wheels[0]) as zf:
               wnames = zf.namelist()
+              meta_files = [n for n in wnames if n.endswith(".dist-info/METADATA")]
+              assert len(meta_files) == 1, meta_files
+              metadata = zf.read(meta_files[0]).decode("utf-8")
+          bad_reqs = [
+              line for line in metadata.splitlines()
+              if line.startswith("Requires-Dist:") and ("@ git+" in line or "@ http" in line)
+          ]
+          assert not bad_reqs, f"Direct URL dependency not allowed on PyPI: {bad_reqs}"
           wbad = [
               n for n in wnames
               if any(p in (".git", "__pycache__", ".DS_Store") or p.startswith("._") for p in pathlib.PurePosixPath(n).parts)
