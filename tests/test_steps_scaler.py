@@ -111,6 +111,26 @@ def test_steps_scaler_training_phases_and_periods():
     assert small.tile_bwd_stop_iter is None
 
 
+def test_steps_scaler_drops_collapsed_schedule_phases_and_keeps_order():
+    # Equal scaled cutoffs must keep the non-empty earlier phase instead of reversing order.
+    cfg = TrainConfig(
+        max_steps=2000,
+        resolution_schedule=((1000, 4), (1050, 2)),
+        batch_schedule=((1000, 4), (1050, 2)),
+    ).scaled_steps(0.001)
+    assert cfg.max_steps == 2
+    assert cfg.resolution_schedule == ((1, 4),)
+    assert cfg.batch_schedule == ((1, 4),)
+    # Zero-length leading phases are dropped while later non-empty phases remain.
+    tiny = TrainConfig.fast(fewer_gaussians=True).scaled_steps(0.001)
+    assert tiny.max_steps == 1
+    assert tiny.resolution_schedule == ()
+    assert tiny.batch_schedule == ((1, 2),)
+    # Direct construction with equal cutoffs preserves declaration order.
+    manual = TrainConfig(resolution_schedule=((5, 4), (5, 2)))
+    assert manual.resolution_schedule == ((5, 4), (5, 2))
+
+
 @pytest.mark.parametrize("factor", ["0", "-1", "nan", "inf", "1e-20", "1e308"])
 def test_steps_scaler_rejects_invalid_factors_before_loading(factor, capsys):
     with pytest.raises(SystemExit) as exc:
@@ -286,3 +306,4 @@ def test_eval_m360_steps_scaler_reaches_sampler_and_checkpoints(monkeypatch, tmp
     assert seen == [10] and stats["max_steps"] == cfg.max_steps == 10
     assert cfg.sh_degree_interval == 2500 and cfg.strategy.refine_every == 250
     assert [r["step"] for r in stats["checkpoints"].values()] == [5, 10]
+

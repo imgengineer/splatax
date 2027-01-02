@@ -500,6 +500,22 @@ def preload_frames_rgb(
     return decoded
 
 
+class _SequenceSampler:
+    """Picklable Grain sampler yielding a precomputed sequence of frame indices."""
+
+    def __init__(self, indices: Sequence[int]) -> None:
+        self._indices = np.asarray(indices, dtype=np.int64)
+
+    def __len__(self) -> int:
+        return int(self._indices.shape[0])
+
+    def __getitem__(self, index: int) -> grain.RecordMetadata:
+        n = int(self._indices.shape[0])
+        if index < 0 or index >= n:
+            raise IndexError(index)
+        return grain.RecordMetadata(index=index, record_key=int(self._indices[index]))
+
+
 class OffsetIndexSampler:
     """Picklable ``grain.samplers.IndexSampler`` wrapper supporting exact ``[start, stop)`` slicing.
 
@@ -768,6 +784,65 @@ def training_images(
             worker_count=min(max(num_workers, 0), num_images),
             worker_buffer_size=4,
             shard_options=shard_options,
+            read_options=grain.ReadOptions(num_threads=_NUM_THREADS, prefetch_buffer_size=12),
+        )
+    )
+    loader.start_prefetch()
+    try:
+        items = zip(loader, factors, strict=True)
+        yield _copied_early(
+            ((index, _downsampled(image, factor)[None]) for (index, image), factor in items),
+            sharding,
+        )
+    finally:
+        close_dataloader_iterator(loader)
+
+
+@contextlib.contextmanager
+def _training_images_for_indices(
+    frames: list[Frame],
+    indices: Sequence[int],
+    *,
+    cache_images: bool | Literal["auto"] = "auto",
+    num_workers: int = DEFAULT_NUM_WORKERS,
+    device: jax.Device | None = None,
+    memory_kind: Literal["device", "pinned_host"] | None = "device",
+    factors: Sequence[int] | None = None,
+) -> Iterator[Iterator[tuple[int, np.ndarray | Array]]]:
+    """Like :func:`training_images`, but for an explicit precomputed sequence of frame indices."""
+    if not frames:
+        raise ValueError("frames must be non-empty")
+    index_list = [int(i) for i in indices]
+    num_images = len(index_list)
+    factors = [1] * num_images if factors is None else factors
+    if len(factors) != num_images:
+        raise ValueError(f"factors needs {num_images} numbers, got {len(factors)}")
+    keeps_images, pinned, sharding = _image_memory(frames, cache_images, device, memory_kind)
+    if keeps_images:
+        sizes = set(factors)
+
+        def load(index: int) -> dict[int, np.ndarray | Array]:
+            image = frames[index].load_rgb()
+            images = {factor: _downsampled(image, factor)[None] for factor in sizes}
+            return images if pinned is None else jax.device_put(images, pinned)
+
+        pool = ThreadPoolExecutor(_NUM_THREADS * max(num_workers, 1), "splatax-images")
+        loaded = {index: pool.submit(load, index) for index in dict.fromkeys(index_list)}
+        order = zip(index_list, factors, strict=True)
+        try:
+            yield _copied_early(
+                ((index, loaded[index].result()[factor]) for index, factor in order), sharding
+            )
+        finally:
+            pool.shutdown(cancel_futures=True)
+        return
+    loader = iter(
+        grain.DataLoader(
+            data_source=_FrameRgbDataSource(frames),
+            sampler=_SequenceSampler(index_list),
+            worker_count=min(max(num_workers, 0), num_images),
+            worker_buffer_size=4,
+            shard_options=grain.sharding.NoSharding(),
             read_options=grain.ReadOptions(num_threads=_NUM_THREADS, prefetch_buffer_size=12),
         )
     )

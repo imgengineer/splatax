@@ -195,10 +195,58 @@ def test_schedules_change_the_images_of_the_steps(tmp_path: Path, monkeypatch):
         for x, y in zip(batches, expected, strict=True):
             np.testing.assert_array_equal(x.target_rgb, y)
 
-    with pytest.raises(ValueError, match="batch_schedule needs images of the same size"):
-        train_and_evaluate([*frames, *_frames(tmp_path, 1, 80, 66)], points, points, config)
     with pytest.raises(ValueError, match="num_images >= 1"):
         TrainConfig(batch_schedule=((10, 0),))
+
+
+@pytest.mark.parametrize("cache_images", [True, False])
+def test_batch_schedule_supports_mixed_image_sizes(tmp_path: Path, monkeypatch, cache_images):
+    """Multi-image steps group same-size frames together and resume deterministically."""
+    frames_a = _frames(tmp_path, 4, 72, 66)
+    frames_b = _frames(tmp_path, 2, 80, 66)
+    mixed = [
+        *frames_a,
+        *(dataclasses.replace(f, image_id=len(frames_a) + i) for i, f in enumerate(frames_b)),
+    ]
+    config = TrainConfig(
+        max_steps=8,
+        sh_degree=1,
+        batch_schedule=((6, 3), (8, 2)),
+        resolution_schedule=((4, 2),),
+        cache_images=cache_images,
+        num_workers=0,
+        **_FAST | {"strategy": FastStrategy(refine_stop_iter=5, cap_max=2048)},
+    )
+    seen_shapes: list[list[tuple[int, ...]]] = []
+    orig_train_step = _loop.train_step
+
+    def recorded(state, batch):
+        batches = [batch] if isinstance(batch, Batch) else batch
+        shapes = [x.target_rgb.shape for x in batches]
+        assert len(set(shapes)) == 1
+        seen_shapes.append(shapes)
+        return orig_train_step(state, batch)
+
+    monkeypatch.setattr(_loop, "train_step", recorded)
+    points = np.random.default_rng(0).uniform(-0.5, 0.5, (40, 3)) + [0, 0, 3]
+    state, _ = train_and_evaluate(mixed, points, np.full((40, 3), 0.5), config)
+    assert state.step == 8
+    assert [len(s) for s in seen_shapes] == [3] * 6 + [2] * 2
+    widths_seen = {s[0][2] for s in seen_shapes}
+    assert widths_seen >= {36, 40} or widths_seen >= {72, 80}
+
+    # Resuming from an intermediate step yields the exact same batches.
+    schedule = _loop._schedule(mixed, config)
+    makers = {f: _loop._batch_maker(mixed, config, f) for f in {x.factor for x in schedule}}
+    full = [
+        [np.asarray(x.target_rgb) for x in ([b] if isinstance(b, Batch) else b)]
+        for b in _loop._batches(mixed, config, 0, schedule, makers)
+    ]
+    resumed = _loop._batches(mixed, config, 4, schedule, makers)
+    for b, expected in zip(resumed, full[4:], strict=True):
+        batches = [b] if isinstance(b, Batch) else b
+        for x, y in zip(batches, expected, strict=True):
+            np.testing.assert_array_equal(x.target_rgb, y)
 
 
 def test_small_images_keep_their_size(tmp_path: Path):

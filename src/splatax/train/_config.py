@@ -252,9 +252,11 @@ class TrainConfig:
     normalize: bool | None = None
 
     def __post_init__(self) -> None:
-        # Tuples keep the settings hashable.
+        # Tuples keep the settings hashable. Sort stably by step so equal cutoffs keep order.
         for name in ("resolution_schedule", "batch_schedule"):
-            pairs = tuple(sorted((int(s), int(x)) for s, x in getattr(self, name)))
+            pairs = tuple(
+                sorted(((int(s), int(x)) for s, x in getattr(self, name)), key=lambda pair: pair[0])
+            )
             object.__setattr__(self, name, pairs)
             if any(until < 0 or x < 1 for until, x in pairs):
                 what = "factor" if name == "resolution_schedule" else "num_images"
@@ -314,8 +316,8 @@ class TrainConfig:
             sh_degree_interval=scale.period(self.sh_degree_interval),
             strategy=scale.strategy(self.strategy),
             means_lr_delay_steps=scale(self.means_lr_delay_steps),
-            batch_schedule=tuple((scale(s), n) for s, n in self.batch_schedule),
-            resolution_schedule=tuple((scale(s), f) for s, f in self.resolution_schedule),
+            batch_schedule=scale.schedule(self.batch_schedule),
+            resolution_schedule=scale.schedule(self.resolution_schedule),
             shn_active_start_iter=scale(self.shn_active_start_iter),
             shn_active_update_every=scale.period(self.shn_active_update_every),
             tile_bwd_start_iter=scale(self.tile_bwd_start_iter),

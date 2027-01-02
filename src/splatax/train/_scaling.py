@@ -46,6 +46,19 @@ class StepScaler:
         """A positive interval must stay usable as a divisor. Zero can mean disabled."""
         return max(self(steps), 1) if steps > 0 else steps
 
+    def schedule(self, pairs: tuple[tuple[int, int], ...]) -> tuple[tuple[int, int], ...]:
+        """Scale ``(until_step, value)`` phases, dropping phases truncated to zero length."""
+        if self.factor == 1:
+            return pairs
+        scaled: list[tuple[int, int]] = []
+        prev = 0
+        for until, value in pairs:
+            step = self(until)
+            if step > prev:
+                scaled.append((step, value))
+                prev = step
+        return tuple(scaled)
+
     def strategy(
         self, strategy: DefaultStrategy | FastStrategy | MCMCStrategy
     ) -> DefaultStrategy | FastStrategy | MCMCStrategy:

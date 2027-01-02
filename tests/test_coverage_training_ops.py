@@ -292,7 +292,10 @@ def test_step_hands_every_gradient_to_the_optimizer_kernel(monkeypatch, method, 
             for i, (p, g) in enumerate(zip(params, grads, strict=True))
         )
         color_grads, visible, slot = options["pending"]
-        pending = color_grads.at[slot].set(grads[4]), visible.at[slot].set(3)
+        pending = (
+            color_grads.at[slot].set(grads[4].astype(color_grads.dtype)),
+            visible.at[slot].set(3),
+        )
         radii_stat = radii_stat + options["inv_max_wh"]
         return params, m, v, grad2d + 1.0, count + n_active, radii_stat, pending
 

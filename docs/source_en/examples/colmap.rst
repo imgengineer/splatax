@@ -101,7 +101,8 @@ The settings, which :meth:`splatax.train.TrainConfig.fast` returns, follow
   (``TrainConfig.min_transmittance``). The steps take 5 % less time, and the quality is the same.
 
 With ``--steps``, all of these points in time scale. In the Mip-NeRF 360 evaluation, 2,000 steps
-exceeded the quality of the default training. All images need the same size.
+exceeded the quality of the default training. When a dataset has images of different sizes, each
+multi-image step groups frames of the same size together.
 On the GPU with bucketing, training usually reserves space for ``--cap-max`` Gaussians (2,500,000 by default)
 to avoid recompiling when the scene grows. Each round of splits can at most double the count.
 If the remaining rounds cannot reach the limit, training reserves only the attainable number

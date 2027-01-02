@@ -18,7 +18,13 @@ import numpy as np
 from jax import Array
 
 from .. import io
-from ..data._loading import Frame, cameras_on_device, image_shape, training_images
+from ..data._loading import (
+    Frame,
+    _training_images_for_indices,
+    cameras_on_device,
+    image_shape,
+    training_images,
+)
 from ..gaussians import Gaussians
 from ._ahead import Phases, compile_evaluations, compile_first_steps, compile_phases
 from ._batch import MIN_SIZE, Batch, downsample_mask
@@ -152,8 +158,6 @@ def _schedule(frames: list[Frame], config: TrainConfig) -> list[_Images]:
         _Images(num_images(config, step), downsampling(config, step))
         for step in range(config.max_steps)
     ]
-    if len(sizes) > 1 and any(x.num > 1 for x in images):
-        raise ValueError(f"batch_schedule needs images of the same size, got {sorted(sizes)}")
     # If it is too much for some of the images, the steps downsample the others themselves.
     smallest = min(map(min, sizes))
     return [x if smallest // x.factor >= MIN_SIZE else x._replace(factor=1) for x in images]
@@ -186,6 +190,54 @@ def _phases(
     return phases
 
 
+def _size_matched_indices(frames: list[Frame], schedule: list[_Images], seed: int) -> list[int]:
+    """Frame indices for all steps so every multi-image step uses frames of one size.
+
+    Each step draws an anchor frame from a shuffled epoch order over all frames (selecting each
+    size group in proportion to its frame count), then fills the remaining slots of that step from
+    the same size group without replacement within the step when possible. Every frame therefore
+    has equal expected sampling frequency ``num / len(frames)``.
+    """
+    rng = np.random.default_rng(seed)
+    groups: dict[tuple[int, int], list[int]] = {}
+    frame_size: list[tuple[int, int]] = []
+    for i, f in enumerate(frames):
+        sz = (f.camera.width, f.camera.height)
+        frame_size.append(sz)
+        groups.setdefault(sz, []).append(i)
+
+    def _cycle(pool: list[int]) -> Generator[int, None, None]:
+        arr = np.asarray(pool, dtype=np.int64)
+        while True:
+            yield from (int(x) for x in rng.permutation(arr))
+
+    anchors = _cycle(list(range(len(frames))))
+    group_cycles = {sz: _cycle(idxs) for sz, idxs in groups.items()}
+    out: list[int] = []
+    for item in schedule:
+        first = next(anchors)
+        out.append(first)
+        if item.num == 1:
+            continue
+        sz = frame_size[first]
+        pool = groups[sz]
+        if len(pool) >= item.num:
+            chosen = {first}
+            cycle = group_cycles[sz]
+            while len(chosen) < item.num:
+                cand = next(cycle)
+                if cand not in chosen:
+                    chosen.add(cand)
+                    out.append(cand)
+        else:
+            others = [i for i in pool if i != first]
+            rng.shuffle(others)
+            ring = [first, *others]
+            for k in range(1, item.num):
+                out.append(ring[k % len(ring)])
+    return out
+
+
 def _batches(
     frames: list[Frame],
     config: TrainConfig,
@@ -196,16 +248,31 @@ def _batches(
     """The training images of the steps from ``start`` to ``config.max_steps``, in random order."""
     if start >= config.max_steps:
         return
-    with training_images(
-        frames,
-        steps=sum(x.num for x in schedule),
-        seed=config.seed,
-        start_step=sum(x.num for x in schedule[:start]),
-        cache_images=config.cache_images,
-        num_workers=config.num_workers,
-        memory_kind=None,
-        factors=[x.factor for x in schedule[start:] for _ in range(x.num)],
-    ) as images:
+    sizes = {(f.camera.width, f.camera.height) for f in frames}
+    offset = sum(x.num for x in schedule[:start])
+    factors = [x.factor for x in schedule[start:] for _ in range(x.num)]
+    if len(sizes) > 1 and any(x.num > 1 for x in schedule):
+        indices = _size_matched_indices(frames, schedule, config.seed)[offset:]
+        source = _training_images_for_indices(
+            frames,
+            indices,
+            cache_images=config.cache_images,
+            num_workers=config.num_workers,
+            memory_kind=None,
+            factors=factors,
+        )
+    else:
+        source = training_images(
+            frames,
+            steps=sum(x.num for x in schedule),
+            seed=config.seed,
+            start_step=offset,
+            cache_images=config.cache_images,
+            num_workers=config.num_workers,
+            memory_kind=None,
+            factors=factors,
+        )
+    with source as images:
         for num, factor in schedule[start:]:
             batches = [
                 makers[factor](i, image if isinstance(image, Array) else jnp.asarray(image))
