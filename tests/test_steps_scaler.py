@@ -307,3 +307,73 @@ def test_eval_m360_steps_scaler_reaches_sampler_and_checkpoints(monkeypatch, tmp
     assert cfg.sh_degree_interval == 2500 and cfg.strategy.refine_every == 250
     assert [r["step"] for r in stats["checkpoints"].values()] == [5, 10]
 
+
+@pytest.mark.parametrize(
+    "config_name,fewer,cap_max", [("fast", False, 2_500_000), ("fast_fewer", True, 1_900_000)]
+)
+def test_eval_m360_fast_configs_run_and_format_report(
+    monkeypatch, tmp_path, config_name, fewer, cap_max
+):
+    import jax
+    import numpy as np
+
+    from splatax import Gaussians, data, train
+    from splatax.densify import FastStrategy
+
+    monkeypatch.syspath_prepend(str(_EXAMPLES / "benchmarks"))
+    import eval_m360
+
+    monkeypatch.setitem(eval_m360.CONFIGS[config_name], "eval_steps", [4])
+    monkeypatch.setitem(eval_m360.CONFIGS[config_name], "default_max_steps", 4)
+    camera = SimpleNamespace(height=32, width=32, to_cameras=lambda: None)
+    parser = SimpleNamespace(scene_scale=1.0, points=np.zeros((4, 3)), points_rgb=np.zeros((4, 3)))
+    monkeypatch.setattr(data, "ColmapParser", lambda *args, **kw: parser)
+
+    class Dataset:
+        def __len__(self):
+            return 1
+
+        def to_frames(self, **kw):
+            return [SimpleNamespace(camera=camera, camera_idx=0)]
+
+    monkeypatch.setattr(data, "ColmapDataset", lambda *args, **kw: Dataset())
+    monkeypatch.setattr(train._loop, "_batch_maker", lambda frames, cfg, f: lambda i, img: img)
+    monkeypatch.setattr(
+        train._loop,
+        "_batches",
+        lambda frames, cfg, start, sched, makers: (None for _ in sched),
+    )
+    monkeypatch.setattr(train._loop, "_phases", lambda *args, **kw: {})
+    monkeypatch.setattr(Gaussians, "from_points", lambda *args, **kw: None)
+    monkeypatch.setattr(
+        jax, "devices", lambda: [SimpleNamespace(memory_stats=lambda: {"peak_bytes_in_use": 0})]
+    )
+    state = SimpleNamespace(pairs=SimpleNamespace(size=0))
+    monkeypatch.setattr(
+        train, "train_step", lambda x, y: (x, SimpleNamespace(loss=0.0, num_gaussians=4))
+    )
+    monkeypatch.setattr(eval_m360, "_save_gaussians", lambda *args: None)
+    with patch.object(train, "create_state", return_value=state) as create:
+        stats = eval_m360.run_train(config_name, "garden", tmp_path, tmp_path)
+    cfg = create.call_args.args[1]
+    assert isinstance(cfg.strategy, FastStrategy)
+    assert cfg.max_steps == 4 and cfg.strategy.cap_max == cap_max
+    assert bool(cfg.opacity_entropy) is fewer
+    assert [r["step"] for r in stats["checkpoints"].values()] == [4]
+
+    # Verify Table 4 formatting for fast configs.
+    stats_path = tmp_path / config_name / "garden" / "stats.json"
+    eval_row = dict(
+        step=1000,
+        psnr=29.1,
+        ssim=0.881,
+        lpips=0.129,
+        num_gs=1_300_000,
+        train_time_s=12.3,
+        peak_mem_gb=1.8,
+        render_ms_per_img=0.65,
+    )
+    stats_path.write_text(json.dumps(dict(steps_scaler=1.0, eval={"1k": eval_row})))
+    md = eval_m360.format_report(tmp_path, ["garden"])
+    assert "# Table 4: Fast Training" in md
+    assert eval_m360.CONFIGS[config_name]["label"] in md

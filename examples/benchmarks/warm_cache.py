@@ -16,21 +16,22 @@ import sys
 import tempfile
 from pathlib import Path
 
-from eval_m360 import CONFIGS, SCENES, run_train
+from eval_m360 import CONFIGS, DEFAULT_CONFIGS, SCENES, run_train
 
 from splatax.train import enable_compilation_cache
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--configs", nargs="+", default=list(CONFIGS), choices=list(CONFIGS))
+    ap.add_argument("--configs", nargs="+", default=DEFAULT_CONFIGS, choices=list(CONFIGS))
     ap.add_argument("--scenes", nargs="+", default=SCENES, choices=SCENES)
     ap.add_argument("--data-root", type=Path, default=Path("data/360_v2"))
     args = ap.parse_args()
 
     if len(args.configs) == len(args.scenes) == 1:
         enable_compilation_cache()
-        stop_step = 25_500 if CONFIGS[args.configs[0]]["strategy"] == "mcmc" else 15_500
+        strat = CONFIGS[args.configs[0]]["strategy"]
+        stop_step = None if strat == "fast" else (25_500 if strat == "mcmc" else 15_500)
         with tempfile.TemporaryDirectory() as out_dir:
             run_train(
                 args.configs[0],

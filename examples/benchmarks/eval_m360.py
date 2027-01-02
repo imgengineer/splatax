@@ -8,6 +8,7 @@ Runs isolated train and eval subprocesses per scene across:
   1. 3DGS Default (7k & 30k)
   2. Feature Ablation (default, absgrad, antialiased, mcmc 1M/2M/3M, absgrad+aa, mcmc+aa)
   3. 2DGS (No Regularization and Normal Consistency + Distortion Regularization)
+  4. Fast Training (fast and fast_fewer, 1k steps; opt-in via --configs fast fast_fewer)
 """
 
 from __future__ import annotations
@@ -227,7 +228,52 @@ CONFIGS: dict[str, dict[str, Any]] = {
         "dist_loss_weight": 0.01,
         "dist_start_iter": 3_000,
     },
+    "fast": {
+        "label": "fast (1k)",
+        "mode": "3dgs",
+        "strategy": "fast",
+        "fewer_gaussians": False,
+        "default_max_steps": 1_000,
+        "eval_steps": [1_000],
+        "init_opacity": 0.1,
+        "init_scale": 1.0,
+        "opacity_reg": 0.0,
+        "scale_reg": 0.0,
+        "absgrad": True,
+        "antialiased": False,
+        "grow_grad2d": 0.00045,
+        "prune_opa": 0.005,
+        "cap_max": 2_500_000,
+        "normal_loss_weight": 0.0,
+        "normal_start_iter": 0,
+        "dist_loss_weight": 0.0,
+        "dist_start_iter": 0,
+    },
+    "fast_fewer": {
+        "label": "fast --fewer-gaussians (1k)",
+        "mode": "3dgs",
+        "strategy": "fast",
+        "fewer_gaussians": True,
+        "default_max_steps": 1_000,
+        "eval_steps": [1_000],
+        "init_opacity": 0.1,
+        "init_scale": 1.0,
+        "opacity_reg": 0.0,
+        "scale_reg": 0.0,
+        "absgrad": True,
+        "antialiased": False,
+        "grow_grad2d": 0.00055,
+        "prune_opa": 0.005,
+        "cap_max": 1_900_000,
+        "normal_loss_weight": 0.0,
+        "normal_start_iter": 0,
+        "dist_loss_weight": 0.0,
+        "dist_start_iter": 0,
+    },
 }
+
+# Classic 10-config 30k gsplat-parity suite (70 runs across the 7 Mip-NeRF 360 scenes).
+DEFAULT_CONFIGS: list[str] = [k for k, v in CONFIGS.items() if v["strategy"] != "fast"]
 
 # Reference numbers from gsplat's docs/source/tests/eval.rst
 GSPLAT_REF_3DGS: dict[str, dict[str, dict[str, float]]] = {
@@ -684,7 +730,7 @@ def run_train(
     data_root: Path,
     out_dir: Path,
     *,
-    max_steps: int = 30_000,
+    max_steps: int | None = None,
     steps_scaler: float = 1.0,
     seed: int = 42,
     cache_images: bool | Literal["auto"] = "auto",
@@ -712,64 +758,93 @@ def run_train(
     from splatax import Gaussians
     from splatax.data import ColmapDataset, ColmapParser, training_images
     from splatax.densify import DefaultStrategy, MCMCStrategy
-    from splatax.train import Batch, TrainConfig, create_state, train_step
+    from splatax.train import Batch, TrainConfig, _ahead, _loop, create_state, train_step
     from splatax.train._scaling import StepScaler
 
     spec = CONFIGS[config_name]
-    strategy: DefaultStrategy | MCMCStrategy
-    if spec["strategy"] == "mcmc":
+    eff_max_steps = int(spec.get("default_max_steps", 30_000)) if max_steps is None else max_steps
+    is_fast = spec["strategy"] == "fast"
+    if is_fast:
         if grow_budget_max is not None or post_prune_every:
             raise ValueError("grow_budget_max and post_prune_every need the default strategy")
-        strategy = MCMCStrategy(cap_max=int(spec["cap_max"]))
+        fast_overrides: dict[str, Any] = {
+            "storage": storage,
+            "shN_update_every": shN_update_every,
+            "shn_active_ratio": shn_active_ratio,
+            "shn_active_start_iter": shn_active_start_iter,
+            "shn_active_update_every": shn_active_update_every,
+            "tile_bwd_keep_ratio": tile_bwd_keep_ratio,
+            "tile_bwd_start_iter": tile_bwd_start_iter,
+            "tile_bwd_stop_iter": tile_bwd_stop_iter,
+            "seed": seed,
+            "cache_images": cache_images,
+            "num_workers": num_workers,
+            "bucket_step": bucket_step,
+        }
+        if resolution_schedule:
+            fast_overrides["resolution_schedule"] = resolution_schedule
+        cfg = TrainConfig.fast(
+            eff_max_steps,
+            fewer_gaussians=bool(spec.get("fewer_gaussians", False)),
+            **fast_overrides,
+        ).scaled_steps(steps_scaler)
     else:
-        strategy = DefaultStrategy(
-            absgrad=bool(spec["absgrad"]),
-            grow_grad2d=float(spec["grow_grad2d"]),
-            prune_opa=float(spec["prune_opa"]),
-            grow_budget_max=grow_budget_max,
-            post_prune_every=post_prune_every,
-            post_prune_stop_iter=post_prune_stop_iter,
-            post_prune_opa=post_prune_opa,
+        strategy: DefaultStrategy | MCMCStrategy
+        if spec["strategy"] == "mcmc":
+            if grow_budget_max is not None or post_prune_every:
+                raise ValueError("grow_budget_max and post_prune_every need the default strategy")
+            strategy = MCMCStrategy(cap_max=int(spec["cap_max"]))
+        else:
+            strategy = DefaultStrategy(
+                absgrad=bool(spec["absgrad"]),
+                grow_grad2d=float(spec["grow_grad2d"]),
+                prune_opa=float(spec["prune_opa"]),
+                grow_budget_max=grow_budget_max,
+                post_prune_every=post_prune_every,
+                post_prune_stop_iter=post_prune_stop_iter,
+                post_prune_opa=post_prune_opa,
+            )
+        # The default densification of 3DGS ends above 2**20 Gaussians on every scene (smallest
+        # measured: absgrad on counter, 1.05M), so this floor only skips smaller capacities on the
+        # way. 2DGS scenes can end below it (counter: 0.74M). MCMC starts with its final capacity.
+        bucket_min_size = (
+            1 << 20 if (spec["strategy"], spec["mode"]) == ("default", "3dgs") else 1024
         )
-    # The default densification of 3DGS ends above 2**20 Gaussians on every scene (smallest measured:
-    # absgrad on counter, 1.05M), so this floor only skips smaller capacities on the way. 2DGS scenes
-    # can end below it (counter: 0.74M). MCMC starts with its final capacity on a GPU.
-    bucket_min_size = 1 << 20 if (spec["strategy"], spec["mode"]) == ("default", "3dgs") else 1024
-    cfg = TrainConfig(
-        method=spec["mode"],
-        strategy=strategy,
-        max_steps=max_steps,
-        sh_degree=3,
-        sh_degree_interval=1000,
-        means_lr=1.6e-4,
-        means_lr_final=1.6e-6,
-        scales_lr=5e-3,
-        opacities_lr=5e-2,
-        quats_lr=1e-3,
-        sh0_lr=2.5e-3,
-        shN_lr=2.5e-3 / 20.0,
-        storage=storage,
-        shN_update_every=shN_update_every,
-        shn_active_ratio=shn_active_ratio,
-        shn_active_start_iter=shn_active_start_iter,
-        shn_active_update_every=shn_active_update_every,
-        resolution_schedule=resolution_schedule,
-        tile_bwd_keep_ratio=tile_bwd_keep_ratio,
-        tile_bwd_start_iter=tile_bwd_start_iter,
-        tile_bwd_stop_iter=tile_bwd_stop_iter,
-        ssim_lambda=0.2,
-        opacity_reg=float(spec["opacity_reg"]),
-        scale_reg=float(spec["scale_reg"]),
-        normal_loss_weight=float(spec["normal_loss_weight"]),
-        normal_loss_depth=spec.get("normal_loss_depth", "expected"),
-        normal_start_iter=int(spec["normal_start_iter"]),
-        dist_loss_weight=float(spec["dist_loss_weight"]),
-        dist_start_iter=int(spec["dist_start_iter"]),
-        antialiased=bool(spec["antialiased"]),
-        seed=seed,
-        bucket_min_size=bucket_min_size,
-        bucket_step=bucket_step,
-    ).scaled_steps(steps_scaler)
+        cfg = TrainConfig(
+            method=spec["mode"],
+            strategy=strategy,
+            max_steps=eff_max_steps,
+            sh_degree=3,
+            sh_degree_interval=1000,
+            means_lr=1.6e-4,
+            means_lr_final=1.6e-6,
+            scales_lr=5e-3,
+            opacities_lr=5e-2,
+            quats_lr=1e-3,
+            sh0_lr=2.5e-3,
+            shN_lr=2.5e-3 / 20.0,
+            storage=storage,
+            shN_update_every=shN_update_every,
+            shn_active_ratio=shn_active_ratio,
+            shn_active_start_iter=shn_active_start_iter,
+            shn_active_update_every=shn_active_update_every,
+            resolution_schedule=resolution_schedule,
+            tile_bwd_keep_ratio=tile_bwd_keep_ratio,
+            tile_bwd_start_iter=tile_bwd_start_iter,
+            tile_bwd_stop_iter=tile_bwd_stop_iter,
+            ssim_lambda=0.2,
+            opacity_reg=float(spec["opacity_reg"]),
+            scale_reg=float(spec["scale_reg"]),
+            normal_loss_weight=float(spec["normal_loss_weight"]),
+            normal_loss_depth=spec.get("normal_loss_depth", "expected"),
+            normal_start_iter=int(spec["normal_start_iter"]),
+            dist_loss_weight=float(spec["dist_loss_weight"]),
+            dist_start_iter=int(spec["dist_start_iter"]),
+            antialiased=bool(spec["antialiased"]),
+            seed=seed,
+            bucket_min_size=bucket_min_size,
+            bucket_step=bucket_step,
+        ).scaled_steps(steps_scaler)
     scale = StepScaler(steps_scaler)
     factor = SCENE_FACTORS[scene_name]
     scene_dir = data_root / scene_name
@@ -786,23 +861,44 @@ def run_train(
     n_val = len(val_ds)
 
     train_frames = train_ds.to_frames(load_depths=False)
-    train_cameras = [f.camera.to_cameras() for f in train_frames]
     h, w = int(train_frames[0].camera.height), int(train_frames[0].camera.width)
+    scene_scale = float(parser.scene_scale) * 1.1
 
     resources = contextlib.ExitStack()
-    images = resources.enter_context(
-        training_images(
-            train_frames,
-            steps=stop_step or cfg.max_steps,
-            seed=seed,
-            cache_images=cache_images,
-            num_workers=num_workers,
-            memory_kind="device" if resolution_schedule else None,
+    phases: Any = None
+    if is_fast:
+        schedule = _loop._schedule(train_frames, cfg)
+        if stop_step is not None:
+            schedule = schedule[:stop_step]
+        makers = {f: _loop._batch_maker(train_frames, cfg, f) for f in {x.factor for x in schedule}}
+        phases = _loop._phases(train_frames, cfg, schedule, makers)
+        if phases:
+            _ahead.compile_first_steps(
+                cfg,
+                parser.points.shape[0],
+                phases,
+                scene_scale=scene_scale,
+                num_views=n_train,
+                num_cameras=max(getattr(f, "camera_idx", 0) for f in train_frames) + 1,
+            )
+        step_batches: Any = resources.enter_context(
+            contextlib.closing(_loop._batches(train_frames, cfg, 0, schedule, makers))
         )
-    )
+    else:
+        train_cameras = [f.camera.to_cameras() for f in train_frames]
+        images = resources.enter_context(
+            training_images(
+                train_frames,
+                steps=stop_step or cfg.max_steps,
+                seed=seed,
+                cache_images=cache_images,
+                num_workers=num_workers,
+                memory_kind="device" if resolution_schedule else None,
+            )
+        )
+        step_batches = (Batch(train_cameras[idx], image) for idx, image in images)
     load_s = time.perf_counter() - t_load0
 
-    scene_scale = float(parser.scene_scale) * 1.1
     gaussians = Gaussians.from_points(
         parser.points,
         parser.points_rgb / 255.0,
@@ -829,8 +925,10 @@ def run_train(
     t0 = time.perf_counter()
     paused_s = 0.0
     with resources:
-        for step, (idx, image) in enumerate(images):
-            state, metrics = train_step(state, Batch(train_cameras[idx], image))
+        for step, batch in enumerate(step_batches):
+            state, metrics = train_step(state, batch)
+            if phases:
+                _ahead.compile_phases(state, phases)
 
             if step in save_targets:
                 target_step = save_targets[step]
@@ -1259,6 +1357,32 @@ def format_report(out_dir: Path, scenes: list[str]) -> str:
                     f"| **splatax-30k** | {row} | **{fmt.format(sum(vals) / len(vals))}** |"
                 )
 
+    fast_keys = [k for k in ("fast", "fast_fewer") if any(s in stats[k] for s in scenes)]
+    if fast_keys:
+        lines.extend(["", "# Table 4: Fast Training (1k, Scene Mean)", ""])
+        lines.append(
+            "| Config | Scenes | Step | PSNR | SSIM | LPIPS (alex) | Train Mem (GB) | Train Time | #GS (M) | Eval (ms/img) |"
+        )
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        for ck in fast_keys:
+            done_f = [s for s in scenes if s in stats[ck] and stats[ck][s].get("eval")]
+            if not done_f:
+                continue
+            vals = [next(reversed(stats[ck][s]["eval"].values())) for s in done_f]
+            t = sum(x["train_time_s"] for x in vals) / len(vals)
+            r_ms = sum(x.get("render_ms_per_img", 0.0) for x in vals) / len(vals)
+            lines.append(
+                f"| **{CONFIGS[ck]['label']}** | {len(done_f)}/{len(scenes)} | "
+                f"{vals[0]['step']} | "
+                f"**{sum(x['psnr'] for x in vals) / len(vals):.2f}** | "
+                f"**{sum(x['ssim'] for x in vals) / len(vals):.3f}** | "
+                f"**{sum(x['lpips'] for x in vals) / len(vals):.3f}** | "
+                f"**{sum(x['peak_mem_gb'] for x in vals) / len(vals):.2f}** | "
+                f"**{_fmt_mmss(t)} ({t:.1f}s)** | "
+                f"**{sum(x['num_gs'] for x in vals) / len(vals) / 1e6:.2f}** | "
+                f"**{r_ms:.2f}** |"
+            )
+
     md = "\n".join(lines) + "\n"
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "full_eval_tables.md").write_text(md)
@@ -1269,12 +1393,17 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Reproducible Mip-NeRF 360 evaluation suite.")
     ap.add_argument("--mode", choices=["train", "eval", "run-configs", "report"], required=True)
     ap.add_argument("--config", type=str, default="default", choices=list(CONFIGS.keys()))
-    ap.add_argument("--configs", nargs="+", default=list(CONFIGS.keys()))
+    ap.add_argument("--configs", nargs="+", default=DEFAULT_CONFIGS, choices=list(CONFIGS.keys()))
     ap.add_argument("--scene", type=str, default="bonsai", choices=SCENES)
     ap.add_argument("--scenes", nargs="+", default=SCENES)
     ap.add_argument("--data-root", type=Path, default=Path("data/360_v2"))
     ap.add_argument("--out-dir", type=Path, default=Path("results/m360_eval"))
-    ap.add_argument("--max-steps", type=int, default=30_000)
+    ap.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Training steps before scaling (default: 1000 for fast configs, 30000 otherwise)",
+    )
     ap.add_argument(
         "--steps-scaler",
         "--steps_scaler",
@@ -1416,8 +1545,17 @@ def main() -> None:
     from splatax.train._scaling import StepScaler
 
     cache_images_val = parse_cache_images_arg(args.cache_images)
+    base_steps = (
+        args.max_steps
+        if args.max_steps is not None
+        else (
+            int(CONFIGS[args.config].get("default_max_steps", 30_000))
+            if args.mode == "train"
+            else min(int(CONFIGS[c].get("default_max_steps", 30_000)) for c in args.configs)
+        )
+    )
     try:
-        StepScaler(args.steps_scaler).total(args.max_steps)
+        StepScaler(args.steps_scaler).total(base_steps)
         resolution_schedule = parse_resolution_schedule_arg(args.resolution_schedule)
     except ValueError as exc:
         ap.error(str(exc))
@@ -1488,8 +1626,11 @@ def main() -> None:
                         str(args.data_root),
                         "--out-dir",
                         str(args.out_dir),
-                        "--max-steps",
-                        str(args.max_steps),
+                        *(
+                            ["--max-steps", str(args.max_steps)]
+                            if args.max_steps is not None
+                            else []
+                        ),
                         "--steps-scaler",
                         str(args.steps_scaler),
                         "--seed",
