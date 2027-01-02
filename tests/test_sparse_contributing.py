@@ -12,15 +12,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from _pallas_helpers import _backend_env
+from _pallas_helpers import ALL_BACKENDS as _BACKENDS, _backend_env
 from splatax import Cameras, ops
 
 _SIZE = 40, 32
-_BACKENDS = [
-    "jax",
-    pytest.param("cute", marks=[pytest.mark.gpu, pytest.mark.cute]),
-    pytest.param("pallas", marks=[pytest.mark.gpu, pytest.mark.pallas]),
-]
 
 
 class _Scene(NamedTuple):

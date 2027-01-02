@@ -17,7 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from _pallas_helpers import _backend_env
+from _pallas_helpers import GPU_BACKENDS as _GPU_BACKENDS, _backend_env
 from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, render
 from splatax._src.ops import intersection
 from splatax._src.pair_report import PairReports
@@ -25,10 +25,6 @@ from splatax.nn import correct_poses
 from splatax.rendering._render import render_view
 
 W, H, N, C = 40, 24, 24, 2
-_GPU_BACKENDS = [
-    pytest.param("cute", marks=[pytest.mark.gpu, pytest.mark.cute]),
-    pytest.param("pallas", marks=[pytest.mark.gpu, pytest.mark.pallas]),
-]
 
 
 @pytest.fixture(params=["jax", *_GPU_BACKENDS])

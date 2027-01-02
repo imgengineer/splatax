@@ -18,21 +18,12 @@ import numpy as np
 import pytest
 
 from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, inference, ops, render
+from splatax._src.backend import cute_available
 from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
 from splatax.cameras import SpinningDirection, SpinningLidar
 from splatax.inference._sh_codec import compress_sh3, decompress_sh3
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-
-
-def _has_cute_gpu() -> bool:
-    if jax.default_backend() != "gpu":
-        return False
-    try:
-        import cutlass.jax  # noqa: F401
-    except ImportError:
-        return False
-    return True
 
 
 def _sample_scene(n: int = 48, width: int = 64, height: int = 64, seed: int = 0):
@@ -222,7 +213,7 @@ def test_full_jit_all_pipelines():
 @pytest.mark.gpu
 @pytest.mark.cute
 def test_cute_2dgs_parity_fwd_bwd():
-    if not _has_cute_gpu():
+    if not cute_available():
         pytest.skip("CUDA + CUTLASS CuTe DSL required")
     from splatax._src.cute.rasterize_2dgs import rasterize_2dgs_cute
     from splatax._src.pure_jax.rasterize_2dgs import (
@@ -317,7 +308,7 @@ def test_cute_2dgs_parity_fwd_bwd():
 @pytest.mark.gpu
 @pytest.mark.cute
 def test_cute_eval3d_parity_fwd_bwd():
-    if not _has_cute_gpu():
+    if not cute_available():
         pytest.skip("CUDA + CUTLASS CuTe DSL required")
     from splatax._src.cute.rasterize_eval3d import rasterize_eval3d_cute
     from splatax._src.pure_jax.rasterize_eval3d import (
@@ -425,7 +416,7 @@ def test_cute_eval3d_parity_fwd_bwd():
 @pytest.mark.gpu
 @pytest.mark.cute
 def test_cute_projection_and_sh_parity_fwd_bwd():
-    if not _has_cute_gpu():
+    if not cute_available():
         pytest.skip("CUDA + CUTLASS CuTe DSL required")
     from splatax._src.cute.projection import fully_fused_projection_cute
     from splatax._src.cute.sh import spherical_harmonics_cute

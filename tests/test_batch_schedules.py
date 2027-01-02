@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from _pallas_helpers import _backend_env
+from _pallas_helpers import ALL_BACKENDS as _BACKENDS, _backend_env
 from _training import record_compiled_steps, run_steps, seen_from, small_scene, state_arrays
 from splatax import Gaussians
 from splatax.data import ColmapCamera, Frame, pinned_host_sharding, training_images
@@ -29,11 +29,6 @@ from splatax.train import (
     train_step,
 )
 
-_BACKENDS = [
-    "jax",
-    pytest.param("cute", marks=[pytest.mark.gpu, pytest.mark.cute]),
-    pytest.param("pallas", marks=[pytest.mark.gpu, pytest.mark.pallas]),
-]
 #: The settings of a short training
 _FAST = {
     "strategy": FastStrategy(refine_start_iter=0, refine_every=2, prune_every=4, cap_max=2048),

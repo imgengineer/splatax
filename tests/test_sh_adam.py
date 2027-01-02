@@ -15,7 +15,7 @@ import numpy as np
 import optax
 import pytest
 
-from _pallas_helpers import _backend_env
+from _pallas_helpers import GPU_BACKENDS as _BACKENDS, _backend_env
 from _training import seen_from, small_scene, state_arrays
 from splatax import Gaussians
 from splatax._src.numerics import pack_moments
@@ -36,10 +36,6 @@ from splatax.train import (
 )
 from splatax.train._inputs import step_numbers, update_numbers
 
-_BACKENDS = [
-    pytest.param("pallas", marks=pytest.mark.pallas),
-    pytest.param("cute", marks=pytest.mark.cute),
-]
 _STORAGES = ("float32", "packed", "rmsprop_row")  # of the moments
 _ADAM = {"b1": 0.9, "b2": 0.999, "eps": 1e-15}
 

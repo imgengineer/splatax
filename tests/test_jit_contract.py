@@ -13,9 +13,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from _pallas_helpers import _available_backends
 from _training import held_out_frame
 from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, inference, render
-from splatax._src.backend import cute_available, pallas_available
 from splatax._src.ops.intersection import intersect_tiles
 from splatax.cameras import SpinningDirection, SpinningLidar
 from splatax.data import ColmapCamera
@@ -35,15 +35,6 @@ from splatax.viewer import SplatViewRenderer
 
 W = H = 256
 FOCAL = 200.0
-
-
-def _available_backends() -> list[str]:
-    backends = ["jax"]
-    if cute_available():
-        backends.append("cute")
-    if pallas_available():
-        backends.append("pallas")
-    return backends
 
 
 def _scene(scales: tuple[float, float, float], n: int = 40, seed: int = 0):

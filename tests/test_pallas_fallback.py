@@ -15,6 +15,7 @@ import pytest
 
 import splatax._src.ops as raw_ops
 from _pallas_helpers import (
+    GPU_BACKENDS as _GPU_BACKENDS,
     _assert_training_close,
     _backend_env,
     _make_scene,
@@ -26,11 +27,6 @@ from splatax import ActivatedGaussians, Cameras, RenderConfig, inference, ops, r
 from splatax._src import backend
 from splatax.losses import fused_l1_ssim_loss, ssim_loss
 from splatax.train import TrainConfig
-
-_GPU_BACKENDS = [
-    pytest.param("cute", marks=pytest.mark.cute),
-    pytest.param("pallas", marks=pytest.mark.pallas),
-]
 
 
 def test_backend_dispatch_priority(monkeypatch):

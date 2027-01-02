@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from _pallas_helpers import _backend_env
+from _pallas_helpers import ALL_BACKENDS as _BACKENDS, _backend_env
 from _training import finish_compilations, seen_from, small_scene, state_arrays
 from splatax import RenderConfig, render
 from splatax._src import compilation
@@ -45,13 +45,6 @@ from splatax.train._pairs import PairBuffer, PairLimits, check_pairs, expected_s
 from splatax.train._refine import Arrays, _next_capacity, refines_at, sort
 from splatax.train._state import empty_stats, first_capacity, to_dict, training_capacity
 from splatax.train._step import StepSpec
-
-_BACKENDS = [
-    pytest.param("jax"),
-    pytest.param("pallas", marks=[pytest.mark.gpu, pytest.mark.pallas]),
-    pytest.param("cute", marks=pytest.mark.cute),
-]
-
 
 _BACKENDS_AND_IMAGES = [
     *_BACKENDS,

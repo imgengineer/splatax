@@ -12,11 +12,28 @@ from collections.abc import Iterable
 
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from _training import finish_compilations, run_steps, state_arrays
 from splatax import Gaussians
+from splatax._src.backend import cute_available, pallas_available
 from splatax._src.numerics import unpack_moments
 from splatax.train import Batch, TrainConfig, create_state
+
+GPU_BACKENDS = [
+    pytest.param("cute", marks=[pytest.mark.gpu, pytest.mark.cute]),
+    pytest.param("pallas", marks=[pytest.mark.gpu, pytest.mark.pallas]),
+]
+ALL_BACKENDS = ["jax", *GPU_BACKENDS]
+
+
+def _available_backends() -> list[str]:
+    backends = ["jax"]
+    if cute_available():
+        backends.append("cute")
+    if pallas_available():
+        backends.append("pallas")
+    return backends
 
 
 @contextlib.contextmanager

@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from _pallas_helpers import _backend_env
+from _pallas_helpers import ALL_BACKENDS as _BACKENDS, _backend_env
 from splatax import ActivatedGaussians, RenderConfig, ops, render
 from splatax.cameras import (
     Cameras,
@@ -24,12 +24,6 @@ from splatax.cameras import (
     WindshieldDistortion,
 )
 from splatax.sensors import in_field_of_view
-
-_BACKENDS = [
-    "jax",
-    pytest.param("cute", marks=[pytest.mark.gpu, pytest.mark.cute]),
-    pytest.param("pallas", marks=[pytest.mark.gpu, pytest.mark.pallas]),
-]
 
 
 def _make_scene(N: int = 16) -> tuple[ActivatedGaussians, jax.Array]:

@@ -17,9 +17,10 @@ import optax
 import pytest
 from PIL import Image
 
+from _pallas_helpers import _available_backends
 from _training import run_steps, small_scene
 from splatax import ActivatedGaussians, Cameras, RenderConfig, ops, render
-from splatax._src.backend import cute_available, pallas_available
+from splatax._src.backend import cute_available
 from splatax.losses import fused_l1_ssim_loss, identity_distance
 from splatax.optim import selective_adam
 from splatax.profile import main as profile_main, profiler, timeit
@@ -130,15 +131,6 @@ def test_profile_timeit_sync_and_cli_jit(monkeypatch, tmp_path):
         pickle.dump(payload, f)
 
     profile_main(["--input", str(pkl_path), "--warmup", "1", "--iterations", "2"])
-
-
-def _available_backends() -> list[str]:
-    backends = ["jax"]
-    if cute_available():
-        backends.append("cute")
-    if pallas_available():
-        backends.append("pallas")
-    return backends
 
 
 @pytest.mark.parametrize("backend", _available_backends())

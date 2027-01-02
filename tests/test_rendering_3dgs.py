@@ -12,6 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from _pallas_helpers import _rel_l2
 from splatax import ActivatedGaussians, Cameras, RenderConfig, ops, render
 from splatax._src.ops import encode_tile_offsets, intersect_tiles, project_3dgs, rasterize_3dgs
 
@@ -267,17 +268,9 @@ def test_composite_long_lists(kind):
 @pytest.mark.gpu
 @pytest.mark.cute
 def test_cute_3dgs_edge_case_parity(monkeypatch):
-    import numpy as np
-
     from splatax._src.pure_jax.rasterize import _rasterize_to_pixels as _rasterize_to_pixels_jax
 
     monkeypatch.setenv("SPLATAX_BACKEND", "cute")
-
-    def _rel_l2(a, b):
-        a64 = np.asarray(a, dtype=np.float64).ravel()
-        b64 = np.asarray(b, dtype=np.float64).ravel()
-        denom = max(float(np.linalg.norm(b64)), 1e-8)
-        return float(np.linalg.norm(a64 - b64) / denom)
 
     cases = [
         # (C, W, H, tile_size, cdim, absgrad, has_bg, has_mask, empty)
