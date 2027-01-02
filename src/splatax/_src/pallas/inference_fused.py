@@ -48,7 +48,8 @@ from ._rasterize_3dgs_aux import _mlir_blocks_of_tile
 from ._worklist import mgpu_build_tile_worklist_splitk
 
 #: Gaussians that a tile loads at once, one per lane.
-_BATCH: int = 128
+# 64 (vs 128) halves SMEM (5 KB vs 9 KB) for more L1 capacity and exits opaque tiles 2x sooner.
+_BATCH: int = 64
 
 # Shared memory of a tile, in bytes, for two batches: which pixels each Gaussian reaches, the first
 # four numbers of its row, and the others.

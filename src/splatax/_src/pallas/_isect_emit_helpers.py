@@ -57,6 +57,7 @@ def _make_emit_helpers_for_config(
     tile_size,
     tile_width,
     use_accutile,
+    smem_wcap: int = _EMIT_WCAP,
 ):
     def _make_emit_helpers(
         m2r,
@@ -100,7 +101,7 @@ def _make_emit_helpers_for_config(
         def _store_smem_w(k_i32: ir.Value, fid_v: ir.Value, rel_slot: ir.Value) -> None:
             assert sk_base is not None and sf_base is not None and w_sm_i32 is not None
             if_ok = scf.IfOp(
-                arith.cmpi(arith.CmpIPredicate.slt, rel_slot, arith.constant(i32, _EMIT_WCAP))
+                arith.cmpi(arith.CmpIPredicate.slt, rel_slot, arith.constant(i32, smem_wcap))
             )
             with ir.InsertionPoint(if_ok.then_block):
                 s_pos = arith.addi(w_sm_i32, rel_slot)
@@ -115,27 +116,25 @@ def _make_emit_helpers_for_config(
         def _flush_smem_to_gmem(g_start: ir.Value, count_tot: ir.Value) -> None:
             assert sk_base is not None and sf_base is not None and w_sm_i32 is not None
             _ptx_bar_warp_sync()
-            p_for = scf.ForOp(lane_i32, count_tot, c32_i32)
+            # Hoist the warp-uniform capacity clamp outside the 32-lane flush loop so the inner
+            # loop needs zero per-element bounds checks.
+            rem_max = arith.maxsi(arith.subi(c_maxp, g_start), c0_i32)
+            safe_tot = arith.select(
+                arith.cmpi(arith.CmpIPredicate.sge, g_start, c0_i32),
+                arith.minsi(count_tot, rem_max),
+                c0_i32,
+            )
+            p_for = scf.ForOp(lane_i32, safe_tot, c32_i32)
             with ir.InsertionPoint(p_for.body):
                 p_v = p_for.induction_variable
                 sl_v = arith.addi(g_start, p_v)
-                if_cw = scf.IfOp(
-                    arith.andi(
-                        arith.cmpi(arith.CmpIPredicate.sge, sl_v, c0_i32),
-                        arith.cmpi(arith.CmpIPredicate.slt, sl_v, c_maxp),
-                    )
-                )
-                with ir.InsertionPoint(if_cw.then_block):
-                    s_pos = arith.addi(w_sm_i32, p_v)
-                    k_addr = _smem_addr_u32(sk_base, s_pos, key_shift)
-                    kv = (
-                        _ptx_ld_shared_u16_as_i32(k_addr) if key_u16 else _ptx_ld_shared_i32(k_addr)
-                    )
-                    fv = _ptx_ld_shared_i32(_smem_addr_u32(sf_base, s_pos, 2))
-                    sl_idx = arith.index_cast(idx_ty, sl_v)
-                    memref_d.store(arith.trunci(i16, kv) if key_u16 else kv, okr, [sl_idx])
-                    memref_d.store(fv, ofr, [sl_idx])
-                    scf.yield_([])
+                s_pos = arith.addi(w_sm_i32, p_v)
+                k_addr = _smem_addr_u32(sk_base, s_pos, key_shift)
+                kv = _ptx_ld_shared_u16_as_i32(k_addr) if key_u16 else _ptx_ld_shared_i32(k_addr)
+                fv = _ptx_ld_shared_i32(_smem_addr_u32(sf_base, s_pos, 2))
+                sl_idx = arith.index_cast(idx_ty, sl_v)
+                memref_d.store(arith.trunci(i16, kv) if key_u16 else kv, okr, [sl_idx])
+                memref_d.store(fv, ofr, [sl_idx])
                 scf.yield_([])
 
         def _prefix_for_fid(flat_id: ir.Value) -> ir.Value:
@@ -607,13 +606,13 @@ def _make_emit_helpers_for_config(
                                         scf.yield_([])
                                     scf.yield_([])
 
-                            if coalesced_emit and sk_base is not None:
+                            if sk_base is not None:
                                 can_sm = arith.andi(
                                     arith.cmpi(arith.CmpIPredicate.sgt, chunk_tot, c0_i32),
                                     arith.cmpi(
                                         arith.CmpIPredicate.sle,
                                         chunk_tot,
-                                        arith.constant(i32, _EMIT_WCAP),
+                                        arith.constant(i32, smem_wcap),
                                     ),
                                 )
                                 if_sm = scf.IfOp(can_sm, has_else=True)

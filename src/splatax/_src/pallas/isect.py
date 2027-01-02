@@ -30,9 +30,11 @@ from ._isect_accutile import (
     _mlir_accutile_count_3dgs,
     _mlir_accutile_setup,
     _mlir_accutile_span_bounds,
+    _mlir_inline_4x4_step_bits,
     _mlir_load_row_geometry,
     _mlir_lp_disk_setup,
     _mlir_lp_disk_span,
+    _mlir_pack_inline_4x4,
     _mlir_union_spans,
 )
 from ._isect_compact import (
@@ -63,13 +65,14 @@ def should_use_inline_meta_3dgs(
     use_accutile: bool = True,
     coalesced_emit: bool | None = None,
 ) -> bool:
-    """Return whether ``isect_tiles_pallas`` packs 3x3 inline tile bitmasks into ``counts``."""
+    """Return whether ``isect_tiles_pallas`` packs 4x4 inline tile bitmasks into ``counts``."""
     tile_n_bits = bits_for_count(tile_width * tile_height)
     num_tile_keys = max(n_imgs_total << tile_n_bits, 1)
     return (
         use_accutile
         and not x64
         and n_imgs_total == 1
+        and tile_width * tile_height <= 32767
         and num_tile_keys <= 65534
         and sort
         and n_entries >= _COMPACT_VIS_IDS_MIN
@@ -258,13 +261,13 @@ def _count_tiles_pallas(
                                 # Independent per-thread loop — ZERO CTA barriers!
                                 use_inl = bool(inline_meta)
                                 if use_inl:
-                                    c3_i32 = arith.constant(i32, 3)
+                                    c4_i32 = arith.constant(i32, 4)
                                     can_inl = arith.andi(
                                         arith.cmpi(
-                                            arith.CmpIPredicate.sle, arith.subi(lu1, lu0), c3_i32
+                                            arith.CmpIPredicate.sle, arith.subi(lu1, lu0), c4_i32
                                         ),
                                         arith.cmpi(
-                                            arith.CmpIPredicate.sle, arith.subi(lv1, lv0), c3_i32
+                                            arith.CmpIPredicate.sle, arith.subi(lv1, lv0), c4_i32
                                         ),
                                     )
                                     w_op = scf.WhileOp(
@@ -349,14 +352,14 @@ def _count_tiles_pallas(
                                         span = l0
                                     if use_inl:
                                         assert can_inl is not None
-                                        c2_i32_l = arith.constant(i32, 2)
                                         c3_i32_l = arith.constant(i32, 3)
+                                        c4_i32_l = arith.constant(i32, 4)
 
                                         def _seg_b(st_v: ir.Value, ln_v: ir.Value) -> ir.Value:
-                                            sp_c = arith.minsi(ln_v, c3_i32_l)
+                                            sp_c = arith.minsi(ln_v, c4_i32_l)
                                             v_rel = arith.minsi(
                                                 arith.maxsi(arith.subi(st_v, lv0), c0_i32),
-                                                c2_i32_l,
+                                                c3_i32_l,
                                             )
                                             return arith.shli(
                                                 arith.subi(arith.shli(c1_i32, sp_c), c1_i32), v_rel
@@ -369,30 +372,10 @@ def _count_tiles_pallas(
                                         )
                                         u_rel = arith.minsi(
                                             arith.maxsi(arith.subi(u, lu0), c0_i32),
-                                            c2_i32_l,
+                                            c3_i32_l,
                                         )
-                                        row_bits = arith.shli(v_bits, arith.muli(u_rel, c3_i32_l))
-                                        col_pat = arith.ori(
-                                            arith.ori(
-                                                arith.andi(v_bits, c1_i32),
-                                                arith.shli(
-                                                    arith.andi(v_bits, c2_i32_l),
-                                                    c2_i32_l,
-                                                ),
-                                            ),
-                                            arith.shli(
-                                                arith.andi(v_bits, arith.constant(i32, 4)),
-                                                arith.constant(i32, 4),
-                                            ),
-                                        )
-                                        col_bits = arith.shli(col_pat, u_rel)
-                                        step_bits = arith.select(
-                                            arith.andi(
-                                                can_inl,
-                                                arith.cmpi(arith.CmpIPredicate.sgt, span, c0_i32),
-                                            ),
-                                            arith.select(is_y, row_bits, col_bits),
-                                            c0_i32,
+                                        step_bits = _mlir_inline_4x4_step_bits(
+                                            v_bits, u_rel, is_y, can_inl, span
                                         )
                                         scf.yield_(
                                             [
@@ -416,31 +399,16 @@ def _count_tiles_pallas(
                                         )
                                 if use_inl:
                                     assert can_inl is not None
-                                    fin_cnt = w_op.results[4]
-                                    fin_mask = w_op.results[5]
-                                    ty0 = arith.select(is_y, lu0, lv0)
-                                    tx0 = arith.select(is_y, lv0, lu0)
-                                    t0 = arith.addi(
-                                        arith.muli(ty0, arith.constant(i32, tile_width)), tx0
-                                    )
-                                    packed_meta = arith.ori(
-                                        arith.ori(
-                                            arith.constant(i32, -2147483648),
-                                            arith.shli(fin_mask, arith.constant(i32, 16)),
-                                        ),
-                                        t0,
-                                    )
                                     scf.yield_(
                                         [
-                                            arith.select(
-                                                arith.andi(
-                                                    can_inl,
-                                                    arith.cmpi(
-                                                        arith.CmpIPredicate.ne, fin_mask, c0_i32
-                                                    ),
-                                                ),
-                                                packed_meta,
-                                                fin_cnt,
+                                            _mlir_pack_inline_4x4(
+                                                w_op.results[5],
+                                                w_op.results[4],
+                                                can_inl,
+                                                is_y,
+                                                lu0,
+                                                lv0,
+                                                tile_width,
                                             )
                                         ]
                                     )
@@ -782,7 +750,7 @@ def isect_tiles_pallas(
         if not use_inline_meta:
             return counts
         u = counts.astype(jnp.uint32)
-        m = jnp.bitwise_and(jnp.right_shift(u, jnp.uint32(16)), jnp.uint32(0x1FF))
+        m = jnp.bitwise_and(jnp.right_shift(u, jnp.uint32(15)), jnp.uint32(0xFFFF))
         return jnp.where(counts < 0, jax.lax.population_count(m).astype(jnp.int32), counts)
 
     active_count: Array | None = None

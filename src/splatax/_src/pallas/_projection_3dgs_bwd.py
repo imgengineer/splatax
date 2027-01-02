@@ -37,12 +37,17 @@ from ._ptx import (
     _ptx_ld_global_v2_f32,
     _ptx_ld_global_v4_f32,
     _ptx_rcp_approx,
-    _ptx_rcp_rn,
     _ptx_rsqrt_approx,
     _ptx_st_global_v4_f32,
     _shfl_bfly,
 )
 from ._rasterize_3dgs_fused_bwd import _mlir_load_numbers
+
+
+def _rcp_nr(x: ir.Value) -> ir.Value:
+    """Inline 1-step Newton-Raphson refined reciprocal (~0.5 ULP, zero ABI CALL slowpath)."""
+    y = _ptx_rcp_approx(x)
+    return math_d.fma(math_d.fma(arith.negf(x), y, arith.constant(ir.F32Type.get(), 1.0)), y, y)
 
 
 def _proj_3dgs_bwd_pallas(
@@ -296,8 +301,8 @@ def _proj_3dgs_bwd_pallas(
                 kb = arith.muli(arith.index_cast(idx_ty, bc_val), arith.constant(idx_ty, 9))
                 cx_ = memref_d.load(k_ir, [arith.addi(kb, c2_idx)])
                 cy_ = memref_d.load(k_ir, [arith.addi(kb, arith.constant(idx_ty, 5))])
-                inv_fx_ = _ptx_rcp_rn(fx_)
-                inv_fy_ = _ptx_rcp_rn(fy_)
+                inv_fx_ = _rcp_nr(fx_)
+                inv_fy_ = _rcp_nr(fy_)
                 c_w_f = arith.constant(f32, float(width))
                 c_h_f = arith.constant(f32, float(height))
                 tan_fovx = arith.mulf(arith.constant(f32, 0.5 * width), inv_fx_)
@@ -433,7 +438,7 @@ def _proj_3dgs_bwd_pallas(
                             tz,
                             c1_f,
                         )
-                        rz = _ptx_rcp_rn(safe_tz)
+                        rz = _rcp_nr(safe_tz)
                         rz2 = arith.mulf(rz, rz)
                         rx_r = arith.mulf(tx, rz)
                         ry_r = arith.mulf(ty, rz)
@@ -572,7 +577,7 @@ def _proj_3dgs_bwd_pallas(
                             c0_f,
                         )
                         inv_db = arith.select(
-                            cmp_ok, _ptx_rcp_rn(arith.select(cmp_ok, det_b, c1_f)), c0_f
+                            cmp_ok, _rcp_nr(arith.select(cmp_ok, det_b, c1_f)), c0_f
                         )
                         v_do = arith.mulf(v_ratio, inv_db)
                         v_db = arith.negf(

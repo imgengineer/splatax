@@ -430,13 +430,66 @@ def _mlir_accutile_setup(
 
 
 def _mlir_decode_inline_count(v: ir.Value) -> ir.Value:
-    """Decode tile count from packed 3x3 inline metadata (bit 31 = 1) or plain non-negative count."""
+    """Decode tile count from packed 4x4 inline metadata (bit 31 = 1) or plain non-negative count."""
     i32 = ir.IntegerType.get_signless(32)
-    mask = arith.andi(arith.shrui(v, arith.constant(i32, 16)), arith.constant(i32, 0x1FF))
+    mask = arith.andi(arith.shrui(v, arith.constant(i32, 15)), arith.constant(i32, 0xFFFF))
     return arith.select(
         arith.cmpi(arith.CmpIPredicate.slt, v, arith.constant(i32, 0)),
         _ptx_popc(mask),
         v,
+    )
+
+
+def _mlir_inline_4x4_step_bits(
+    v_bits: ir.Value, u_rel: ir.Value, is_y: ir.Value, can_inl: ir.Value, span: ir.Value
+) -> ir.Value:
+    """Map a 4-bit span mask ``v_bits`` at slice ``u_rel`` into a 16-bit row-major 4x4 mask."""
+    i32 = ir.IntegerType.get_signless(32)
+    c0_i32 = arith.constant(i32, 0)
+    row_bits = arith.shli(v_bits, arith.shli(u_rel, arith.constant(i32, 2)))
+    # Scatter bits [3:0] -> bit positions {12, 8, 4, 0} in 4 ALU ops without carry.
+    t = arith.andi(
+        arith.ori(v_bits, arith.shli(v_bits, arith.constant(i32, 6))),
+        arith.constant(i32, 0x0303),
+    )
+    col_pat = arith.andi(
+        arith.ori(t, arith.shli(t, arith.constant(i32, 3))),
+        arith.constant(i32, 0x1111),
+    )
+    col_bits = arith.shli(col_pat, u_rel)
+    return arith.select(
+        arith.andi(can_inl, arith.cmpi(arith.CmpIPredicate.sgt, span, c0_i32)),
+        arith.select(is_y, row_bits, col_bits),
+        c0_i32,
+    )
+
+
+def _mlir_pack_inline_4x4(
+    fin_mask: ir.Value,
+    fin_cnt: ir.Value,
+    can_inl: ir.Value,
+    is_y: ir.Value,
+    u0: ir.Value,
+    v0: ir.Value,
+    tile_width: int,
+) -> ir.Value:
+    """Pack ``[bit31=1 | 16-bit 4x4 mask << 15 | 15-bit t0]`` when ``can_inl`` and non-empty."""
+    i32 = ir.IntegerType.get_signless(32)
+    c0_i32 = arith.constant(i32, 0)
+    ty0 = arith.select(is_y, u0, v0)
+    tx0 = arith.select(is_y, v0, u0)
+    t0 = arith.addi(arith.muli(ty0, arith.constant(i32, tile_width)), tx0)
+    packed_meta = arith.ori(
+        arith.ori(
+            arith.constant(i32, -2147483648),
+            arith.shli(fin_mask, arith.constant(i32, 15)),
+        ),
+        t0,
+    )
+    return arith.select(
+        arith.andi(can_inl, arith.cmpi(arith.CmpIPredicate.ne, fin_mask, c0_i32)),
+        packed_meta,
+        fin_cnt,
     )
 
 
@@ -496,10 +549,10 @@ def _mlir_accutile_count_3dgs(
         lmin0 = arith.select(in_ch0, cmin0, bv_max)
         lmax0 = arith.select(in_ch0, cmax0, bv_min)
         if inline_meta:
-            c3_i32 = arith.constant(i32, 3)
+            c4_i32 = arith.constant(i32, 4)
             can_inl = arith.andi(
-                arith.cmpi(arith.CmpIPredicate.sle, arith.subi(u1, u0), c3_i32),
-                arith.cmpi(arith.CmpIPredicate.sle, arith.subi(v1, v0), c3_i32),
+                arith.cmpi(arith.CmpIPredicate.sle, arith.subi(u1, u0), c4_i32),
+                arith.cmpi(arith.CmpIPredicate.sle, arith.subi(v1, v0), c4_i32),
             )
             w_op = scf.WhileOp(
                 [i32, f32, f32, f32, i32, i32],
@@ -553,39 +606,17 @@ def _mlir_accutile_count_3dgs(
             span = arith.maxsi(arith.subi(end, first), c0_i32)
             if inline_meta:
                 assert can_inl is not None
-                sp_c = arith.minsi(span, arith.constant(i32, 3))
+                sp_c = arith.minsi(span, arith.constant(i32, 4))
                 v_rel = arith.minsi(
                     arith.maxsi(arith.subi(first, v0), c0_i32),
-                    arith.constant(i32, 2),
+                    arith.constant(i32, 3),
                 )
                 u_rel = arith.minsi(
                     arith.maxsi(arith.subi(u, u0), c0_i32),
-                    arith.constant(i32, 2),
+                    arith.constant(i32, 3),
                 )
                 v_bits = arith.shli(arith.subi(arith.shli(c1_i32, sp_c), c1_i32), v_rel)
-                row_bits = arith.shli(v_bits, arith.muli(u_rel, arith.constant(i32, 3)))
-                col_pat = arith.ori(
-                    arith.ori(
-                        arith.andi(v_bits, c1_i32),
-                        arith.shli(
-                            arith.andi(v_bits, arith.constant(i32, 2)),
-                            arith.constant(i32, 2),
-                        ),
-                    ),
-                    arith.shli(
-                        arith.andi(v_bits, arith.constant(i32, 4)),
-                        arith.constant(i32, 4),
-                    ),
-                )
-                col_bits = arith.shli(col_pat, u_rel)
-                step_bits = arith.select(
-                    arith.andi(
-                        can_inl,
-                        arith.cmpi(arith.CmpIPredicate.sgt, span, c0_i32),
-                    ),
-                    arith.select(is_y, row_bits, col_bits),
-                    c0_i32,
-                )
+                step_bits = _mlir_inline_4x4_step_bits(v_bits, u_rel, is_y, can_inl, span)
                 scf.yield_(
                     [
                         arith.addi(u, c1_i32),
@@ -608,27 +639,10 @@ def _mlir_accutile_count_3dgs(
                 )
         if inline_meta:
             assert can_inl is not None
-            fin_cnt = w_op.results[4]
-            fin_mask = w_op.results[5]
-            ty0 = arith.select(is_y, u0, v0)
-            tx0 = arith.select(is_y, v0, u0)
-            t0 = arith.addi(arith.muli(ty0, arith.constant(i32, tile_width)), tx0)
-            packed_meta = arith.ori(
-                arith.ori(
-                    arith.constant(i32, -2147483648),
-                    arith.shli(fin_mask, arith.constant(i32, 16)),
-                ),
-                t0,
-            )
             scf.yield_(
                 [
-                    arith.select(
-                        arith.andi(
-                            can_inl,
-                            arith.cmpi(arith.CmpIPredicate.ne, fin_mask, c0_i32),
-                        ),
-                        packed_meta,
-                        fin_cnt,
+                    _mlir_pack_inline_4x4(
+                        w_op.results[5], w_op.results[4], can_inl, is_y, u0, v0, tile_width
                     )
                 ]
             )
@@ -719,10 +733,10 @@ def _mlir_accutile_count_2dgs(
         lmin0 = arith.select(in_ch0, cmin0, bv_max)
         lmax0 = arith.select(in_ch0, cmax0, bv_min)
         if inline_meta:
-            c3_i32 = arith.constant(i32, 3)
+            c4_i32 = arith.constant(i32, 4)
             can_inl = arith.andi(
-                arith.cmpi(arith.CmpIPredicate.sle, arith.subi(lu1, lu0), c3_i32),
-                arith.cmpi(arith.CmpIPredicate.sle, arith.subi(lv1, lv0), c3_i32),
+                arith.cmpi(arith.CmpIPredicate.sle, arith.subi(lu1, lu0), c4_i32),
+                arith.cmpi(arith.CmpIPredicate.sle, arith.subi(lv1, lv0), c4_i32),
             )
             w_op = scf.WhileOp(
                 [i32, f32, f32, f32, i32, i32],
@@ -786,30 +800,17 @@ def _mlir_accutile_count_2dgs(
             a0, l0, a1, l1, span = _mlir_union_spans(ef, ee, df, de)
             if inline_meta:
                 assert can_inl is not None
-                c2_i32 = arith.constant(i32, 2)
                 c3_i32_l = arith.constant(i32, 3)
+                c4_i32_l = arith.constant(i32, 4)
 
                 def _seg_bits(st_v: ir.Value, ln_v: ir.Value) -> ir.Value:
-                    sp_c = arith.minsi(ln_v, c3_i32_l)
-                    v_rel = arith.minsi(arith.maxsi(arith.subi(st_v, lv0), c0_i32), c2_i32)
+                    sp_c = arith.minsi(ln_v, c4_i32_l)
+                    v_rel = arith.minsi(arith.maxsi(arith.subi(st_v, lv0), c0_i32), c3_i32_l)
                     return arith.shli(arith.subi(arith.shli(c1_i32, sp_c), c1_i32), v_rel)
 
                 v_bits = arith.ori(_seg_bits(a0, l0), _seg_bits(a1, l1))
-                u_rel = arith.minsi(arith.maxsi(arith.subi(u, lu0), c0_i32), c2_i32)
-                row_bits = arith.shli(v_bits, arith.muli(u_rel, c3_i32_l))
-                col_pat = arith.ori(
-                    arith.ori(
-                        arith.andi(v_bits, c1_i32),
-                        arith.shli(arith.andi(v_bits, c2_i32), c2_i32),
-                    ),
-                    arith.shli(arith.andi(v_bits, arith.constant(i32, 4)), arith.constant(i32, 4)),
-                )
-                col_bits = arith.shli(col_pat, u_rel)
-                step_bits = arith.select(
-                    arith.andi(can_inl, arith.cmpi(arith.CmpIPredicate.sgt, span, c0_i32)),
-                    arith.select(is_y, row_bits, col_bits),
-                    c0_i32,
-                )
+                u_rel = arith.minsi(arith.maxsi(arith.subi(u, lu0), c0_i32), c3_i32_l)
+                step_bits = _mlir_inline_4x4_step_bits(v_bits, u_rel, is_y, can_inl, span)
                 scf.yield_(
                     [
                         arith.addi(u, c1_i32),
@@ -824,27 +825,10 @@ def _mlir_accutile_count_2dgs(
                 scf.yield_([arith.addi(u, c1_i32), next_line, umin, umax, arith.addi(cnt, span)])
         if inline_meta:
             assert can_inl is not None
-            fin_cnt = w_op.results[4]
-            fin_mask = w_op.results[5]
-            ty0 = arith.select(is_y, lu0, lv0)
-            tx0 = arith.select(is_y, lv0, lu0)
-            t0 = arith.addi(arith.muli(ty0, arith.constant(i32, tile_width)), tx0)
-            packed_meta = arith.ori(
-                arith.ori(
-                    arith.constant(i32, -2147483648),
-                    arith.shli(fin_mask, arith.constant(i32, 16)),
-                ),
-                t0,
-            )
             scf.yield_(
                 [
-                    arith.select(
-                        arith.andi(
-                            can_inl,
-                            arith.cmpi(arith.CmpIPredicate.ne, fin_mask, c0_i32),
-                        ),
-                        packed_meta,
-                        fin_cnt,
+                    _mlir_pack_inline_4x4(
+                        w_op.results[5], w_op.results[4], can_inl, is_y, lu0, lv0, tile_width
                     )
                 ]
             )

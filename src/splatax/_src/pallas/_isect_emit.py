@@ -96,6 +96,7 @@ def _emit_tiles_pallas(
         else jnp.array([n_entries], dtype=jnp.int32)
     )
 
+    smem_wcap = 512 if (inline_meta and not coalesced_emit) else _EMIT_WCAP
     _make_emit_helpers = _make_emit_helpers_for_config(
         row_stride=row_stride,
         coalesced_emit=coalesced_emit,
@@ -111,6 +112,7 @@ def _emit_tiles_pallas(
         tile_size=tile_size,
         tile_width=tile_width,
         use_accutile=use_accutile,
+        smem_wcap=smem_wcap,
     )
 
     def _emit_body(
@@ -163,7 +165,7 @@ def _emit_tiles_pallas(
         if cta_ctx is not None:
             cta_ctx.__enter__()
 
-        wcap = 288 if (inline_meta and not coalesced_emit) else _EMIT_WCAP
+        wcap = smem_wcap
         w_sm_i32 = arith.muli(warp_i32, arith.constant(i32, wcap))
         (
             sk_base,
@@ -341,23 +343,22 @@ def _emit_tiles_pallas(
             raw_cnt = if_cnt.results[0]
 
             if inline_meta:
-                # Fast path: when all 32 lanes in a warp carry 3x3 inline bitmasks (<= 288 pairs),
+                # Fast path: when all 32 lanes in a warp carry 4x4 inline bitmasks (<= 512 pairs),
                 # stage pairs in per-warp SMEM and flush to GMEM with 100% coalesced 32-lane stores.
                 assert sk_base is not None and sf_base is not None
                 is_inl = arith.cmpi(arith.CmpIPredicate.slt, raw_cnt, c0_i32)
                 all_inl = arith.cmpi(
                     arith.CmpIPredicate.eq, _ptx_vote_ballot(is_inl), arith.constant(i32, -1)
                 )
-                tw_m3 = arith.constant(i32, tile_width - 3)
-                c11_i32 = arith.constant(i32, 11)
-                c5_i32 = arith.constant(i32, 5)
+                tw_m4 = arith.constant(i32, tile_width - 4)
+                c2_i32 = arith.constant(i32, 2)
 
                 def _emit_inline_mask(
                     raw_v: ir.Value, out_id_v: ir.Value, start_sl: ir.Value, store_f
                 ) -> None:
-                    t0_v = arith.andi(raw_v, arith.constant(i32, 0xFFFF))
+                    t0_v = arith.andi(raw_v, arith.constant(i32, 0x7FFF))
                     mask_v = arith.andi(
-                        arith.shrui(raw_v, arith.constant(i32, 16)), arith.constant(i32, 0x1FF)
+                        arith.shrui(raw_v, arith.constant(i32, 15)), arith.constant(i32, 0xFFFF)
                     )
                     mw_op = scf.WhileOp([i32, i32], [mask_v, start_sl])
                     mwb = mw_op.before.blocks.append(i32, i32)
@@ -371,8 +372,8 @@ def _emit_tiles_pallas(
                         cur_m, cur_sl = mwa.arguments
                         bit_i = _ptx_clz(_ptx_brev(cur_m))
                         nxt_m = arith.andi(cur_m, arith.subi(cur_m, c1_i32))
-                        dy_i = arith.shrui(arith.muli(bit_i, c11_i32), c5_i32)
-                        tk_i = arith.addi(arith.addi(t0_v, bit_i), arith.muli(dy_i, tw_m3))
+                        dy_i = arith.shrui(bit_i, c2_i32)
+                        tk_i = arith.addi(arith.addi(t0_v, bit_i), arith.muli(dy_i, tw_m4))
                         store_f(tk_i, out_id_v, cur_sl)
                         scf.yield_([nxt_m, arith.addi(cur_sl, c1_i32)])
 
@@ -388,7 +389,7 @@ def _emit_tiles_pallas(
                 if_all_inl = scf.IfOp(all_inl, has_else=True)
                 with ir.InsertionPoint(if_all_inl.then_block):
                     mask_a = arith.andi(
-                        arith.shrui(raw_cnt, arith.constant(i32, 16)), arith.constant(i32, 0x1FF)
+                        arith.shrui(raw_cnt, arith.constant(i32, 15)), arith.constant(i32, 0xFFFF)
                     )
                     cnt_a = _ptx_popc(mask_a)
                     end_a = memref_d.load(endr, [j_idx])
@@ -406,8 +407,8 @@ def _emit_tiles_pallas(
                     if_inl = scf.IfOp(is_inl)
                     with ir.InsertionPoint(if_inl.then_block):
                         mask_b = arith.andi(
-                            arith.shrui(raw_cnt, arith.constant(i32, 16)),
-                            arith.constant(i32, 0x1FF),
+                            arith.shrui(raw_cnt, arith.constant(i32, 15)),
+                            arith.constant(i32, 0xFFFF),
                         )
                         cnt_b = _ptx_popc(mask_b)
                         slot_b = arith.subi(memref_d.load(endr, [j_idx]), cnt_b)
@@ -665,7 +666,6 @@ def _emit_tiles_pallas(
         return ok_f, of_f
 
     if coalesced_emit or inline_meta:
-        smem_wcap = 288 if (inline_meta and not coalesced_emit) else _EMIT_WCAP
         if split_big:
 
             def kernel_cs(

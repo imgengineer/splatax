@@ -17,6 +17,7 @@ from ._ptx import (
     _load_as_f32,
     _load_v4_as_f32,
     _ptx_rcp_approx,
+    _ptx_sqrt_approx,
     _store_f32,
     _store_v4_f32,
 )
@@ -37,7 +38,7 @@ def _updated(
     """Parameter and moments after one update."""
     m = math_d.fma(rest_b1, g, arith.mulf(b1, m))
     v = math_d.fma(rest_b2, arith.mulf(g, g), arith.mulf(b2, v))
-    inverse = _ptx_rcp_approx(arith.addf(math_d.sqrt(v), eps))
+    inverse = _ptx_rcp_approx(arith.addf(_ptx_sqrt_approx(v), eps))
     return math_d.fma(arith.negf(arith.mulf(lr, m)), inverse, p), m, v
 
 

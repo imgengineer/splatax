@@ -577,7 +577,7 @@ def _backward_3dgs_pallas_fused(
                         rest = neg(mul(v_alpha, final_t)) if has_alpha_grad else zero
                         for a, b, v in zip(load("out_rgb", at_rgb, cdim), front, cot, strict=True):
                             rest = fma(sub(a, b), v, rest)
-                        return [t, arith.divf(rest, t)]
+                        return [t, mul(rest, _ptx_rcp_approx(t))]
 
                     state = [final_t, behind]
                     if use_split:
@@ -723,7 +723,12 @@ def _backward_3dgs_pallas_fused(
                 ]
 
                 def shade(k: int, old: list[ir.Value]) -> list[ir.Value]:
-                    """State of a pixel in front of the Gaussian, and the sums with this pixel."""
+                    """State of a pixel in front of the Gaussian, and the sums with this pixel.
+
+                    Branchless per-lane shading: setting ``alpha = 0`` when not covered leaves
+                    ``new_t``, ``behind``, and all gradient sums unchanged without ``BSSY``/``BSYNC``
+                    reconvergence overhead on divergent Gaussian edges.
+                    """
                     t, behind, *sums = old
                     dy = sub(dy_first, _float(4.0 * k)) if k else dy_first
                     e = fma(dy, fma(c2, dy, e_dx), e_dx2)
@@ -732,18 +737,27 @@ def _backward_3dgs_pallas_fused(
                         arith.andi(_compare("sle", step, lasts[k]), _compare("OLE", e, zero)),
                         _compare("OGE", raw, _float(ALPHA_THRESHOLD)),
                     )
-
-                    def covered() -> list[ir.Value]:
-                        alpha = arith.minnumf(raw, _float(MAX_ALPHA))
-                        new_t = mul(t, _ptx_rcp_approx(sub(one, alpha)))
-                        weight = mul(alpha, new_t)
-                        # The color of the Gaussian minus that behind, times the cotangents
-                        change = neg(behind)
-                        for a, b in zip(colors, cots[k], strict=True):
-                            change = fma(a, b, change)
-                        is_free = _compare("OLE", raw, _float(MAX_ALPHA))
-                        v = neg(mul(raw, arith.select(is_free, mul(new_t, change), zero)))
-                        v_dy = mul(v, dy)
+                    alpha = arith.select(is_covered, arith.minnumf(raw, _float(MAX_ALPHA)), zero)
+                    new_t = mul(t, _ptx_rcp_approx(sub(one, alpha)))
+                    weight = mul(alpha, new_t)
+                    # The color of the Gaussian minus that behind, times the cotangents
+                    change = neg(behind)
+                    for a, b in zip(colors, cots[k], strict=True):
+                        change = fma(a, b, change)
+                    is_free = arith.andi(is_covered, _compare("OLE", raw, _float(MAX_ALPHA)))
+                    # When is_free holds, alpha == raw so raw * new_t == weight.
+                    v = arith.select(is_free, neg(mul(weight, change)), zero)
+                    v_dy = mul(v, dy)
+                    if k == 0:
+                        new = [v, v_dy, mul(v_dy, dy)]
+                        new += [mul(weight, cot) for cot in cots[0]]
+                        if compute_absgrad:
+                            v_dx = mul(v, dx)
+                            new += [
+                                _ptx_abs(fma(a, v_dx, mul(b, v_dy)))
+                                for a, b in zip(conic[:2], conic[1:], strict=True)
+                            ]
+                    else:
                         new = [add(sums[0], v), add(sums[1], v_dy), fma(v_dy, dy, sums[2])]
                         new += [
                             fma(weight, cot, x)
@@ -755,9 +769,7 @@ def _backward_3dgs_pallas_fused(
                                 add(x, _ptx_abs(fma(a, v_dx, mul(b, v_dy))))
                                 for x, a, b in zip(sums[-2:], conic[:2], conic[1:], strict=True)
                             ]
-                        return [new_t, fma(alpha, change, behind), *new]
-
-                    return _if(is_covered, covered, old, [f32] * len(old))
+                    return [new_t, fma(alpha, change, behind), *new]
 
                 # Of the lane: sums of v, v dy, v dy^2, gradients of the colors, and with
                 # ``absgrad`` sums of the absolute gradients of the mean
