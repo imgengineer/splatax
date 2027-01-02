@@ -16,6 +16,7 @@ from ._rasterize_eval3d_bwd_fused import (
     _backward_eval3d_fused_kernel,
     _flush_pinhole_cam_grad_warp,
 )
+from ._rasterize_eval3d_fwd import _BWD_SPLIT_STRIDE_EVAL3D
 
 
 @cute.kernel
@@ -789,6 +790,13 @@ def launch_backward_eval3d(
     v_rgb: cute.Tensor,
     v_alpha: cute.Tensor,
     v_rnor: cute.Tensor,
+    tile_order: cute.Tensor,
+    ckpt_cnt: cute.Tensor,
+    ckpt_meta: cute.Tensor,
+    ckpt_buf: cute.Tensor,
+    tile_lseg: cute.Tensor,
+    rgb_out: cute.Tensor,
+    nor_out: cute.Tensor,
     g_means: cute.Tensor,
     g_quats: cute.Tensor,
     g_scales: cute.Tensor,
@@ -820,6 +828,12 @@ def launch_backward_eval3d(
     compute_ray_grad: cutlass.Constexpr,
     has_alpha_grad: cutlass.Constexpr,
     has_normal_grad: cutlass.Constexpr,
+    use_lpt: cutlass.Constexpr = False,
+    cull: cutlass.Constexpr = True,
+    split_ckpts: cutlass.Constexpr = 0,
+    split_stride: cutlass.Constexpr = _BWD_SPLIT_STRIDE_EVAL3D,
+    use_bw_v8: cutlass.Constexpr = False,
+    use_red_v4: cutlass.Constexpr = False,
 ):
     bg_z = n_images * cdim if cutlass.const_expr(has_bg) else 1
     pixels = n_images * height * width
@@ -854,6 +868,9 @@ def launch_backward_eval3d(
     if n_isects > 0 or has_bg:
         if cutlass.const_expr(use_aos):
             aos_block: cutlass.Constexpr = 128 if tile_size == 16 else 32
+            bwd_grid = n_images * tiles_x * tiles_y + (
+                split_ckpts if cutlass.const_expr(split_ckpts > 0) else 0
+            )
             _backward_eval3d_fused_kernel(
                 packed_fwd,
                 packed_bwd,
@@ -869,6 +886,13 @@ def launch_backward_eval3d(
                 v_rgb,
                 v_alpha,
                 v_rnor,
+                tile_order,
+                ckpt_cnt,
+                ckpt_meta,
+                ckpt_buf,
+                tile_lseg,
+                rgb_out,
+                nor_out,
                 g_means,
                 g_quats,
                 g_scales,
@@ -877,6 +901,7 @@ def launch_backward_eval3d(
                 g_bg,
                 g_ro,
                 g_rd,
+                n_images,
                 n_cameras,
                 n_gauss_per_batch,
                 width,
@@ -894,9 +919,13 @@ def launch_backward_eval3d(
                 compute_ray_grad,
                 has_alpha_grad,
                 has_normal_grad,
-            ).launch(
-                grid=[n_images * tiles_x * tiles_y, 1, 1], block=[aos_block, 1, 1], stream=stream
-            )
+                use_lpt,
+                cull,
+                split_ckpts,
+                split_stride,
+                use_bw_v8,
+                use_red_v4,
+            ).launch(grid=[bwd_grid, 1, 1], block=[aos_block, 1, 1], stream=stream)
         else:
             block_sz: cutlass.Constexpr = ((tile_size * tile_size + 31) // 32) * 32
             _backward_eval3d_kernel(

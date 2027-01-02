@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""CuTe DSL Eval3D world-space ray-Gaussian rasterizer with AoS cp.async & SMEM warp-merge."""
+"""CuTe DSL Eval3D world-space ray-Gaussian rasterizer with AoS cp.async & Split-K bwd."""
 
 from __future__ import annotations
 
@@ -15,12 +15,43 @@ from jax import Array
 from ..kernel_utils import _eval3d_fwd_stride, _should_use_aos_eval3d
 from ..numerics import _normalize_backgrounds, _normalize_tile_masks
 from ..vma import vary_outputs, vma_bwd, vma_fwd
+from ._common import _is_blackwell, _is_hopper_or_newer
 from ._rasterize_eval3d_bwd import (
     launch_backward_eval3d,
 )
 from ._rasterize_eval3d_fwd import (
+    _BWD_SPLIT_STRIDE_EVAL3D,
     launch_forward_eval3d,
 )
+from .rasterize import _lpt_tile_order, _should_use_lpt
+
+_BWD_MAX_CKPTS_CAP_EVAL3D = 16_384
+_BWD_SPLIT_MIN_ISECTS_EVAL3D = 16 * _BWD_SPLIT_STRIDE_EVAL3D
+
+# Test hook: False makes the fused kernels walk every staged Gaussian, as before culling.
+_CULL_EVAL3D = True
+
+
+def _bwd_split_ckpts_eval3d(
+    tile_size: int,
+    cdim: int,
+    use_aos: bool,
+    pinhole_inline: bool,
+    eff_ray_grad: bool,
+    n_isects: int,
+) -> int:
+    """Checkpoint slots for Split-K Eval3D backward (0 = disabled)."""
+    stride = _BWD_SPLIT_STRIDE_EVAL3D
+    if (
+        stride <= 0
+        or (not use_aos)
+        or tile_size != 16
+        or cdim > 4
+        or (eff_ray_grad and not pinhole_inline)
+        or n_isects < _BWD_SPLIT_MIN_ISECTS_EVAL3D
+    ):
+        return 0
+    return min(n_isects // stride, _BWD_MAX_CKPTS_CAP_EVAL3D)
 
 
 @functools.lru_cache(maxsize=256)
@@ -43,6 +74,7 @@ def _get_eval3d_fwd_call(
     pinhole_inline: bool,
     has_pair_count: bool,
     save_bwd_state: bool,
+    split_ckpts: int = 0,
 ):
     from cutlass.jax import cutlass_call
 
@@ -53,6 +85,11 @@ def _get_eval3d_fwd_call(
     fwd_stride = _eval3d_fwd_stride(cdim, use_hit_distance, return_normals) if use_aos else 16
     packed_fwd_elems = in_count * fwd_stride if use_aos else 1
     packed_bwd_elems = bn_count * 16 if (use_aos and save_bwd_state) else 1
+    use_lpt = use_aos and _should_use_lpt(tile_size, n_imgs * tw * th, n_isects)
+    eff_split = split_ckpts if (use_aos and save_bwd_state) else 0
+    n_ck_ch = 1 + cdim + (3 if return_normals else 0)
+    ck_buf_elems = eff_split * n_ck_ch * 256 if eff_split > 0 else 1
+    lseg_elems = n_imgs * tw * th if eff_split > 0 else 1
     return cutlass_call(
         launch_forward_eval3d,
         compile_key=launch_forward_eval3d,
@@ -65,6 +102,10 @@ def _get_eval3d_fwd_call(
             jax.ShapeDtypeStruct((pixels,), jnp.int32),
             jax.ShapeDtypeStruct((packed_fwd_elems,), jnp.float32),
             jax.ShapeDtypeStruct((packed_bwd_elems,), jnp.float32),
+            jax.ShapeDtypeStruct((1,), jnp.int32),
+            jax.ShapeDtypeStruct((max(eff_split, 1) * 2,), jnp.int32),
+            jax.ShapeDtypeStruct((ck_buf_elems,), jnp.float32),
+            jax.ShapeDtypeStruct((lseg_elems,), jnp.int32),
         ),
         use_static_tensors=True,
         vmap_method="sequential",
@@ -87,6 +128,10 @@ def _get_eval3d_fwd_call(
         save_bwd_state=save_bwd_state,
         use_aos=use_aos,
         fwd_stride=fwd_stride,
+        use_lpt=use_lpt,
+        cull=_CULL_EVAL3D,
+        split_ckpts=eff_split,
+        split_stride=_BWD_SPLIT_STRIDE_EVAL3D,
     )
 
 
@@ -111,6 +156,7 @@ def _get_eval3d_bwd_call(
     compute_ray_grad: bool,
     has_alpha_grad: bool,
     has_normal_grad: bool,
+    split_ckpts: int = 0,
 ):
     from cutlass.jax import cutlass_call
 
@@ -123,6 +169,8 @@ def _get_eval3d_bwd_call(
     rd_alloc = max(pixels * 3, 1) if (compute_ray_grad and not pinhole_inline) else 1
     use_aos = _should_use_aos_eval3d(tile_size, cdim, B * N, n_imgs * N, n_isects, True)
     fwd_stride = _eval3d_fwd_stride(cdim, use_hit_distance, return_normals) if use_aos else 16
+    use_lpt = use_aos and _should_use_lpt(tile_size, n_imgs * tw * th, n_isects)
+    eff_split = split_ckpts if use_aos else 0
     return cutlass_call(
         launch_backward_eval3d,
         compile_key=launch_backward_eval3d,
@@ -160,6 +208,12 @@ def _get_eval3d_bwd_call(
         compute_ray_grad=compute_ray_grad,
         has_alpha_grad=has_alpha_grad,
         has_normal_grad=has_normal_grad,
+        use_lpt=use_lpt,
+        cull=_CULL_EVAL3D,
+        split_ckpts=eff_split,
+        split_stride=_BWD_SPLIT_STRIDE_EVAL3D,
+        use_bw_v8=_is_blackwell(),
+        use_red_v4=_is_hopper_or_newer(),
     )
 
 
@@ -202,6 +256,12 @@ def _eval3d_cute_op(
     compute_ray_grad: bool,
 ):
     del compute_ray_grad
+    use_aos = _should_use_aos_eval3d(tile_size, cdim, B * N, n_imgs * N, n_isects, False)
+    order = (
+        _lpt_tile_order(off_a, pc_a, n_isects, has_pair_count)
+        if (use_aos and _should_use_lpt(tile_size, n_imgs * tw * th, n_isects))
+        else jnp.zeros((1,), dtype=jnp.int32)
+    )
     fwd = _get_eval3d_fwd_call(
         B,
         n_imgs,
@@ -221,8 +281,9 @@ def _eval3d_cute_op(
         pinhole_inline,
         has_pair_count,
         False,
+        0,
     )
-    rgb, alpha, rnor, _, last_local, cnt, _, _ = fwd(
+    rgb, alpha, rnor, _, last_local, cnt, *_ = fwd(
         m_bn.reshape(-1),
         q_bn.reshape(-1),
         s_bn.reshape(-1),
@@ -236,6 +297,7 @@ def _eval3d_cute_op(
         bg,
         msk_a,
         pc_a,
+        order,
     )
     return (
         rgb.reshape(n_imgs, height, width, cdim),
@@ -279,9 +341,9 @@ def _eval3d_cute_fwd(
     has_pair_count,
     compute_ray_grad,
 ):
-    del compute_ray_grad
     ro_pert = bool(ro_a.perturbed)
     rd_pert = bool(rd_a.perturbed)
+    eff_ray_grad = bool(compute_ray_grad) and (ro_pert or rd_pert)
     m_bn = m_bn.value
     q_bn = q_bn.value
     s_bn = s_bn.value
@@ -295,6 +357,15 @@ def _eval3d_cute_fwd(
     fid_a = fid_a.value
     msk_a = msk_a.value
     pc_a = pc_a.value
+    use_aos = _should_use_aos_eval3d(tile_size, cdim, B * N, n_imgs * N, n_isects, True)
+    split_ckpts = _bwd_split_ckpts_eval3d(
+        tile_size, cdim, use_aos, pinhole_inline, eff_ray_grad, n_isects
+    )
+    order = (
+        _lpt_tile_order(off_a, pc_a, n_isects, has_pair_count)
+        if (use_aos and _should_use_lpt(tile_size, n_imgs * tw * th, n_isects))
+        else jnp.zeros((1,), dtype=jnp.int32)
+    )
     fwd = _get_eval3d_fwd_call(
         B,
         n_imgs,
@@ -314,8 +385,22 @@ def _eval3d_cute_fwd(
         pinhole_inline,
         has_pair_count,
         True,
+        split_ckpts,
     )
-    rgb, alpha, rnor, final_t, last_local, cnt, packed_fwd, packed_bwd = fwd(
+    (
+        rgb,
+        alpha,
+        rnor,
+        final_t,
+        last_local,
+        cnt,
+        packed_fwd,
+        packed_bwd,
+        ckpt_cnt,
+        ckpt_meta,
+        ckpt_buf,
+        tile_lseg,
+    ) = fwd(
         m_bn.reshape(-1),
         q_bn.reshape(-1),
         s_bn.reshape(-1),
@@ -329,15 +414,27 @@ def _eval3d_cute_fwd(
         bg,
         msk_a,
         pc_a,
+        order,
     )
-    use_aos = _should_use_aos_eval3d(tile_size, cdim, B * N, n_imgs * N, n_isects, True)
     dummy1 = jnp.zeros((1,), dtype=jnp.float32)
+    dummy_i = jnp.zeros((1,), dtype=jnp.int32)
     if use_aos:
         saved_soa = (dummy1, dummy1, dummy1, dummy1, dummy1)
     else:
         saved_soa = (m_bn, q_bn, s_bn, col_in, opa_in)
         packed_fwd = dummy1
         packed_bwd = dummy1
+    if split_ckpts > 0:
+        split_res = (
+            rgb,
+            rnor if return_normals else dummy1,
+            ckpt_cnt,
+            ckpt_meta,
+            ckpt_buf,
+            tile_lseg,
+        )
+    else:
+        split_res = (dummy1, dummy1, dummy_i, dummy_i, dummy1, dummy_i)
     return (
         rgb.reshape(n_imgs, height, width, cdim),
         alpha.reshape(n_imgs, height, width, 1),
@@ -357,6 +454,8 @@ def _eval3d_cute_fwd(
         msk_a,
         final_t,
         last_local,
+        order,
+        *split_res,
         () if ro_pert else None,
         () if rd_pert else None,
     )
@@ -402,6 +501,13 @@ def _eval3d_cute_bwd(
         msk_a,
         final_t,
         last_local,
+        order,
+        rgb_out,
+        nor_out,
+        ckpt_cnt,
+        ckpt_meta,
+        ckpt_buf,
+        tile_lseg,
         ro_pert_flag,
         rd_pert_flag,
     ) = res
@@ -414,6 +520,9 @@ def _eval3d_cute_bwd(
     has_normal_grad = return_normals and (not isinstance(v_rnor, SymZero))
     pixels = n_imgs * height * width
     use_aos = _should_use_aos_eval3d(tile_size, cdim, B * N, n_imgs * N, n_isects, True)
+    split_ckpts = _bwd_split_ckpts_eval3d(
+        tile_size, cdim, use_aos, pinhole_inline, eff_ray_grad, n_isects
+    )
     v_rgb_arr = (
         jnp.zeros((pixels * cdim,), dtype=jnp.float32)
         if isinstance(v_rgb, SymZero)
@@ -449,6 +558,7 @@ def _eval3d_cute_bwd(
         eff_ray_grad,
         has_alpha_grad,
         has_normal_grad,
+        split_ckpts,
     )
     gm, gq, gs, gcol, gop, gbg, gro, grd = bwd(
         m_bn.reshape(-1),
@@ -470,6 +580,13 @@ def _eval3d_cute_bwd(
         v_rgb_arr,
         v_alpha_arr,
         v_rnor_arr,
+        order,
+        ckpt_cnt,
+        ckpt_meta,
+        ckpt_buf,
+        tile_lseg,
+        rgb_out,
+        nor_out,
     )
     if eff_ray_grad:
         g_ro_out = gro[: ro_a.size] if ro_pert else None
@@ -524,7 +641,7 @@ def rasterize_eval3d_cute(
     pair_count: Array | None = None,
     compute_ray_grad: bool = True,
 ) -> tuple[Array, Array, Array | None, Array | None, Array | None]:
-    """CuTe GPU Eval3D rasterizer with SMEM precompute, warp-vote skip, and exact custom_vjp."""
+    """CuTe GPU Eval3D rasterizer with AoS cp.async, ray-box cull, Split-K bwd, and exact VJP."""
     if tile_size > 16:
         raise ValueError(f"rasterize_eval3d_cute supports tile_size <= 16, got {tile_size}")
     batch_shape = means.shape[:-2]

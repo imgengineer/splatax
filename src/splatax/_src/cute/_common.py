@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 
 import cutlass
@@ -14,6 +15,29 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 
 from ..numerics import RATIO_CODE, V_CODE
+
+
+@functools.cache
+def _gpu_sm_major() -> int:
+    """Return the active GPU compute-capability major version, or 0 if unavailable."""
+    try:
+        import jax
+
+        cc = getattr(jax.devices("gpu")[0], "compute_capability", None)
+        return int(str(cc).split(".")[0]) if cc else 0
+    except Exception:
+        return 0
+
+
+def _is_hopper_or_newer() -> bool:
+    """Return True when targeting NVIDIA Hopper or newer (``sm_90+``)."""
+    return _gpu_sm_major() >= 9
+
+
+def _is_blackwell() -> bool:
+    """Return True when targeting NVIDIA Blackwell (``sm_100+``)."""
+    return _gpu_sm_major() >= 10
+
 
 # Fast exp2-based Gaussian evaluation constants
 _NEG_LOG2E = -1.4426950408889634
@@ -273,6 +297,77 @@ def _rsqrt_approx(val, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _rsqrt_approx_ftz(val, *, loc=None, ip=None):
+    """Single-instruction ``1/sqrt(val)`` flushing subnormals (PTX rsqrt.approx.ftz.f32)."""
+    return cutlass.Float32(
+        llvm.inline_asm(
+            cutlass.Float32.mlir_type,
+            [cutlass.Float32(val).ir_value(loc=loc, ip=ip)],
+            "rsqrt.approx.ftz.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _rcp_approx_ftz(val, *, loc=None, ip=None):
+    """Single-instruction ``1/val`` flushing subnormals (PTX rcp.approx.ftz.f32)."""
+    return cutlass.Float32(
+        llvm.inline_asm(
+            cutlass.Float32.mlir_type,
+            [cutlass.Float32(val).ir_value(loc=loc, ip=ip)],
+            "rcp.approx.ftz.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_v8_f32(ptr, *, loc=None, ip=None):
+    """Blackwell ``sm_100+`` 256-bit aligned ``ld.global.v8.b32`` returning 8 float32s."""
+    f32_ty = cutlass.Float32.mlir_type
+    st_ty = ir.Type.parse("!llvm.struct<(f32, f32, f32, f32, f32, f32, f32, f32)>")
+    res = llvm.inline_asm(
+        st_ty,
+        [cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip)],
+        "ld.global.v8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=f,=f,=f,=f,=f,=f,=f,=f,l",
+        has_side_effects=False,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        cutlass.Float32(llvm.extractvalue(f32_ty, res, [k], loc=loc, ip=ip)) for k in range(8)
+    )
+
+
+@dsl_user_op
+def _red_add_gpu_v4(ptr, v0, v1, v2, v3, *, loc=None, ip=None):
+    """Hopper/Blackwell ``sm_90+`` 128-bit ``red.relaxed.gpu.global.add.v4.f32``."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int64(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v1).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v2).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "red.relaxed.gpu.global.add.v4.f32 [$0], {$1, $2, $3, $4};",
+        "l,f,f,f,f",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _ex2_approx_ftz(val, *, loc=None, ip=None):
     """Single-instruction ``2^val`` flushing subnormals to zero (PTX ex2.approx.ftz.f32)."""
     return cutlass.Float32(
@@ -281,6 +376,60 @@ def _ex2_approx_ftz(val, *, loc=None, ip=None):
             [cutlass.Float32(val).ir_value(loc=loc, ip=ip)],
             "ex2.approx.ftz.f32 $0, $1;",
             "=f,f",
+            has_side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _lg2_approx_ftz(val, *, loc=None, ip=None):
+    """Single-instruction ``log2(val)`` flushing subnormals to zero (PTX lg2.approx.ftz.f32)."""
+    return cutlass.Float32(
+        llvm.inline_asm(
+            cutlass.Float32.mlir_type,
+            [cutlass.Float32(val).ir_value(loc=loc, ip=ip)],
+            "lg2.approx.ftz.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _fmin_nan(a, b, *, loc=None, ip=None):
+    """IEEE-754-2019 minimum propagating NaN (PTX min.NaN.f32, sm_80+)."""
+    return cutlass.Float32(
+        llvm.inline_asm(
+            cutlass.Float32.mlir_type,
+            [
+                cutlass.Float32(a).ir_value(loc=loc, ip=ip),
+                cutlass.Float32(b).ir_value(loc=loc, ip=ip),
+            ],
+            "min.NaN.f32 $0, $1, $2;",
+            "=f,f,f",
+            has_side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _fmax_nan(a, b, *, loc=None, ip=None):
+    """IEEE-754-2019 maximum propagating NaN (PTX max.NaN.f32, sm_80+)."""
+    return cutlass.Float32(
+        llvm.inline_asm(
+            cutlass.Float32.mlir_type,
+            [
+                cutlass.Float32(a).ir_value(loc=loc, ip=ip),
+                cutlass.Float32(b).ir_value(loc=loc, ip=ip),
+            ],
+            "max.NaN.f32 $0, $1, $2;",
+            "=f,f,f",
             has_side_effects=False,
             loc=loc,
             ip=ip,
