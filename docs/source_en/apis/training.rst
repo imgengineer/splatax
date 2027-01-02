@@ -61,6 +61,8 @@ Settings
 
 .. autofunction:: parse_resolution_schedule_arg
 
+.. autofunction:: parse_batch_schedule_arg
+
 Evaluation and Checkpoints
 --------------------------
 

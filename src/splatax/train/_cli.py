@@ -28,7 +28,12 @@ from ..data._colmap import (
 from ..data._loading import DEFAULT_NUM_WORKERS, Frame, parse_cache_images_arg
 from ..densify import DefaultStrategy, FastStrategy, MCMCStrategy
 from ._compilation_cache import enable_compilation_cache
-from ._config import Storage, TrainConfig, parse_resolution_schedule_arg
+from ._config import (
+    Storage,
+    TrainConfig,
+    parse_batch_schedule_arg,
+    parse_resolution_schedule_arg,
+)
 from ._loop import train_and_evaluate
 from ._scaling import StepScaler
 
@@ -267,6 +272,58 @@ def main(argv: list[str] | None = None) -> None:
         ),
     )
     parser.add_argument(
+        "--batch-schedule",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated 'until_step:num_images' multi-image step schedule, e.g. "
+            "'800:4,1000:2'. Empty string disables multi-image batching. At 1000 steps, "
+            "--strategy fast uses '800:4,1000:2'."
+        ),
+    )
+    parser.add_argument(
+        "--ssim-lambda",
+        type=float,
+        default=0.2,
+        help="Weight of the SSIM loss (default: 0.2, with --strategy fast 0.65, "
+        "with --fewer-gaussians 0.8)",
+    )
+    parser.add_argument(
+        "--ssim-window",
+        type=int,
+        default=11,
+        help="Odd SSIM window size in pixels, 3..11 on GPU (default: 11, with --strategy fast 3)",
+    )
+    parser.add_argument(
+        "--l2-lambda",
+        type=float,
+        default=0.0,
+        help="Weight of the MSE image loss term (default: 0.0, with --strategy fast 6.0)",
+    )
+    parser.add_argument(
+        "--min-transmittance",
+        type=float,
+        default=1e-4,
+        help="Transmittance cutoff for 3DGS rasterization (default: 1e-4, with --strategy fast 1e-3)",
+    )
+    parser.add_argument(
+        "--tile-size",
+        type=int,
+        default=16,
+        help="Rasterizer tile size in pixels (default: 16)",
+    )
+    parser.add_argument(
+        "--lpips-net",
+        choices=("alex", "vgg"),
+        default="alex",
+        help="Backbone network for LPIPS evaluation (default: alex)",
+    )
+    parser.add_argument(
+        "--eval-color-correct",
+        action="store_true",
+        help="Apply affine color correction before computing validation metrics",
+    )
+    parser.add_argument(
         "--use-bucketing",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -378,6 +435,10 @@ def main(argv: list[str] | None = None) -> None:
             post_prune_opa=fast.strategy.final_prune_opa,
             final_prune_metric=fast.strategy.final_prune_metric,
             cap_max=fast.strategy.cap_max,
+            ssim_lambda=fast.ssim_lambda,
+            ssim_window=fast.ssim_window,
+            l2_lambda=fast.l2_lambda,
+            min_transmittance=fast.min_transmittance,
         )
     elif args.fewer_gaussians or args.opacity_entropy is not None:
         parser.error("--fewer-gaussians and --opacity-entropy require --strategy fast")
@@ -461,7 +522,11 @@ def _start_gpu() -> None:
 def _config(args: argparse.Namespace) -> TrainConfig:
     make: Callable[..., TrainConfig] = TrainConfig
     strategy: DefaultStrategy | FastStrategy | MCMCStrategy
-    schedule = {"resolution_schedule": parse_resolution_schedule_arg(args.resolution_schedule)}
+    schedule: dict[str, tuple[tuple[int, int], ...]] = {
+        "resolution_schedule": parse_resolution_schedule_arg(args.resolution_schedule)
+    }
+    if args.batch_schedule is not None:
+        schedule["batch_schedule"] = parse_batch_schedule_arg(args.batch_schedule)
     if args.strategy == "fast":
         preset = TrainConfig.fast(args.steps, fewer_gaussians=args.fewer_gaussians)
         make = functools.partial(dataclasses.replace, preset)
@@ -476,7 +541,7 @@ def _config(args: argparse.Namespace) -> TrainConfig:
             final_prune_metric=args.final_prune_metric,
         )
         if not args.resolution_schedule:
-            schedule = {}
+            schedule.pop("resolution_schedule", None)
     elif args.strategy == "mcmc":
         strategy = MCMCStrategy(cap_max=args.cap_max)
     else:
@@ -514,6 +579,13 @@ def _config(args: argparse.Namespace) -> TrainConfig:
         tile_bwd_keep_ratio=args.tile_bwd_keep_ratio,
         tile_bwd_start_iter=args.tile_bwd_start_iter,
         tile_bwd_stop_iter=args.tile_bwd_stop_iter,
+        ssim_lambda=args.ssim_lambda,
+        ssim_window=args.ssim_window,
+        l2_lambda=args.l2_lambda,
+        min_transmittance=args.min_transmittance,
+        tile_size=args.tile_size,
+        lpips_net=args.lpips_net,
+        eval_color_correct=args.eval_color_correct,
         use_bucketing=args.use_bucketing,
         bucket_step=args.bucket_step,
         pose_opt=args.pose_opt,

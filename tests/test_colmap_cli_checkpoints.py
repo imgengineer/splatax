@@ -481,12 +481,80 @@ def test_train_command_uses_the_settings_of_the_strategy(options, expected):
             ["--normal-start-iter", "10", "--dist-start-iter", "20"],
             {"normal_loss_weight": 0.0, "normal_start_iter": 10, "dist_start_iter": 20},
         ),
+        (
+            [
+                "--batch-schedule",
+                "400:4,800:2",
+                "--ssim-lambda",
+                "0.5",
+                "--ssim-window",
+                "5",
+                "--l2-lambda",
+                "2.5",
+                "--min-transmittance",
+                "1e-3",
+                "--tile-size",
+                "8",
+                "--lpips-net",
+                "vgg",
+                "--eval-color-correct",
+            ],
+            {
+                "batch_schedule": ((400, 4), (800, 2)),
+                "ssim_lambda": 0.5,
+                "ssim_window": 5,
+                "l2_lambda": 2.5,
+                "min_transmittance": 1e-3,
+                "tile_size": 8,
+                "lpips_net": "vgg",
+                "eval_color_correct": True,
+            },
+        ),
     ],
 )
 def test_train_command_passes_its_options_to_the_config(options, expected):
     config = _config_of_the_command(*options)
     values = vars(config.strategy) | vars(config)
     assert {name: values[name] for name in expected} == expected
+
+
+def test_parse_batch_schedule_and_fast_overrides(tmp_path: Path, capsys):
+    """``parse_batch_schedule_arg`` validates inputs and CLI overrides ``--strategy fast``."""
+    from splatax.train import parse_batch_schedule_arg
+
+    assert parse_batch_schedule_arg("") == ()
+    assert parse_batch_schedule_arg(" 800:4, 400:2 ") == ((400, 2), (800, 4))
+    with pytest.raises(ValueError, match="expected 'until_step:num_images'"):
+        parse_batch_schedule_arg("bad")
+    with pytest.raises(ValueError, match="must be integers"):
+        parse_batch_schedule_arg("100:two")
+    with pytest.raises(ValueError, match="until_step >= 0 and num_images >= 1"):
+        parse_batch_schedule_arg("100:0")
+
+    # Fast preset defaults stay intact when omitted and can be overridden individually.
+    cfg = _config_of_the_command(
+        "--strategy",
+        "fast",
+        "--batch-schedule",
+        "",
+        "--min-transmittance",
+        "2e-3",
+        "--l2-lambda",
+        "1.5",
+        "--ssim-window",
+        "7",
+        "--ssim-lambda",
+        "0.4",
+    )
+    assert cfg.batch_schedule == ()
+    assert cfg.min_transmittance == pytest.approx(2e-3)
+    assert cfg.l2_lambda == pytest.approx(1.5)
+    assert cfg.ssim_window == 7
+    assert cfg.ssim_lambda == pytest.approx(0.4)
+
+    with pytest.raises(SystemExit):
+        main([str(tmp_path), "--batch-schedule", "100:0"])
+    assert "batch_schedule" in capsys.readouterr().err
 
 
 def test_settings_of_a_fast_training():

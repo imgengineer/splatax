@@ -55,6 +55,8 @@
 
 .. autofunction:: parse_resolution_schedule_arg
 
+.. autofunction:: parse_batch_schedule_arg
+
 评估与检查点
 ------------
 

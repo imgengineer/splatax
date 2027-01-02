@@ -23,13 +23,10 @@ Storage = Literal["compact", "float32", "rmsprop_row"]
 B1, B2, EPS = 0.9, 0.999, 1e-15
 
 
-def parse_resolution_schedule_arg(spec: str) -> tuple[tuple[int, int], ...]:
-    """Parse a comma-separated ``until_step:factor`` resolution schedule string.
-
-    An empty or whitespace-only string returns ``()``. For example, ``"4000:4,10000:2"``
-    returns ``((4000, 4), (10000, 2))``. Raises ``ValueError`` on malformed entries or
-    values outside ``until_step >= 0`` and ``factor >= 1``.
-    """
+def _parse_step_schedule_arg(
+    spec: str, *, field_name: str, value_name: str
+) -> tuple[tuple[int, int], ...]:
+    """Parse a comma-separated ``until_step:<value>`` schedule string."""
     text = spec.strip()
     if not text:
         return ()
@@ -39,22 +36,42 @@ def parse_resolution_schedule_arg(spec: str) -> tuple[tuple[int, int], ...]:
         parts = item.split(":")
         if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
             raise ValueError(
-                f"Invalid resolution schedule entry {raw_item!r}; expected 'until_step:factor'"
+                f"Invalid {field_name} entry {raw_item!r}; expected 'until_step:{value_name}'"
             )
         try:
             until_step = int(parts[0].strip())
-            factor = int(parts[1].strip())
+            value = int(parts[1].strip())
         except ValueError as exc:
             raise ValueError(
-                f"Invalid resolution schedule entry {raw_item!r}; step and factor must be integers"
+                f"Invalid {field_name} entry {raw_item!r}; step and {value_name} must be integers"
             ) from exc
-        if until_step < 0 or factor < 1:
+        if until_step < 0 or value < 1:
             raise ValueError(
-                "resolution_schedule entries must satisfy until_step >= 0 and factor >= 1, "
-                f"got {(until_step, factor)!r}"
+                f"{field_name} entries must satisfy until_step >= 0 and {value_name} >= 1, "
+                f"got {(until_step, value)!r}"
             )
-        pairs.append((until_step, factor))
-    return tuple(sorted(pairs))
+        pairs.append((until_step, value))
+    return tuple(sorted(pairs, key=lambda pair: pair[0]))
+
+
+def parse_resolution_schedule_arg(spec: str) -> tuple[tuple[int, int], ...]:
+    """Parse a comma-separated ``until_step:factor`` resolution schedule string.
+
+    An empty or whitespace-only string returns ``()``. For example, ``"4000:4,10000:2"``
+    returns ``((4000, 4), (10000, 2))``. Raises ``ValueError`` on malformed entries or
+    values outside ``until_step >= 0`` and ``factor >= 1``.
+    """
+    return _parse_step_schedule_arg(spec, field_name="resolution_schedule", value_name="factor")
+
+
+def parse_batch_schedule_arg(spec: str) -> tuple[tuple[int, int], ...]:
+    """Parse a comma-separated ``until_step:num_images`` batch schedule string.
+
+    An empty or whitespace-only string returns ``()``. For example, ``"800:4,1000:2"``
+    returns ``((800, 4), (1000, 2))``. Raises ``ValueError`` on malformed entries or
+    values outside ``until_step >= 0`` and ``num_images >= 1``.
+    """
+    return _parse_step_schedule_arg(spec, field_name="batch_schedule", value_name="num_images")
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
