@@ -9,6 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- `splatax-train` CLI flags `--batch-schedule` (with `parse_batch_schedule_arg`), `--min-transmittance`, `--ssim-lambda`, `--ssim-window`, `--l2-lambda`, `--tile-size`, `--lpips-net`, and `--eval-color-correct`.
+- `splatax-view` and `SplatViewRenderer` support for `--mode` (`3dgs`/`2dgs`), `--antialiased`, and `--fast-inference` / `--sh-compression` via `splatax.inference` packed FP16 rendering.
 - `fast` and `fast_fewer` presets in `examples/benchmarks/eval_m360.py` and `warm_cache.py` (opt-in via `--configs fast fast_fewer`), with Table 4 summary output in `format_report`.
 - `splatax-train --steps-scaler` and `TrainConfig.scaled_steps()` scale training, refinement and SH schedules as in gsplat. The CLI also scales save and evaluation steps.
 - `splatax-train --strategy fast --fewer-gaussians` and `TrainConfig.fast(fewer_gaussians=True)` limit growth, learn higher spherical harmonics earlier, penalize opacity entropy in stages and prune by importance and opacity at 75% of training. The usual fast settings stay unchanged. Compare both with `examples/benchmarks/bench_fast_training.py`.
@@ -32,6 +34,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The package no longer ships `LICENSE.fused_ssim`: the old loss kernel was a port of fused-ssim, and the new one contains none of its code.
 
 ### Performance
+- Resuming from a checkpoint now immediately schedules background compilation for the active phase, upcoming schedule phases, and step-number updates, avoiding resume and phase-transition stalls.
 - Fast training bounds GPU storage by the number of remaining splits, saving memory on short runs with small scenes.
 - **3DGS training with several images per step**: the kernels of the Pallas backend process all cameras of a step at once. Projection, activation, colors and optimizer had their own kernels before. With 600,000 Gaussians and four images, the kernels take 19% less time at 390 × 260 pixels and 11% less at 1558 × 1038 pixels. One kernel also computes the loss of all images, which are no longer cut out one after the other. The CuTe backend likewise fuses multi-camera 3DGS projection backward with quaternion/scale Adam into a single kernel, reusing world covariances across cameras and avoiding separate autodiff projection backward passes.
 - **Less work for the host in each training step**: the main thread needs 0.28 instead of 0.42 ms of CPU time per step, and 0.45 instead of 1.0 ms with four images per step. The threads that load the images also compute their order in advance. The updates of the higher spherical harmonics, which wait for several steps, use the learning rates that are on the GPU already, and no longer transfer them. All cameras go to the GPU in one transfer instead of one by one.

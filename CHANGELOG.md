@@ -9,6 +9,8 @@
 ## [Unreleased]
 
 ### 新增
+- `splatax-train` 新增 `--batch-schedule`（对应 `parse_batch_schedule_arg`）、`--min-transmittance`、`--ssim-lambda`、`--ssim-window`、`--l2-lambda`、`--tile-size`、`--lpips-net` 与 `--eval-color-correct` 命令行选项。
+- `splatax-view` 与 `SplatViewRenderer` 新增 `--mode`（`3dgs`/`2dgs`）、`--antialiased` 以及基于 `splatax.inference` 的 `--fast-inference` / `--sh-compression` 高速 FP16 渲染支持。
 - `examples/benchmarks/eval_m360.py` 与 `warm_cache.py` 新增 `fast` 和 `fast_fewer` 快速训练预设（通过 `--configs fast fast_fewer` 启用），并在报告中输出 Table 4 汇总表。
 - `splatax-train --steps-scaler` 和 `TrainConfig.scaled_steps()` 按 gsplat 规则调整大型场景的训练、增密及球谐计划。命令行也会调整保存和评测步号。
 - `splatax-train --strategy fast --fewer-gaussians` 和 `TrainConfig.fast(fewer_gaussians=True)` 限制模型大小，提前学习高阶球谐系数，分阶段惩罚不透明度熵，并在训练进度达到 75% 时根据影响和不透明度再剪枝一次。原有快速训练设置不变。可用 `examples/benchmarks/bench_fast_training.py` 比较两者的训练耗时和画质。
@@ -32,6 +34,7 @@
 - 安装包不再附带 `LICENSE.fused_ssim`：旧的损失核移植自 fused-ssim，新的核不含其中的代码。
 
 ### 性能优化
+- 从检查点恢复训练时，加载完成后立即在后台预编译当前阶段、后续临近阶段及步长更新程序，减少续训首步与阶段切换的编译停顿。
 - 快速训练按剩余的分裂轮次估算最大高斯数。在小场景的短训练中，GPU 不再为无法达到的数量预留显存。
 - **每步多张图像的 3DGS 训练**：Pallas 后端的核函数一次处理一步的全部相机，此前投影、激活、颜色与优化器各用自己的核函数。对 60 万个高斯与四张图像，核函数的总时间在 390 × 260 像素时减少 19%，在 1558 × 1038 像素时减少 11%。损失也由一个核函数处理全部图像，不再逐张截取。CuTe 后端同样在多相机步中将 3DGS 投影反向与四元数/缩放 Adam 融合到单个核函数中，不再对每个相机重复计算世界协方差或额外走自动微分反向。
 - **训练时主机的工作更少**：每步占用主线程的 CPU 时间由 0.42 ms 降至 0.28 ms，每步四张图像时由 1.0 ms 降至 0.45 ms。加载图像的线程提前算好图像的顺序；推迟到几步之后的高阶球谐系数更新直接使用已在显存中的学习率，不再为它们传输。全部相机一次传到显存，不再逐个传输。

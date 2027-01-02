@@ -719,3 +719,77 @@ def test_pair_buffer_grows_in_steps_that_are_known_before():
     assert checked(1_500_000).size == 1 << 21
     assert checked(100_000_000).size == limits.default
     assert expected_size(buffer, PairLimits(None, 8192, 8192)) is None
+
+
+def test_resume_triggers_compile_ahead_for_current_and_upcoming_phases(tmp_path, monkeypatch):
+    """Resuming mid-schedule pre-compiles numbers, active phase, and upcoming phases right away."""
+    from splatax.train import _ahead, save_checkpoint
+
+    config = TrainConfig(
+        max_steps=10,
+        sh_degree=1,
+        batch_schedule=((6, 2),),
+        resolution_schedule=((4, 2),),
+        cache_images=False,
+        num_workers=0,
+    )
+    img_path = tmp_path / "img.png"
+    Image.fromarray(np.full((32, 32, 3), 120, dtype=np.uint8)).save(img_path)
+    cam = ColmapCamera(np.eye(4, dtype=np.float32), 40.0, 40.0, 16.0, 16.0, 32, 32)
+    frames = [Frame(img_path, cam, image_id=i) for i in range(4)]
+    points = np.array([[0.0, 0.0, 3.0], [0.2, 0.0, 3.0], [0.0, 0.2, 3.0], [-0.2, 0.0, 3.0]])
+    rgb = np.full_like(points, 0.5)
+
+    # Save a checkpoint at step 3 (not a multiple of 100) and resume to step 10.
+    ckpt_dir = tmp_path / "ckpt_step3"
+    init_state = create_state(
+        _loop.Gaussians.from_points(points, rgb, sh_degree=1),
+        dataclasses.replace(config, max_steps=3),
+    )
+    save_checkpoint(ckpt_dir, init_state.replace(step=3))
+
+    resume_calls: list[tuple[int, tuple[int, ...]]] = []
+    orig_resume = _loop.compile_resume
+
+    def spy_resume(state, phases):
+        resume_calls.append((int(state.step), tuple(sorted(phases))))
+        return orig_resume(state, phases)
+
+    monkeypatch.setattr(_loop, "compile_resume", spy_resume)
+    state, _ = train_and_evaluate(frames, points, rgb, config, resume_from=ckpt_dir, log_every=0)
+    assert state.step == 10
+    assert resume_calls == [(3, (0, 4, 6))]
+
+    # Verify compile_resume schedules numbers, active phase, and forced upcoming phases even on CPU
+    # by monkeypatching _looks_ahead to simulate GPU lookahead behavior.
+    scheduled: list[tuple[str, object]] = []
+    monkeypatch.setattr(_ahead, "_looks_ahead", lambda _cfg, _dev: True)
+    monkeypatch.setattr(
+        _ahead,
+        "compile_soon",
+        lambda key, *_args, **_kw: scheduled.append(("soon", key)),
+    )
+    monkeypatch.setattr(
+        _ahead,
+        "compile_ahead",
+        lambda st, batch: scheduled.append(("ahead", (int(st.step), batch))),
+    )
+    monkeypatch.setattr(
+        _ahead,
+        "compile_phases",
+        lambda st, ph, *, force=False: scheduled.append(("phases", (int(st.step), force, len(ph)))),
+    )
+    fake_phases = {0: "b0", 4: "b4", 6: "b6"}
+    resumed_state = init_state.replace(config=config, step=3)
+    _ahead.compile_resume(resumed_state, fake_phases)
+    assert scheduled == [
+        ("soon", ("numbers", config)),
+        ("ahead", (3, "b0")),
+        ("phases", (3, True, 3)),
+    ]
+
+    # At or past max_steps (or empty phases), compile_resume is a no-op.
+    scheduled.clear()
+    _ahead.compile_resume(init_state.replace(config=config, step=10), fake_phases)
+    _ahead.compile_resume(resumed_state, {})
+    assert scheduled == []

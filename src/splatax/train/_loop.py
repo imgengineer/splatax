@@ -26,7 +26,7 @@ from ..data._loading import (
     training_images,
 )
 from ..gaussians import Gaussians
-from ._ahead import Phases, compile_evaluations, compile_first_steps, compile_phases
+from ._ahead import Phases, compile_evaluations, compile_first_steps, compile_phases, compile_resume
 from ._batch import MIN_SIZE, Batch, downsample_mask
 from ._checkpoint import load_checkpoint, save_checkpoint
 from ._config import TrainConfig, downsampling, num_images
@@ -112,6 +112,7 @@ def train_and_evaluate(
     del gaussians
     if resume_from is not None:
         state = load_checkpoint(resume_from, state)
+        compile_resume(state, phases)
 
     evaluations = {}
     with contextlib.closing(_batches(frames, config, state.step, schedule, makers)) as batches:

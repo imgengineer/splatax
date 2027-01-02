@@ -112,14 +112,29 @@ def compile_first_steps(
     compile_phases(state, phases)
 
 
-def compile_phases(state: TrainState, phases: Phases) -> None:
+def compile_resume(state: TrainState, phases: Phases) -> None:
+    """Compile the active and upcoming phases right after restoring a checkpoint."""
+    config, step = state.config, int(state.step)
+    device = array_device(state.params.means)
+    if not phases or step >= config.max_steps or not _looks_ahead(config, device):
+        return
+    compile_soon(("numbers", config), compile_numbers, config, device)
+    active = max((s for s in phases if s <= step), default=None)
+    if active is not None:
+        compile_ahead(state, phases[active])
+    compile_phases(state, phases, force=True)
+
+
+def compile_phases(state: TrainState, phases: Phases, *, force: bool = False) -> None:
     """Compile the first step of each phase that starts within the next 1,000 steps.
 
     The keys of ``phases`` are the numbers of these steps, and the values are batches with the
     shapes of the images.
     """
     config, step = state.config, int(state.step)
-    if step % 100 != 0 or not _looks_ahead(config, array_device(state.params.means)):
+    if (not force and step % 100 != 0) or not _looks_ahead(
+        config, array_device(state.params.means)
+    ):
         return
     for first, batch in phases.items():
         if step < first <= step + _NUM_STEPS:
