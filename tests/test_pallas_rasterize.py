@@ -2213,6 +2213,160 @@ def test_pallas_eval3d_fused_bwd_variants():
 @pytest.mark.gpu
 @pytest.mark.cute
 @pytest.mark.pallas
+def test_pallas_eval3d_generic_bwd_and_ray_grads_parity():
+    """Generic Pallas Eval3D backward (cdim > 4) and ray-grad kernel match CuTe."""
+    from splatax._src.cute.rasterize_eval3d import rasterize_eval3d_cute
+    from splatax._src.ops.intersection import encode_tile_offsets, intersect_tiles
+    from splatax._src.pallas.rasterize_eval3d import rasterize_eval3d_pallas
+
+    ts = 16
+    # (cdim, pinhole, empty, has_bg): covers prefetch/batch_col True (6) & False (9),
+    # pinhole_inline True & False ray grads, hit_distance, normals, mask, bg, and empty exit.
+    configs = [
+        (6, True, False, True),
+        (9, False, False, True),
+        (6, False, True, False),
+    ]
+    for idx, (cdim, pinhole, empty, has_bg) in enumerate(configs):
+        rng = np.random.default_rng(1050 + idx)
+        b_sz, c_sz, h_px, w_px, n_pts = 1, 2, 32, 48, 80
+        n_imgs = b_sz * c_sz
+        tw, th = (w_px + ts - 1) // ts, (h_px + ts - 1) // ts
+        means = jnp.asarray(rng.uniform(-0.7, 0.7, size=(b_sz, n_pts, 3)), dtype=jnp.float32)
+        means = means.at[..., 2].set(
+            jnp.asarray(rng.uniform(2.0, 4.5, size=(b_sz, n_pts)), dtype=jnp.float32)
+        )
+        quats = jnp.asarray(rng.standard_normal((b_sz, n_pts, 4)), dtype=jnp.float32)
+        scales = jnp.asarray(rng.uniform(0.05, 0.22, size=(b_sz, n_pts, 3)), dtype=jnp.float32)
+        cols = jnp.asarray(rng.uniform(0.1, 1.0, size=(b_sz, c_sz, n_pts, cdim)), dtype=jnp.float32)
+        opas = jnp.asarray(rng.uniform(0.15, 0.85, size=(b_sz, c_sz, n_pts)), dtype=jnp.float32)
+        bg = (
+            jnp.asarray(rng.uniform(0.0, 1.0, size=(b_sz, c_sz, cdim)), dtype=jnp.float32)
+            if has_bg
+            else None
+        )
+        mask = jnp.ones((b_sz, c_sz, th, tw), dtype=jnp.bool_).at[0, 0, 0, 0].set(False)
+
+        if pinhole:
+            pcam = np.zeros((b_sz, c_sz, 16), dtype=np.float32)
+            pcam[..., 0:3] = rng.uniform(-0.05, 0.05, size=(b_sz, c_sz, 3))
+            pcam[..., 3:12] = np.eye(3, dtype=np.float32).reshape(1, 1, 9)
+            pcam[..., 12] = 1.0 / 50.0
+            pcam[..., 13] = 1.0 / 50.0
+            pcam[..., 14] = w_px * 0.5
+            pcam[..., 15] = h_px * 0.5
+            pin_cam = jnp.asarray(pcam, dtype=jnp.float32)
+            ro = rd = rv = None
+        else:
+            pin_cam = None
+            ro = jnp.asarray(
+                rng.uniform(-0.08, 0.08, size=(n_imgs, h_px, w_px, 3)), dtype=jnp.float32
+            )
+            rd_np = np.zeros((n_imgs, h_px, w_px, 3), dtype=np.float32)
+            yy, xx = np.mgrid[0:h_px, 0:w_px]
+            rd_np[..., 0] = (xx + 0.5 - w_px * 0.5) / 50.0
+            rd_np[..., 1] = (yy + 0.5 - h_px * 0.5) / 50.0
+            rd_np[..., 2] = 1.0
+            rd_np /= np.linalg.norm(rd_np, axis=-1, keepdims=True)
+            rd = jnp.asarray(rd_np, dtype=jnp.float32)
+            rv = jnp.asarray(rng.uniform(size=(n_imgs, h_px, w_px)) > 0.1, dtype=jnp.bool_)
+
+        if empty:
+            offs = jnp.zeros((b_sz, c_sz, th, tw), dtype=jnp.int32)
+            fids = jnp.zeros((0,), dtype=jnp.int32)
+        else:
+            m2d = jnp.stack(
+                [
+                    means[..., 0] / means[..., 2] * 50.0 + w_px * 0.5,
+                    means[..., 1] / means[..., 2] * 50.0 + h_px * 0.5,
+                ],
+                axis=-1,
+            )
+            m2d_bc = jnp.broadcast_to(m2d[:, None, :, :], (b_sz, c_sz, n_pts, 2))
+            rad = jnp.full((b_sz, c_sz, n_pts, 2), 6, dtype=jnp.int32)
+            dep = jnp.broadcast_to(means[:, None, :, 2], (b_sz, c_sz, n_pts))
+            _, isect_ids, fids, pc_arr = intersect_tiles(
+                m2d_bc, rad, dep, ts, tw, th, _return_pair_count=True
+            )
+            offs = encode_tile_offsets(isect_ids, n_imgs, tw, th, _pair_count=pc_arr).reshape(
+                b_sz, c_sz, th, tw
+            )
+            fids = fids[: int(pc_arr[0])]
+
+        v_rgb = jnp.asarray(rng.normal(size=(b_sz, c_sz, h_px, w_px, cdim)), dtype=jnp.float32)
+        v_alp = jnp.asarray(rng.normal(size=(b_sz, c_sz, h_px, w_px, 1)), dtype=jnp.float32)
+        v_nor = jnp.asarray(rng.normal(size=(b_sz, c_sz, h_px, w_px, 3)), dtype=jnp.float32)
+        cotangents = (v_rgb, v_alp, v_nor)
+
+        def _vjp_run(fn):
+            if pinhole:
+
+                def _fn(m, q, s, cl, op, bg_i, pcam_i):
+                    rgb, alp, _, _, nor = fn(
+                        m,
+                        q,
+                        s,
+                        cl,
+                        op,
+                        None,
+                        None,
+                        None,
+                        w_px,
+                        h_px,
+                        ts,
+                        offs,
+                        fids,
+                        backgrounds=bg_i,
+                        masks=mask,
+                        use_hit_distance=True,
+                        return_normals=True,
+                        pinhole_cam=pcam_i,
+                        compute_ray_grad=True,
+                    )
+                    return rgb, alp, nor
+
+                out, vfn = jax.vjp(_fn, means, quats, scales, cols, opas, bg, pin_cam)
+            else:
+
+                def _fn(m, q, s, cl, op, bg_i, ro_i, rd_i):
+                    rgb, alp, _, _, nor = fn(
+                        m,
+                        q,
+                        s,
+                        cl,
+                        op,
+                        ro_i,
+                        rd_i,
+                        rv,
+                        w_px,
+                        h_px,
+                        ts,
+                        offs,
+                        fids,
+                        backgrounds=bg_i,
+                        masks=mask,
+                        use_hit_distance=True,
+                        return_normals=True,
+                        compute_ray_grad=True,
+                    )
+                    return rgb, alp, nor
+
+                out, vfn = jax.vjp(_fn, means, quats, scales, cols, opas, bg, ro, rd)
+            return out, vfn(cotangents)
+
+        cf, cg = jax.jit(lambda: _vjp_run(rasterize_eval3d_cute))()
+        pf, pg = jax.jit(lambda: _vjp_run(rasterize_eval3d_pallas))()
+        for cf_v, pf_v in zip(cf, pf, strict=True):
+            np.testing.assert_allclose(np.asarray(pf_v), np.asarray(cf_v), rtol=1e-4, atol=1e-4)
+        for c_g, p_g in zip(cg, pg, strict=True):
+            if c_g is None and p_g is None:
+                continue
+            np.testing.assert_allclose(np.asarray(p_g), np.asarray(c_g), rtol=1e-3, atol=5e-4)
+
+
+@pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.pallas
 def test_3dgs_aos_cp_async_fwd_bwd_parity_and_determinism():
     """Verify CuTe and Pallas 3DGS AoS/cp.async and SoA paths match pure JAX across features."""
     from splatax._src.cute.rasterize import rasterize_3dgs_cute

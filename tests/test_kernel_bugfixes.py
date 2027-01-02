@@ -1042,3 +1042,193 @@ def test_cute_rasterizers_reject_unsupported_tile_sizes():
         infer_rasterize_rgbt_f16_cute(
             *(None,) * 4, 64, 64, 8, None, None, packed_aos=jnp.zeros((8,))
         )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("cute", marks=pytest.mark.cute),
+        pytest.param("pallas", marks=pytest.mark.pallas),
+    ],
+)
+def test_lidar_isect_edge_cases_and_x64_parity(backend: str):
+    """Cover empty, zero-hit, max_isects=0, unsorted, jitted, dynamic-radix, and x64 LiDAR isect."""
+    from splatax._src.lidar import SpinningDirection, SpinningLidar
+
+    lidar = SpinningLidar.create(
+        row_elevations_rad=jnp.linspace(0.25, -0.25, 8, dtype=jnp.float32),
+        column_azimuths_rad=jnp.linspace(0.35, -0.35, 16, dtype=jnp.float32),
+        row_azimuth_offsets_rad=jnp.zeros(8, dtype=jnp.float32),
+        spinning_direction=SpinningDirection.CLOCKWISE,
+        n_bins_elevation=4,
+        max_rays_per_tile=16,
+    )
+    n_az, n_el = lidar.tiling.n_bins_azimuth, lidar.tiling.n_bins_elevation
+
+    # 1. Empty inputs (m_entries == 0) across return flags
+    m2d_e = jnp.zeros((1, 0, 2), dtype=jnp.float32)
+    rad_e = jnp.zeros((1, 0, 2), dtype=jnp.int32)
+    dep_e = jnp.zeros((1, 0), dtype=jnp.float32)
+    with backend_override(backend):
+        tpg, ids, fids = intersect_tiles_lidar(lidar, m2d_e, rad_e, dep_e)
+        assert tpg.shape == (1, 0) and ids.shape == (0,) and fids.shape == (0,)
+        _, _, _, pc = intersect_tiles_lidar(lidar, m2d_e, rad_e, dep_e, _return_pair_count=True)
+        _, _, _, pc2, req, ovf = intersect_tiles_lidar(
+            lidar, m2d_e, rad_e, dep_e, _return_overflow=True
+        )
+        assert int(pc[0]) == 0 and int(pc2[0]) == 0 and int(req[0]) == 0 and not bool(ovf[0])
+
+    # 2. Zero hits (nonzero N, all radii == 0)
+    m2d_z = jnp.zeros((1, 6, 2), dtype=jnp.float32)
+    rad_z = jnp.zeros((1, 6, 2), dtype=jnp.int32)
+    dep_z = jnp.ones((1, 6), dtype=jnp.float32)
+    with backend_override(backend):
+        tpg, ids, fids = intersect_tiles_lidar(lidar, m2d_z, rad_z, dep_z)
+        assert int(tpg.sum()) == 0 and ids.shape == (0,) and fids.shape == (0,)
+        _, _, _, pc = intersect_tiles_lidar(lidar, m2d_z, rad_z, dep_z, _return_pair_count=True)
+        _, _, _, pc2, req, ovf = intersect_tiles_lidar(
+            lidar, m2d_z, rad_z, dep_z, _return_overflow=True
+        )
+        assert int(pc[0]) == 0 and int(pc2[0]) == 0 and int(req[0]) == 0 and not bool(ovf[0])
+
+    # 3. Non-empty scene: max_isects=0, sort=False, jitted max_isects=None, dynamic radix, and x64
+    rng = np.random.default_rng(17)
+    N = 12
+    means = jnp.asarray(rng.uniform([3.5, -0.8, -0.4], [6.0, 0.8, 0.4], (N, 3)), dtype=jnp.float32)
+    quats = jnp.asarray(rng.normal(size=(N, 4)), dtype=jnp.float32)
+    quats = quats / jnp.linalg.norm(quats, axis=-1, keepdims=True)
+    scales = jnp.asarray(rng.uniform(0.15, 0.3, (N, 3)), dtype=jnp.float32)
+    opas = jnp.asarray(rng.uniform(0.4, 0.8, (N,)), dtype=jnp.float32)
+    cameras = Cameras.from_lidar(jnp.eye(4, dtype=jnp.float32)[None], lidar)
+    with backend_override("jax"):
+        rad, m2d, dep, _, _ = project_3dgut(means, quats, scales, opas, cameras)
+        tpg_ref, _, fids_ref = intersect_tiles_lidar(lidar, m2d, rad, dep, sort=True)
+
+    n_ref = int(fids_ref.shape[0])
+    assert n_ref > 0
+
+    with backend_override(backend):
+        # max_isects=0 across return modes
+        _, ids0, fids0, pc0 = intersect_tiles_lidar(
+            lidar, m2d, rad, dep, max_isects=0, _return_pair_count=True
+        )
+        _, _, _, pc0_r, req0, ovf0 = intersect_tiles_lidar(
+            lidar, m2d, rad, dep, max_isects=0, _return_overflow=True
+        )
+        assert ids0.shape == (0,) and fids0.shape == (0,)
+        assert int(pc0[0]) == 0 and int(pc0_r[0]) == 0 and int(req0[0]) == n_ref and bool(ovf0[0])
+
+        # sort=False eager and padded
+        tpg_u, ids_u, fids_u = intersect_tiles_lidar(lidar, m2d, rad, dep, sort=False)
+        np.testing.assert_array_equal(tpg_u, tpg_ref)
+        assert ids_u.shape == (n_ref,) and fids_u.shape == (n_ref,)
+        _, ids_up, fids_up, pc_up = intersect_tiles_lidar(
+            lidar, m2d, rad, dep, sort=False, max_isects=n_ref + 8, _return_pair_count=True
+        )
+        assert int(pc_up[0]) == n_ref and int(ids_up[-1]) == 0xFFFFFFFF and int(fids_up[-1]) == -1
+
+        # Traced max_isects=None under jax.jit
+        _, _, fids_jit, pc_jit, req_jit, ovf_jit = jax.jit(
+            lambda m, r, d: intersect_tiles_lidar(lidar, m, r, d, sort=True, _return_overflow=True)
+        )(m2d, rad, dep)
+        assert int(pc_jit[0]) == n_ref and int(req_jit[0]) == n_ref and not bool(ovf_jit[0])
+        np.testing.assert_array_equal(fids_jit[:n_ref], fids_ref)
+
+        # Large padded arena (alloc_pairs >= 16384 triggers dynamic radix sort on Pallas)
+        for skip_tail in (False, True):
+            _, _, fids_big, pc_big = intersect_tiles_lidar(
+                lidar,
+                m2d,
+                rad,
+                dep,
+                sort=True,
+                max_isects=16384,
+                _skip_tail=skip_tail,
+                _return_pair_count=True,
+            )
+            assert int(pc_big[0]) == n_ref
+            np.testing.assert_array_equal(fids_big[:n_ref], fids_ref)
+            if not skip_tail:
+                assert int(fids_big[n_ref]) == -1
+
+    # x64 fallback paths (sort=True and sort=False -> 64-bit tile|depth keys)
+    with jax.enable_x64(True):
+        with backend_override("jax"):
+            _, ids64_ref, fids64_ref = intersect_tiles_lidar(lidar, m2d, rad, dep, sort=True)
+        with backend_override(backend):
+            _, ids64, fids64 = intersect_tiles_lidar(lidar, m2d, rad, dep, sort=True)
+            _, ids64_u, fids64_u = intersect_tiles_lidar(lidar, m2d, rad, dep, sort=False)
+            assert ids64.dtype == jnp.int64 and ids64_u.dtype == jnp.int64
+            np.testing.assert_array_equal(ids64, ids64_ref)
+            np.testing.assert_array_equal(fids64, fids64_ref)
+            assert fids64_u.shape == (n_ref,)
+            assert n_az * n_el > 0
+
+
+@pytest.mark.gpu
+@pytest.mark.cute
+def test_cute_isect_edge_cases_and_x64_parity():
+    """Cover empty, zero-hit, max_isects=0, unsorted, jitted, and x64 paths in isect_tiles_cute."""
+    from splatax._src.cute.isect import isect_tiles_cute
+
+    # 1. n_entries == 0
+    m2d_e = jnp.zeros((1, 0, 2), dtype=jnp.float32)
+    rad_e = jnp.zeros((1, 0, 2), dtype=jnp.int32)
+    dep_e = jnp.zeros((1, 0), dtype=jnp.float32)
+    tpg, ids, fids = isect_tiles_cute(m2d_e, rad_e, dep_e, 16, 4, 4)
+    assert tpg.shape == (1, 0) and ids.shape == (0,) and fids.shape == (0,)
+    _, _, _, pc = isect_tiles_cute(m2d_e, rad_e, dep_e, 16, 4, 4, return_pair_count=True)
+    _, _, _, pc2, req = isect_tiles_cute(m2d_e, rad_e, dep_e, 16, 4, 4, return_required=True)
+    assert int(pc[0]) == 0 and int(pc2[0]) == 0 and int(req[0]) == 0
+
+    # 2. total_isects == 0
+    m2d_z = jnp.zeros((1, 8, 2), dtype=jnp.float32)
+    rad_z = jnp.zeros((1, 8, 2), dtype=jnp.int32)
+    dep_z = jnp.ones((1, 8), dtype=jnp.float32)
+    tpg, ids, fids = isect_tiles_cute(m2d_z, rad_z, dep_z, 16, 4, 4)
+    assert int(tpg.sum()) == 0 and ids.shape == (0,) and fids.shape == (0,)
+    _, _, _, pc = isect_tiles_cute(m2d_z, rad_z, dep_z, 16, 4, 4, return_pair_count=True)
+    _, _, _, pc2, req = isect_tiles_cute(m2d_z, rad_z, dep_z, 16, 4, 4, return_required=True)
+    assert int(pc[0]) == 0 and int(pc2[0]) == 0 and int(req[0]) == 0
+
+    # 3. Non-empty: max_isects=0, sort=False (eager + padded), jitted max_isects=None, x64
+    m2d = jnp.array([[[24.0, 24.0], [40.0, 20.0], [10.0, 50.0]]], dtype=jnp.float32)
+    rad = jnp.array([[[12, 12], [10, 10], [8, 8]]], dtype=jnp.int32)
+    dep = jnp.array([[3.0, 1.5, 2.2]], dtype=jnp.float32)
+    tpg_ref, _, fids_ref = isect_tiles_cute(m2d, rad, dep, 16, 4, 4, sort=True)
+    n_ref = int(fids_ref.shape[0])
+    assert n_ref > 0
+
+    _, ids0, fids0, pc0 = isect_tiles_cute(
+        m2d, rad, dep, 16, 4, 4, max_isects=0, return_pair_count=True
+    )
+    _, _, _, pc0_r, req0 = isect_tiles_cute(
+        m2d, rad, dep, 16, 4, 4, max_isects=0, return_required=True
+    )
+    assert ids0.shape == (0,) and fids0.shape == (0,)
+    assert int(pc0[0]) == 0 and int(pc0_r[0]) == 0 and int(req0[0]) == n_ref
+
+    tpg_u, ids_u, fids_u = isect_tiles_cute(m2d, rad, dep, 16, 4, 4, sort=False)
+    np.testing.assert_array_equal(tpg_u, tpg_ref)
+    assert ids_u.shape == (n_ref,) and fids_u.shape == (n_ref,)
+    _, ids_up, fids_up, pc_up = isect_tiles_cute(
+        m2d, rad, dep, 16, 4, 4, sort=False, max_isects=n_ref + 4, return_pair_count=True
+    )
+    assert int(pc_up[0]) == n_ref and int(ids_up[-1]) == 0xFFFFFFFF and int(fids_up[-1]) == -1
+
+    _, _, fids_jit, pc_jit, req_jit = jax.jit(
+        lambda m, r, d: isect_tiles_cute(m, r, d, 16, 4, 4, sort=True, return_required=True)
+    )(m2d, rad, dep)
+    assert int(pc_jit[0]) == n_ref and int(req_jit[0]) == n_ref
+    np.testing.assert_array_equal(fids_jit[:n_ref], fids_ref)
+
+    with jax.enable_x64(True):
+        _, ids64, fids64 = isect_tiles_cute(m2d, rad, dep, 16, 4, 4, sort=True)
+        _, ids64_p, fids64_p, pc64 = isect_tiles_cute(
+            m2d, rad, dep, 16, 4, 4, sort=True, max_isects=n_ref + 4, return_pair_count=True
+        )
+        assert ids64.dtype == jnp.int64 and ids64_p.dtype == jnp.int64
+        np.testing.assert_array_equal(fids64, fids_ref)
+        np.testing.assert_array_equal(fids64_p[: int(pc64[0])], fids_ref)
+        assert int(fids64_p[-1]) == -1
