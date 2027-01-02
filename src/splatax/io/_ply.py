@@ -446,8 +446,36 @@ def _load_compressed_ply(ply: Any, chunk_max_size: int = 256) -> Gaussians:
     )
 
 
+def _instantgs_sh(ply: Any, vertex: Any, names: list[str]) -> np.ndarray:
+    """Decode InstantGS high-order SH. Each column shares one exponent over 32 vertices."""
+    if "f_rest_exponent" not in ply:
+        raise ValueError("Signed byte f_rest properties require the f_rest_exponent element.")
+    element = ply["f_rest_exponent"]
+    blocks = (len(vertex) + 31) // 32
+    if len(element) != blocks:
+        raise ValueError(f"Expected {blocks} f_rest_exponent rows, got {len(element)}.")
+    columns = {p.name for p in element.properties if p.name.startswith("f_rest_")}
+    if not names or columns != set(names):
+        raise ValueError("f_rest_exponent must have the same f_rest columns as vertex.")
+    if any(el[name].dtype != np.int8 for el in (vertex, element) for name in names):
+        raise ValueError("InstantGS f_rest codes and f_rest_exponent values must be signed bytes.")
+    exponents = np.stack([element[name] for name in names], axis=1)
+    if np.any(exponents < -126):
+        raise ValueError("InstantGS f_rest_exponent values must be at least -126.")
+
+    # Write directly in (vertex, coefficient, RGB) order. Only expand a slice of exponents
+    # at a time, including a possibly incomplete last block.
+    k = len(names) // 3
+    sh = np.empty((len(vertex), k, 3), dtype=np.float32)
+    for rows in _slices(len(vertex)):
+        codes = np.stack([vertex[name][rows] for name in names], axis=1)
+        powers = exponents[(rows.start + np.arange(len(codes))) // 32]
+        sh[rows] = np.ldexp(codes, powers, dtype=np.float32).reshape(-1, 3, k).swapaxes(1, 2)
+    return sh
+
+
 def load_ply(path: str | Path) -> Gaussians:
-    """Read a PLY file, either in the standard format or in the compressed one of PlayCanvas."""
+    """Read a standard 3DGS, PlayCanvas compressed or InstantGS PLY file."""
     from plyfile import PlyData
 
     ply = PlyData.read(str(path))
@@ -477,12 +505,14 @@ def load_ply(path: str | Path) -> Gaussians:
         (p.name for p in vertex.properties if p.name.startswith("f_rest_")),
         key=lambda s: int(s.split("_")[-1]),
     )
-    if f_rest_names:
-        if len(f_rest_names) % 3 != 0:
-            raise ValueError(
-                f"f_rest property count ({len(f_rest_names)}) is not a "
-                "multiple of 3 (RGB channels); cannot reshape SH coefficients."
-            )
+    if len(f_rest_names) % 3 != 0:
+        raise ValueError(
+            f"f_rest property count ({len(f_rest_names)}) is not a "
+            "multiple of 3 (RGB channels); cannot reshape SH coefficients."
+        )
+    if "f_rest_exponent" in ply or any(vertex[name].dtype == np.int8 for name in f_rest_names):
+        f_rest = _instantgs_sh(ply, vertex, f_rest_names)
+    elif f_rest_names:
         f_rest = np.stack([np.asarray(vertex[name]) for name in f_rest_names], axis=1)
         k_minus_1 = len(f_rest_names) // 3
         f_rest = f_rest.reshape(n_splats, 3, k_minus_1).swapaxes(1, 2)

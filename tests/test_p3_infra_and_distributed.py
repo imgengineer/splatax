@@ -16,6 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.sharding import Mesh, PartitionSpec as P
+from plyfile import PlyData, PlyElement
 from scipy.spatial.distance import cdist
 
 from splatax import ActivatedGaussians, Cameras, Gaussians, RenderConfig, render
@@ -125,6 +126,68 @@ def test_compressed_ply_export_and_load_roundtrip(tmp_path: Path, k_shn: int):
     assert loaded.shN.shape == (n, k_shn, 3)
     if k_shn > 0:
         np.testing.assert_allclose(np.asarray(loaded.shN), shN[order], atol=5e-2)
+
+
+def _instantgs_ply(n: int) -> tuple[np.ndarray, np.ndarray]:
+    # The PLY columns are grouped by color, with a signed code for each of 15 coefficients.
+    rest = [(f"f_rest_{i}", "i1") for i in range(45)]
+    vertex = np.zeros(
+        n,
+        dtype=[
+            *((name, "f4") for name in "xyz"),
+            *((f"f_dc_{i}", "f4") for i in range(3)),
+            *rest,
+            ("opacity", "f4"),
+            *((f"scale_{i}", "f4") for i in range(3)),
+            *((f"rot_{i}", "f4") for i in range(4)),
+        ],
+    )
+    vertex["f_dc_2"] = 0.75
+    vertex["rot_0"] = 1
+    # Column order in the exponent element need not be the same as in the vertex element.
+    exponents = np.zeros((n + 31) // 32, dtype=rest[::-1])
+    for i in range(45):
+        vertex[f"f_rest_{i}"] = np.arange(n) - i
+        exponents[f"f_rest_{i}"] = np.arange(len(exponents)) - i % 9
+    return vertex, exponents
+
+
+@pytest.mark.parametrize("n", [0, 32, 35])
+def test_load_instantgs_ply(tmp_path: Path, n: int, monkeypatch: pytest.MonkeyPatch):
+    # Decoding a new slice in the middle of a block must not reset its exponent index.
+    monkeypatch.setattr("splatax.io._ply._ROWS_PER_PART", 19)
+    vertex, exponents = _instantgs_ply(n)
+    path = tmp_path / "instantgs.ply"
+    PlyData(
+        [PlyElement.describe(vertex, "vertex"), PlyElement.describe(exponents, "f_rest_exponent")]
+    ).write(str(path))
+    loaded = load_ply(path)
+    row, k, rgb = np.indices((n, 15, 3))
+    column = rgb * 15 + k
+    expected = (row - column) * 2.0 ** (row // 32 - column % 9)
+    assert loaded.shN.dtype == jnp.float32
+    np.testing.assert_array_equal(loaded.shN, expected)
+    np.testing.assert_array_equal(loaded.sh0[:, 0, 2], vertex["f_dc_2"])
+
+
+@pytest.mark.parametrize("error", ["missing", "count", "columns", "type", "range"])
+def test_invalid_instantgs_ply(tmp_path: Path, error: str):
+    vertex, exponents = _instantgs_ply(33)
+    if error == "count":
+        exponents = exponents[:1]
+    elif error == "columns":
+        exponents = np.zeros(2, dtype=[("f_rest_0", "i1")])
+    elif error == "type":
+        exponents = np.zeros(2, dtype=[(f"f_rest_{i}", "u1") for i in range(45)])
+    elif error == "range":
+        exponents["f_rest_0"][0] = -127
+    elements = [PlyElement.describe(vertex, "vertex")]
+    if error != "missing":
+        elements.append(PlyElement.describe(exponents, "f_rest_exponent"))
+    path = tmp_path / "invalid.ply"
+    PlyData(elements).write(str(path))
+    with pytest.raises(ValueError, match="f_rest_exponent"):
+        load_ply(path)
 
 
 def test_pyproject_portable_dependencies_and_ci_workflow():

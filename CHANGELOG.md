@@ -15,6 +15,9 @@
 - `train_step` 可以接收多个 `Batch`，它们的图像组成一步，不需要先拼接。
 - `fused_l1_ssim_loss` 的 `window_size` 与 `l2_lambda`。GPU 核函数支持 3 到 11 像素的窗口与任意权重，此前只支持 11 像素与 `ssim_lambda=0.2`。
 
+### 修复
+- `splatax.io.load_ply` 和 `splatax-view` 读取 InstantGS 的 PLY 文件时会按 `f_rest_exponent` 还原高阶球谐系数。此前直接使用文件中的 8 位整数，导致颜色错误。新增 `examples/benchmarks/eval_instantgs.py`，可在相同验证图像上对比两个渲染器的画质。
+
 ### 变更
 - `train_and_evaluate` 与 `splatax-train` 使用 `resolution_schedule` 时，由加载图像的线程缩小图像并舍入为 8 位，不再在每一步中由 GPU 计算。
 

@@ -15,6 +15,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `train_step` takes several `Batch`es, whose images make up one step and need not be concatenated.
 - `window_size` and `l2_lambda` of `fused_l1_ssim_loss`. The GPU kernels support windows of 3 to 11 pixels and any weights, and no longer only 11 pixels and `ssim_lambda=0.2`.
 
+### Fixed
+- `splatax.io.load_ply` and `splatax-view` now use `f_rest_exponent` to decode the higher-order spherical harmonic coefficients of InstantGS PLY files. Previously they used the 8-bit codes directly, giving incorrect colors. The new `examples/benchmarks/eval_instantgs.py` compares the two renderers on the same held-out images.
+
 ### Changed
 - With a `resolution_schedule`, `train_and_evaluate` and `splatax-train` downsample the images in the threads that load them and round them to 8 bits. The GPU no longer does that in each step.
 

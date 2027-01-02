@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import sys
 from dataclasses import replace
@@ -47,6 +48,55 @@ def _write_mini_colmap_scene(root: Path, num_views: int = 4) -> Path:
     ]
     (sparse / "points3D.txt").write_text("".join(pts_lines), encoding="utf-8")
     return root
+
+
+def test_instantgs_evaluation_checks_reference_images(tmp_path: Path, monkeypatch):
+    monkeypatch.syspath_prepend(str(_EXAMPLES_DIR / "benchmarks"))
+    import eval_instantgs
+
+    from splatax import Gaussians, io
+    from splatax.metrics import LPIPS
+
+    scene = _write_mini_colmap_scene(tmp_path / "scene")
+    config = dict(
+        source_path=str(scene),
+        images="images",
+        resolution=2,
+        iterations=1000,
+        eval=True,
+        white_background=False,
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    test = tmp_path / "test" / "ours_1000"
+    for folder, intensity in (("gt", 80), ("renders", 70)):
+        (test / folder).mkdir(parents=True)
+        Image.new("RGB", (16, 16), (intensity,) * 3).save(test / folder / "00000.png")
+    ply = tmp_path / "point_cloud" / "iteration_1000" / "point_cloud.ply"
+    points = jnp.array([[0.0, 0.0, 3.0], [0.1, 0.0, 3.0], [0.0, 0.1, 3.0], [0.1, 0.1, 3.0]])
+    io.save(ply, Gaussians.from_points(points, jnp.full_like(points, 0.5)))
+    lpips = LPIPS(backend="gabor")
+    result = eval_instantgs.compare(tmp_path, lpips, ply)
+    assert result["num_frames"] == 1
+    scores = result["metrics"]
+    assert scores["instantgs_png"]["psnr"] == pytest.approx(20 * math.log10(255 / 10))
+    assert scores["instantgs_ply"] == scores["splatax_ply"]
+    assert scores["instantgs_ply_u8"] == scores["splatax_ply_u8"]
+    assert scores["instantgs_ply_u8"]["psnr"] != scores["instantgs_ply"]["psnr"]
+
+    output = tmp_path / "reports" / "scores.json"
+    monkeypatch.setattr(eval_instantgs, "LPIPS", lambda net, backend: lpips)
+    eval_instantgs.main([str(tmp_path), "--splatax-ply", str(ply), "--output", str(output)])
+    assert json.loads(output.read_text()) == result
+
+    Image.new("RGB", (1, 16)).save(test / "renders" / "00000.png")
+    with pytest.raises(ValueError, match="Render 00000.png has shape"):
+        eval_instantgs.compare(tmp_path, lpips)
+    Image.new("RGB", (16, 16)).save(test / "gt" / "00000.png")
+    with pytest.raises(ValueError, match="Reference 00000.png differs"):
+        eval_instantgs.compare(tmp_path, lpips)
+    (test / "renders" / "00000.png").unlink()
+    with pytest.raises(ValueError, match="numbered validation images"):
+        eval_instantgs.compare(tmp_path, lpips)
 
 
 @pytest.mark.parametrize("model_type", ["3dgs", "2dgs"])
