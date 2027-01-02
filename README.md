@@ -295,6 +295,10 @@ pip install -e ".[ncore]"  # 附加 NVIDIA NCore v4 支持
 uv run splatax-train /path/to/colmap --mode 3dgs --strategy mcmc --normalize --test-every 8 \
   --means-lr-final 1.6e-6 --checkpoint-dir results/ckpts --output splats.ply
 
+# 1,000 步训练并减小模型。去掉 --fewer-gaussians 可对照原 fast 设置。
+uv run splatax-train /path/to/MipNerf360/garden --factor 4 --test-every 8 \
+  --strategy fast --fewer-gaussians --output results/garden.ply
+
 # 可复现吞吐 / 推理微基准与 Mip-NeRF 360 评测套件（eval_m360.py 需要 LPIPS 权重，见 docs/eval.md）
 uv run python examples/benchmarks/bench_throughput.py --quick
 uv run python examples/benchmarks/bench_dataset.py --synthetic --steps 200

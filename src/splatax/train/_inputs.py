@@ -27,6 +27,7 @@ from ._config import (
     means_learning_rate,
     random_seed,
 )
+from ._entropy import entropy_rates
 from ._loss import loss_config
 from ._pending import UpdateNumbers
 from ._refine import refines_at
@@ -52,6 +53,7 @@ class StepNumbers(NamedTuple):
     noise_scale: Array | None
     rounding_seed: Array | None
     tile_seed: Array | None
+    opacity_entropy: Array | None = None
 
 
 def step_numbers(
@@ -105,11 +107,13 @@ def _numbers_at(config: TrainConfig, scene_scale: float, step: int) -> StepNumbe
         # After a refinement, `refine` adds the noise.
         has_noise = config.strategy.adds_noise_at(step) and not refines_at(config, step)
         noise_scale = np.float32(means_lr * config.strategy.noise_lr if has_noise else 0.0)
+    rates = learning_rates(config, means_lr, step)
     return StepNumbers(
-        learning_rates(config, means_lr, step),
+        rates,
         noise_scale,
         random_seed(config, step, 0x9E3779B9) if config.storage != "float32" else None,
         random_seed(config, step, 0x85EBCA6B) if config.tile_bwd_keep_ratio < 1.0 else None,
+        entropy_rates(config, step, float(rates[3])) if config.opacity_entropy else None,
     )
 
 
@@ -176,6 +180,7 @@ def step_spec(
         has_aux=has_aux,
         has_stats=has_stats,
         has_radii=uses_radii(config, step),
+        has_entropy=has_stats and config.opacity_entropy > 0,
         noise=(strategy.noise_opacity_t, strategy.noise_opacity_k)
         if isinstance(strategy, MCMCStrategy)
         else None,
@@ -245,6 +250,7 @@ def step_arguments(
         tile_seed=numbers.tile_seed,
         shn_threshold=scalar(state.shn_threshold) if spec.shn_gate else None,
         record=state.pairs.record,
+        opacity_entropy=numbers.opacity_entropy if spec.has_entropy else None,
     )
     return arrays, batches, inputs
 

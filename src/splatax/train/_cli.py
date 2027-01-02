@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import functools
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -89,6 +90,21 @@ def main(argv: list[str] | None = None) -> None:
         "each (see splatax.train.TrainConfig.fast)",
     )
     parser.add_argument(
+        "--fewer-gaussians",
+        action="store_true",
+        help="With --strategy fast, limit growth, penalize opacity entropy and prune at 75%%",
+    )
+    parser.add_argument(
+        "--final-prune-metric",
+        choices=("importance", "opacity"),
+        help="With --fewer-gaussians, prune by estimated importance (default) or by opacity alone",
+    )
+    parser.add_argument(
+        "--opacity-entropy",
+        type=float,
+        help="Opacity entropy weight for fast training (0.03 with --fewer-gaussians, otherwise 0)",
+    )
+    parser.add_argument(
         "--absgrad",
         action="store_true",
         help="Densify by the sum of absolute gradients as in AbsGS (--strategy default)",
@@ -98,7 +114,7 @@ def main(argv: list[str] | None = None) -> None:
         type=float,
         default=0.0002,
         help="Gradient above which a Gaussian is cloned or split (default: 0.0002, with --absgrad "
-        "0.0006, with --strategy fast 0.00045)",
+        "0.0006, with --strategy fast 0.00045, with --fewer-gaussians 0.00055)",
     )
     parser.add_argument(
         "--prune-opa",
@@ -159,7 +175,7 @@ def main(argv: list[str] | None = None) -> None:
         type=int,
         default=1_000_000,
         help="Largest number of Gaussians with --strategy mcmc (default: 1000000) and --strategy "
-        "fast (2500000)",
+        "fast (2500000, or 1900000 with --fewer-gaussians)",
     )
     parser.add_argument(
         "--means-lr-final",
@@ -237,7 +253,8 @@ def main(argv: list[str] | None = None) -> None:
         default="",
         help=(
             "Comma-separated 'until_step:factor' box-downsampling schedule, e.g. "
-            "'4000:4,10000:2' (default: disabled, with --strategy fast '400:4,600:2')."
+            "'4000:4,10000:2'. Disabled by default. At 1000 steps, --strategy fast uses "
+            "'400:4,600:2' or '300:4,550:2' with --fewer-gaussians."
         ),
     )
     parser.add_argument(
@@ -281,7 +298,8 @@ def main(argv: list[str] | None = None) -> None:
         "--post-prune-opa",
         type=float,
         default=0.015,
-        help="Opacity threshold used during post-densification pruning (default: 0.015).",
+        help="Opacity threshold after densification (0.015 with --strategy default). "
+        "With --fewer-gaussians it sets how many to remove at the last prune (default: 0.03).",
     )
     parser.add_argument("--pose-opt", action="store_true")
     parser.add_argument("--depth-loss", action="store_true")
@@ -334,20 +352,27 @@ def main(argv: list[str] | None = None) -> None:
         "enable_compilation_cache; SPLATAX_COMPILATION_CACHE=0 does the same)",
     )
     args = parser.parse_args(argv)
+    if args.final_prune_metric is not None and not args.fewer_gaussians:
+        parser.error("--final-prune-metric requires --fewer-gaussians")
     if args.strategy == "mcmc":
         # The settings of 3DGS-MCMC. Options given on the command line take precedence.
         parser.set_defaults(init_opacity=0.5, init_scale=0.1, opacity_reg=0.01, scale_reg=0.01)
     if args.strategy == "fast":
-        fast = TrainConfig.fast()
+        fast = TrainConfig.fast(fewer_gaussians=args.fewer_gaussians)
         assert isinstance(fast.strategy, FastStrategy)
         parser.set_defaults(
             steps=fast.max_steps,
             init_opacity=fast.init_opacity,
             means_lr_final=fast.means_lr_final,
             grow_grad2d=fast.strategy.grow_grad2d,
+            opacity_entropy=fast.opacity_entropy,
+            post_prune_opa=fast.strategy.final_prune_opa,
+            final_prune_metric=fast.strategy.final_prune_metric,
             cap_max=fast.strategy.cap_max,
         )
-    if args.absgrad:
+    elif args.fewer_gaussians or args.opacity_entropy is not None:
+        parser.error("--fewer-gaussians and --opacity-entropy require --strategy fast")
+    if args.absgrad and not args.fewer_gaussians:
         parser.set_defaults(grow_grad2d=0.0006)
     if args.mode == "2dgs":
         parser.set_defaults(prune_opa=0.05)  # as in gsplat and the official 2DGS code
@@ -426,11 +451,17 @@ def _config(args: argparse.Namespace) -> TrainConfig:
     strategy: DefaultStrategy | FastStrategy | MCMCStrategy
     schedule = {"resolution_schedule": parse_resolution_schedule_arg(args.resolution_schedule)}
     if args.strategy == "fast":
-        make = TrainConfig.fast
-        fast = make(args.steps).strategy
+        preset = TrainConfig.fast(args.steps, fewer_gaussians=args.fewer_gaussians)
+        make = functools.partial(dataclasses.replace, preset)
+        fast = preset.strategy
         assert isinstance(fast, FastStrategy)
         strategy = dataclasses.replace(
-            fast, grow_grad2d=args.grow_grad2d, prune_opa=args.prune_opa, cap_max=args.cap_max
+            fast,
+            grow_grad2d=args.grow_grad2d,
+            prune_opa=args.prune_opa,
+            cap_max=args.cap_max,
+            final_prune_opa=args.post_prune_opa,
+            final_prune_metric=args.final_prune_metric,
         )
         if not args.resolution_schedule:
             schedule = {}
@@ -456,6 +487,7 @@ def _config(args: argparse.Namespace) -> TrainConfig:
         init_opacity=args.init_opacity,
         init_scale=args.init_scale,
         opacity_reg=args.opacity_reg,
+        opacity_entropy=args.opacity_entropy or 0.0,
         scale_reg=args.scale_reg,
         normal_loss_weight=args.normal_loss_weight,
         normal_start_iter=args.normal_start_iter,

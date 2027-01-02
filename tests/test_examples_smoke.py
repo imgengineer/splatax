@@ -716,3 +716,81 @@ def test_example_simple_trainer_2dgs_and_dynamic_smoke(tmp_path: Path):
         )
     )
     assert math.isfinite(res_4d["loss"])
+
+
+@pytest.mark.parametrize("repeats", [0, 3])
+def test_bench_fast_training(tmp_path: Path, monkeypatch, repeats):
+    monkeypatch.syspath_prepend(str(_EXAMPLES_DIR / "benchmarks"))
+    import json
+    import statistics
+
+    import bench_fast_training
+
+    from splatax import io
+    from splatax.metrics import LPIPS
+
+    scene = _write_mini_colmap_scene(tmp_path / "scene")
+    model, report = tmp_path / "fit.ply", tmp_path / "results" / "fit.json"
+
+    def local_weights(net, backend):
+        assert net == "alex" and backend == "pretrained"
+        return LPIPS("alex", backend="gabor")
+
+    monkeypatch.setattr(bench_fast_training, "LPIPS", local_weights)
+    args = [
+        str(scene),
+        "--factor",
+        "1",
+        "--steps",
+        "12",
+        "--repeats",
+        str(repeats),
+        "--output-json",
+        str(report),
+        "--output-ply",
+        str(model),
+    ]
+    if repeats:
+        args.extend(["--fewer-gaussians", "--post-prune-opa", "0.04", "--cap-max", "4000"])
+        args.extend(["--grow-grad2d", "0.0007"])
+    bench_fast_training.main(args)
+    result = json.loads(report.read_text())
+    assert result["num_train"] == 3 and result["num_val"] == 1
+    assert result["images_processed"] == 44
+    assert result["gaussians"] == io.load_ply(model).num_gaussians
+    assert math.isfinite(result["metrics"]["psnr"])
+    assert len(result["timed_runs"]) == len(result["render_ms"]) == repeats
+    assert result["backend"] in ("jax", "pallas", "cute")
+    if repeats:
+        assert all(len(row) == result["num_val"] for row in result["render_ms"])
+        seconds = [row["seconds"] for row in result["timed_runs"]]
+        render_ms = [t for row in result["render_ms"] for t in row]
+        assert result["median_seconds"] == statistics.median(seconds) > 0
+        assert result["metrics"]["median_render_ms"] == statistics.median(render_ms) > 0
+        assert result["config"]["strategy"]["final_prune_iter"] == 9
+        assert result["config"]["strategy"]["cap_max"] == 4000
+        assert result["config"]["strategy"]["grow_grad2d"] == 0.0007
+        assert result["config"]["strategy"]["final_prune_opa"] == 0.04
+        assert result["config"]["strategy"]["final_prune_metric"] == "importance"
+    else:
+        assert "median_seconds" not in result and "median_render_ms" not in result["metrics"]
+        assert result["config"]["strategy"]["final_prune_iter"] is None
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--cap-max", "0"],
+        ["--repeats", "-1"],
+        ["--post-prune-opa", "0"],
+        ["--final-prune-metric", "opacity"],
+        ["--fewer-gaussians", "--post-prune-opa", "1.1"],
+    ],
+)
+def test_bench_fast_training_rejects_bad_settings(tmp_path, monkeypatch, options):
+    monkeypatch.syspath_prepend(str(_EXAMPLES_DIR / "benchmarks"))
+    import bench_fast_training
+
+    with pytest.raises(SystemExit) as exc:
+        bench_fast_training.main([str(tmp_path), "--factor", "1", *options])
+    assert exc.value.code == 2

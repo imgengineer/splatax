@@ -9,6 +9,7 @@
 ## [Unreleased]
 
 ### 新增
+- `splatax-train --strategy fast --fewer-gaussians` 和 `TrainConfig.fast(fewer_gaussians=True)` 限制模型大小，提前学习高阶球谐系数，分阶段惩罚不透明度熵，并在训练进度达到 75% 时根据影响和不透明度再剪枝一次。原有快速训练设置不变。可用 `examples/benchmarks/bench_fast_training.py` 比较两者的训练耗时和画质。
 - **1,000 步以内的训练**：`splatax-train --strategy fast` 与 `TrainConfig.fast()` 用 1,000 步达到默认训练 30,000 步的质量。Mip-NeRF 360 七个场景的平均值为 PSNR 29.15 dB、SSIM 0.883、LPIPS 0.127，默认训练为 29.09 dB、0.877、0.130；高斯平均 166 万个，默认训练为 280 万个。`--steps` 按比例缩放其中的所有时间点：在 Counter、Kitchen、Garden 与 Bicycle 上，2,000 步的平均 PSNR 比默认训练高 0.6 dB。这些设置来自 [InstantGS](https://arxiv.org/abs/2612.29510) 的思路，去掉了消融实验中没有作用的部分。
 - `splatax.densify.FastStrategy`：沿最长轴分裂高斯，并定期去掉对损失影响最小的高斯。
 - `TrainConfig` 的 `batch_schedule`（每步的图像数）、`scales_lr_final`、`opacities_lr_final`、`quats_lr_final`、`ssim_window`、`l2_lambda` 与 `min_transmittance`。像素的透射率降到 `min_transmittance` 时，后面的高斯就不再参与：`TrainConfig.fast()` 用 1e-3，默认训练用 1e-4，每步用时因此减少 5%。
@@ -17,11 +18,16 @@
 
 ### 修复
 - `splatax.io.load_ply` 和 `splatax-view` 读取 InstantGS 的 PLY 文件时会按 `f_rest_exponent` 还原高阶球谐系数。此前直接使用文件中的 8 位整数，导致颜色错误。新增 `examples/benchmarks/eval_instantgs.py`，可在相同验证图像上对比两个渲染器的画质。
+- 检查点记录上一次按空间位置排序的步号，避免在停止分裂后续训时重复排序。旧检查点仍可读取。
+- 快速训练在图像分辨率不变时提高球谐阶数，也会提前编译所需的训练步骤。
+- 末次剪枝直接比较不透明度的 logit，避免 NumPy 和 JAX 因舍入差异把恰在门槛上的高斯计入删除数量。
+- `FastStrategy` 按行号打破分数相同的并列，避免周期剪枝超出预算或分裂时浪费空位。即使所有高斯都低于不透明度门槛，也至少保留一个。
 
 ### 变更
 - `train_and_evaluate` 与 `splatax-train` 使用 `resolution_schedule` 时，由加载图像的线程缩小图像并舍入为 8 位，不再在每一步中由 GPU 计算。
 
 ### 性能优化
+- 快速训练按剩余的分裂轮次估算最大高斯数。在小场景的短训练中，GPU 不再为无法达到的数量预留显存。
 - **每步多张图像的 3DGS 训练**：Pallas 后端的核函数一次处理一步的全部相机，此前投影、激活、颜色与优化器各用自己的核函数。对 60 万个高斯与四张图像，核函数的总时间在 390 × 260 像素时减少 19%，在 1558 × 1038 像素时减少 11%。损失也由一个核函数处理全部图像，不再逐张截取。
 - **训练时主机的工作更少**：每步占用主线程的 CPU 时间由 0.42 ms 降至 0.28 ms，每步四张图像时由 1.0 ms 降至 0.45 ms。加载图像的线程提前算好图像的顺序；推迟到几步之后的高阶球谐系数更新直接使用已在显存中的学习率，不再为它们传输。全部相机一次传到显存，不再逐个传输。
 - **CuTe 后端的 L1 + SSIM 损失**：改用 Pallas 后端自 0.2.0 起的算法，所需时间不到原来的一半：1558 × 1038 像素的图像由 139 µs 降至 64 µs（RTX 5090）。`sm_90` 之前的 GPU 使用这个后端，例如 RTX 30 与 40 系列；核函数也能为它们编译。使用 2DGS 训练时，损失直接读取带深度通道的图像，不再先拷贝颜色。

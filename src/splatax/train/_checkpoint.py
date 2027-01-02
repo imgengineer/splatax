@@ -93,6 +93,7 @@ def save_checkpoint(path: str | Path, state: TrainState, *, overwrite: bool = Tr
             "strategy": _strategy_name(state),
             "scene_scale": state.scene_scale,
             "shn_v_thr": float(state.shn_threshold),
+            "sorted_at": int(state.sorted_at),
             "pair_buffer": [int(state.pairs.size), int(state.pairs.demand)],
             "config": dataclasses.asdict(config),
         },
@@ -209,7 +210,7 @@ def load_checkpoint(path: str | Path, state: TrainState) -> TrainState:
             aux=_restored_aux(state, aux),
             extras=extras,
             shn_threshold=float(metadata.get("shn_v_thr", -1.0)),
-            sorted_at=-1,
+            sorted_at=int(metadata.get("sorted_at", -1)),
             planned_capacity=0,
             pairs=PairBuffer(empty_record(device), size, demand),
             scene_scale=float(

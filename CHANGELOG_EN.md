@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- `splatax-train --strategy fast --fewer-gaussians` and `TrainConfig.fast(fewer_gaussians=True)` limit growth, learn higher spherical harmonics earlier, penalize opacity entropy in stages and prune by importance and opacity at 75% of training. The usual fast settings stay unchanged. Compare both with `examples/benchmarks/bench_fast_training.py`.
 - **Training within 1,000 steps**: `splatax-train --strategy fast` and `TrainConfig.fast()` reach the quality of the default training of 30,000 steps in 1,000. The means of seven Mip-NeRF 360 scenes are a PSNR of 29.15 dB, an SSIM of 0.883 and an LPIPS of 0.127, against 29.09 dB, 0.877 and 0.130, with 1.66 million Gaussians instead of 2.80 million. `--steps` scales all points in time: on Counter, Kitchen, Garden and Bicycle, the mean PSNR after 2,000 steps is 0.6 dB above that of the default training. The settings follow [InstantGS](https://arxiv.org/abs/2612.29510), without the parts that had no effect in ablations.
 - `splatax.densify.FastStrategy`, which splits Gaussians along their longest axis and regularly removes those with the least effect on the loss.
 - `batch_schedule` (the number of images per step), `scales_lr_final`, `opacities_lr_final`, `quats_lr_final`, `ssim_window`, `l2_lambda` and `min_transmittance` of `TrainConfig`. A pixel ignores what lies behind once its transmittance falls to `min_transmittance`. This is 1e-3 in `TrainConfig.fast()` and 1e-4 in the default training, and saves 5% of the time of a step.
@@ -17,11 +18,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - `splatax.io.load_ply` and `splatax-view` now use `f_rest_exponent` to decode the higher-order spherical harmonic coefficients of InstantGS PLY files. Previously they used the 8-bit codes directly, giving incorrect colors. The new `examples/benchmarks/eval_instantgs.py` compares the two renderers on the same held-out images.
+- Checkpoints retain the last spatial sort step so resuming after densification avoids an extra sort. Older checkpoints still load.
+- Fast training also compiles ahead for changes of spherical harmonic degree within an image resolution stage.
+- Final pruning compares opacity logits directly so NumPy and JAX agree on the removal count for rows exactly at the threshold.
+- `FastStrategy` breaks ties in row order to avoid exceeding the pruning budget or leaving unfilled split slots. It retains at least one Gaussian even when every opacity falls below the threshold.
 
 ### Changed
 - With a `resolution_schedule`, `train_and_evaluate` and `splatax-train` downsample the images in the threads that load them and round them to 8 bits. The GPU no longer does that in each step.
 
 ### Performance
+- Fast training bounds GPU storage by the number of remaining splits, saving memory on short runs with small scenes.
 - **3DGS training with several images per step**: the kernels of the Pallas backend process all cameras of a step at once. Projection, activation, colors and optimizer had their own kernels before. With 600,000 Gaussians and four images, the kernels take 19% less time at 390 × 260 pixels and 11% less at 1558 × 1038 pixels. One kernel also computes the loss of all images, which are no longer cut out one after the other.
 - **Less work for the host in each training step**: the main thread needs 0.28 instead of 0.42 ms of CPU time per step, and 0.45 instead of 1.0 ms with four images per step. The threads that load the images also compute their order in advance. The updates of the higher spherical harmonics, which wait for several steps, use the learning rates that are on the GPU already, and no longer transfer them. All cameras go to the GPU in one transfer instead of one by one.
 - **L1 + SSIM loss of the CuTe backend**: it now uses the algorithm that the Pallas backend has had since 0.2.0, and takes less than half of the time: 64 instead of 139 µs for an image of 1558 × 1038 pixels on an RTX 5090. GPUs older than `sm_90` use this backend, such as the RTX 30 and 40 series. The kernel compiles for them, too. In a training with 2DGS, the loss reads the images with their depth channel directly instead of copying the colors first.

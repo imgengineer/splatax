@@ -987,3 +987,158 @@ def test_fast_strategy_splits_along_the_longest_axis(optimizer):
         strategy.refine(80, gaussians, optax.sgd(1e-3).init(gaussians), stats)
     with pytest.raises(ValueError, match="prune_fraction must be in"):
         FastStrategy(prune_fraction=1.0)
+
+
+@pytest.mark.parametrize("threshold,expected", [(0.05, [1, 2, 4]), (0.99, [2]), (0, None)])
+def test_fast_final_prune_preserves_survivors_and_moments(threshold, expected):
+    g, opt = _random_arrays(np.random.default_rng(0), 5)
+    g = g.replace(logit_opacities=jnp.array([-6.0, -1.0, 2.0, -4.0, 0.2]))
+    strategy = FastStrategy(final_prune_iter=750, final_prune_opa=threshold)
+    stats = strategy.init(g).replace(grad2d=jnp.ones(5), count=jnp.ones(5))
+    assert not strategy.refines_at(749) and not strategy.refines_at(751)
+    refined, updated, _, rows = strategy.refine(750, g, opt, stats)
+    if expected is None:
+        assert rows is None
+    else:
+        np.testing.assert_array_equal(rows, expected)
+        np.testing.assert_array_equal(updated.exp_avg.means, opt.exp_avg.means[rows])
+        np.testing.assert_array_equal(updated.exp_avg_sq.shN, opt.exp_avg_sq.shN[rows])
+    keys = KeySequence(jax.random.key(3))
+    keys.next()
+    _assert_bucket_matches_host(
+        TrainConfig(strategy=strategy),
+        750,
+        1024,
+        g,
+        opt,
+        stats,
+        (refined, updated, rows, keys.key),
+    )
+
+
+@pytest.mark.parametrize(
+    "step,opacity,gradient,moment,expected",
+    [
+        # With all scores tied, respect the bound and resolve ties in input order.
+        (200, [0.3] * 8, [0] * 8, [0] * 8, [2, 3, 4, 5, 6, 7]),
+        (80, [0.3] * 8, [1] * 8, [0] * 8, [2, 3, 4, 5, 6, 7, 0, 1, 0, 1]),
+        # Take the best score and just one from the group tied for second.
+        (80, [0.3] * 8, [0, 1, 1, 0, 2, 1, 1, 1], [0] * 8, [0, 2, 3, 5, 6, 7, 1, 4, 1, 4]),
+        (200, [0.3] * 8, [0] * 8, [4, 3, 4, 4, 2, 3, 3, 3], [0, 2, 3, 5, 6, 7]),
+        # The opacity test and periodic prune must leave at least one live Gaussian.
+        (200, [0.001] * 6 + [0.4, 0.6], [0] * 8, [1] * 8, [7]),
+        (80, [0.001] * 7 + [0.002], [1] * 8, [0] * 8, [7]),
+    ],
+)
+def test_fast_refinement_budget_ties(step, opacity, gradient, moment, expected):
+    n = len(opacity)
+    g, opt = _random_arrays(np.random.default_rng(1), n)
+    p = jnp.array(opacity)
+    g = g.replace(logit_opacities=jnp.log(p / (1 - p)))
+    opt = opt._replace(
+        exp_avg_sq=opt.exp_avg_sq.replace(logit_opacities=jnp.array(moment, jnp.float32))
+    )
+    strategy = FastStrategy(cap_max=10)
+    stats = strategy.init(g).replace(grad2d=jnp.asarray(gradient, jnp.float32), count=jnp.ones(n))
+    new, updated, _, parents = strategy.refine(step, g, opt, stats)
+    np.testing.assert_array_equal(parents, expected)
+    keys = KeySequence(jax.random.key(3))
+    keys.next()
+    _assert_bucket_matches_host(
+        TrainConfig(strategy=strategy, bucket_min_size=1),
+        step,
+        16,
+        g,
+        opt,
+        stats,
+        (new, updated, parents, keys.key),
+    )
+
+
+@pytest.mark.parametrize(
+    "metric,threshold,expected",
+    [
+        ("opacity", 0.05, [2, 3, 4]),
+        ("importance", 0.05, [0, 3, 4]),
+        # If one row clears the threshold, importance still determines which one survives.
+        ("importance", 0.4, [0]),
+        # If no row does, retain the most opaque one even if its importance is low.
+        ("importance", 0.6, [4]),
+    ],
+)
+def test_fast_final_prune_budget_is_independent_of_metric(metric, threshold, expected):
+    """Keep the influential faint row under importance pruning. Padding never consumes budget."""
+    g, opt = _random_arrays(np.random.default_rng(42), 5)
+    p = jnp.array([0.01, 0.02, 0.2, 0.3, 0.5])
+    g = g.replace(logit_opacities=jnp.log(p / (1 - p)))
+    opt = opt._replace(
+        exp_avg_sq=opt.exp_avg_sq.replace(logit_opacities=jnp.array([1.0, 0.0, 1e-6, 1e-4, 1e-5]))
+    )
+    strategy = FastStrategy(
+        final_prune_iter=750, final_prune_metric=metric, final_prune_opa=threshold
+    )
+    stats = strategy.init(g)
+    new, updated, _, parents = strategy.refine(750, g, opt, stats)
+    np.testing.assert_array_equal(parents, expected)
+    np.testing.assert_array_equal(
+        updated.exp_avg_sq.logit_opacities, opt.exp_avg_sq.logit_opacities[parents]
+    )
+    keys = KeySequence(jax.random.key(3))
+    keys.next()
+    _assert_bucket_matches_host(
+        TrainConfig(strategy=strategy, bucket_min_size=1),
+        750,
+        8,
+        g,
+        opt,
+        stats,
+        (new, updated, parents, keys.key),
+    )
+
+
+@pytest.mark.parametrize("threshold", [0.03, 0.035, 0.1])
+def test_fast_final_prune_keeps_rows_at_the_threshold(threshold):
+    # This is also the logit that Gaussians.from_points uses for a constant initialization.
+    cutoff = np.float32(np.log(threshold / (1.0 - threshold)))
+    logits = [cutoff, np.nextafter(cutoff, np.float32(-np.inf)), cutoff, np.float32(1.0)]
+    g, opt = _random_arrays(np.random.default_rng(1), len(logits))
+    g = g.replace(logit_opacities=jnp.asarray(logits))
+    strategy = FastStrategy(final_prune_iter=750, final_prune_opa=threshold)
+    stats = strategy.init(g)
+    new, updated, _, parents = strategy.refine(750, g, opt, stats)
+    np.testing.assert_array_equal(parents, [0, 2, 3])
+    keys = KeySequence(jax.random.key(3))
+    keys.next()
+    _assert_bucket_matches_host(
+        TrainConfig(strategy=strategy, bucket_min_size=1),
+        750,
+        8,
+        g,
+        opt,
+        stats,
+        (new, updated, parents, keys.key),
+    )
+
+
+def test_fast_importance_falls_back_to_opacity_without_evidence():
+    g, _ = _random_arrays(np.random.default_rng(99), 4)
+    g = g.replace(logit_opacities=jnp.array([0.3, -3.0, 1.0, -5.0]))
+    opt = selective_adam(1e-3).init(g)
+    for threshold, expected in [(0.05, [0, 2]), (1.0, [2])]:
+        strategy = FastStrategy(
+            final_prune_iter=750, final_prune_metric="importance", final_prune_opa=threshold
+        )
+        stats = strategy.init(g)
+        new, updated, _, parents = strategy.refine(750, g, opt, stats)
+        np.testing.assert_array_equal(parents, expected)
+        keys = KeySequence(jax.random.key(3))
+        keys.next()
+        _assert_bucket_matches_host(
+            TrainConfig(strategy=strategy, bucket_min_size=1),
+            750,
+            8,
+            g,
+            opt,
+            stats,
+            (new, updated, parents, keys.key),
+        )

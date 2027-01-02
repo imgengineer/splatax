@@ -37,6 +37,7 @@ from ..rendering._gaussians_2d import render_2d
 from ..rendering._gaussians_3d import render_3d
 from ._batch import Batch, joined
 from ._config import B1, B2, EPS, Storage
+from ._entropy import penalize_entropy
 from ._loss import LossConfig, image_loss, regularization
 from ._state import NAMES, AuxState, pose_optimizer, post_optimizer
 
@@ -61,6 +62,7 @@ class StepSpec(NamedTuple):
         has_aux: Whether the images need more than a pinhole camera and the image loss.
         has_stats: Whether to update the statistics of the strategy,
         has_radii: and the largest radii among them.
+        has_entropy: Whether the step takes the scheduled opacity penalty rates.
         noise: Opacity parameters ``(t, k)`` of the exploration noise.
         pose_opt: Learning rate and weight decay of the pose corrections.
         post_opt: Learning rate of the color corrections.
@@ -85,6 +87,7 @@ class StepSpec(NamedTuple):
     has_aux: bool = False
     has_stats: bool = False
     has_radii: bool = False
+    has_entropy: bool = False
     noise: tuple[float, float] | None = None
     pose_opt: tuple[float, float] | None = None
     post_opt: float | None = None
@@ -140,6 +143,7 @@ class StepInputs(NamedTuple):
     shn_threshold: Array | None
     record: Array
     image_memory: Array | tuple[Array, ...] | None = None
+    opacity_entropy: Array | None = None
 
 
 class StepOutput(NamedTuple):
@@ -423,6 +427,8 @@ def _fused_update(
     )
     (loss, aux), grads = jax.value_and_grad(loss_fn, has_aux=True)(args)
     record, offsets, radii, sh_colors, projected, vis_words = aux
+    # The general multi-camera path below reduces visibility to one bit per Gaussian.
+    camera_words = vis_words
     g_params, g_opacities = grads.params, grads.opacities
     if fuses_sh:
         # The optimizer kernel adds the constant factor.
@@ -579,6 +585,10 @@ def _fused_update(
         count,
         max_radii,
     )
+    if inputs.opacity_entropy is not None:
+        state = penalize_entropy(
+            state, inputs.opacity_entropy, inputs.num_gaussians, radii, camera_words
+        )
     return loss, state, record, _AuxGrads(grads.pose_embeds, grads.post_params)
 
 
@@ -711,4 +721,6 @@ def _update(
     if spec.has_stats:
         stats = _accumulated(spec, stats, grads.means2d, radii, is_visible)
     state = StepState(params, exp_avgs, exp_avg_sqs, None, *stats)
+    if inputs.opacity_entropy is not None:
+        state = penalize_entropy(state, inputs.opacity_entropy, inputs.num_gaussians, radii)
     return loss, state, record, _AuxGrads(grads.pose_embeds, grads.post_params)

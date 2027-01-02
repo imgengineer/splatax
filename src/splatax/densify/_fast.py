@@ -16,7 +16,7 @@ from jax import Array
 
 from ._default import DefaultStats, DefaultStrategy
 from ._ops_common import _is_gaussians, apply_change, find_gaussians
-from ._ops_default import FastLimits, plan_fast_refinement
+from ._ops_fast import FastLimits, PruneMetric, plan_fast_refinement
 
 _Params = TypeVar("_Params")
 
@@ -53,6 +53,13 @@ class FastStrategy:
         refine_start_iter: Step after which the refinements start.
         refine_stop_iter: Step at which they stop.
         refine_every: Number of steps between two refinements.
+        final_prune_iter: Optional step at or after ``refine_stop_iter`` for one last removal.
+            It keeps the optimizer moments and never splits a Gaussian.
+        final_prune_opa: The number of Gaussians below this opacity determines how many to
+            remove at the last prune. If none would survive, keep one with the greatest opacity.
+        final_prune_metric: ``"opacity"`` removes those below the threshold. ``"importance"``
+            removes the same number with the lowest scores. The score is the squared gradient
+            estimate from periodic pruning multiplied by the squared opacity.
         cap_max: Largest number of Gaussians. Those with the largest gradients take precedence.
     """
 
@@ -64,8 +71,19 @@ class FastStrategy:
     refine_stop_iter: int = 700
     refine_every: int = 40
     cap_max: int = 2_500_000
+    final_prune_iter: int | None = None
+    final_prune_opa: float = 0.05
+    final_prune_metric: PruneMetric = "opacity"
 
     def __post_init__(self) -> None:
+        if self.refine_every <= 0 or (self.prune_fraction > 0 and self.prune_every <= 0):
+            raise ValueError("refine_every and the period of enabled pruning must be positive")
+        if self.final_prune_iter is not None and self.final_prune_iter < self.refine_stop_iter:
+            raise ValueError("final_prune_iter must be at or after refine_stop_iter")
+        if self.final_prune_metric not in ("opacity", "importance"):
+            raise ValueError("final_prune_metric must be 'opacity' or 'importance'")
+        if not 0 <= self.final_prune_opa <= 1:
+            raise ValueError("final_prune_opa must be in [0, 1]")
         if not 0.0 <= self.prune_fraction < 1.0:
             raise ValueError(f"prune_fraction must be in [0, 1), got {self.prune_fraction}")
 
@@ -81,7 +99,7 @@ class FastStrategy:
 
     def refines_at(self, step: int) -> bool:
         """Whether :meth:`refine` changes the Gaussians after step ``step``."""
-        return (
+        return step == self.final_prune_iter or (
             self.refine_start_iter < step < self.refine_stop_iter and step % self.refine_every == 0
         )
 
@@ -107,12 +125,13 @@ class FastStrategy:
         if not self.refines_at(step):
             return params, opt_state, stats, None
         parents = None
+        limits = fast_limits(self, step, stats.grad2d.shape[0])
         change = plan_fast_refinement(
             find_gaussians(params),
-            opacity_moments(opt_state),
+            None if limits.final_metric == "opacity" else opacity_moments(opt_state),
             stats.grad2d,
             stats.count,
-            fast_limits(self, step, stats.grad2d.shape[0]),
+            limits,
         )
         if change is not None:
             params, opt_state = apply_change(params, opt_state, change)
@@ -123,6 +142,10 @@ class FastStrategy:
 
 def fast_limits(strategy: FastStrategy, step: int, n: int) -> FastLimits:
     """Thresholds of the refinement of ``n`` Gaussians after step ``step``."""
+    if step == strategy.final_prune_iter:
+        return FastLimits(
+            math.inf, strategy.final_prune_opa, 0, strategy.cap_max, strategy.final_prune_metric
+        )
     prunes = strategy.prune_fraction > 0 and step % strategy.prune_every == 0
     return FastLimits(
         grow_grad2d=math.inf if prunes else strategy.grow_grad2d,

@@ -164,6 +164,8 @@ def test_schedules_change_the_images_of_the_steps(tmp_path: Path, monkeypatch):
     seen, train_step = [], _loop.train_step
 
     def recorded(state, batch):
+        # The schedule ends before a split is possible, so one bucket always suffices.
+        assert state.params.means.shape == (1024, 3)
         batches = [batch] if isinstance(batch, Batch) else batch
         seen.append([(x.target_rgb.shape, x.factor) for x in batches])
         for x in batches:
@@ -177,9 +179,8 @@ def test_schedules_change_the_images_of_the_steps(tmp_path: Path, monkeypatch):
     state, _ = train_and_evaluate(frames, points, np.full((40, 3), 0.5), config)
     small, half, full = ((1, 16, 18, 3), 4), ((1, 33, 36, 3), 2), ((1, 66, 72, 3), None)
     assert seen == [[small] * 3] * 4 + [[half] * 3] * 2 + [[full] * 3, [full] * 2, [full]]
-    # On a GPU, the arrays have their final size from the beginning.
-    capacity = 2048 if jax.default_backend() == "gpu" else 1024
-    assert state.step == 9 and state.params.means.shape == (capacity, 3)
+    assert state.step == 9 and state.num_gaussians == len(points)
+    assert state.params.means.shape == (1024, 3)
 
     # A resumed training goes on with the images that would have come next.
     schedule = _loop._schedule(frames, config)
@@ -223,3 +224,142 @@ def test_the_smallest_transmittance_changes_the_images_of_a_step():
     assert TrainConfig.fast().min_transmittance == 1e-3
     with pytest.raises(ValueError, match="min_transmittance must be in"):
         TrainConfig(min_transmittance=0.0)
+
+
+def test_opacity_entropy_windows_and_validation():
+    config = TrainConfig.fast(fewer_gaussians=True)
+    assert _inputs._numbers_at(TrainConfig.fast(), 1.0, 201).opacity_entropy is None
+    enabled = [s for s in range(1000) if _inputs._numbers_at(config, 1.0, s).opacity_entropy[0]]
+    assert enabled == [s for start in (200, 400, 600) for s in range(start + 1, start + 100, 2)]
+    assert config.strategy.refines_at(750)
+    for weight in (-0.01, np.inf, np.nan):
+        with pytest.raises(ValueError, match="opacity_entropy"):
+            TrainConfig.fast(opacity_entropy=weight)
+    with pytest.raises(ValueError, match="FastStrategy"):
+        TrainConfig(opacity_entropy=0.03)
+    with pytest.raises(ValueError, match="final_prune_iter"):
+        FastStrategy(final_prune_iter=400)
+    with pytest.raises(ValueError, match="final_prune_opa"):
+        FastStrategy(final_prune_opa=1.1)
+    with pytest.raises(ValueError, match="final_prune_metric"):
+        FastStrategy(final_prune_metric="bad")
+
+
+@pytest.mark.parametrize("packed", [True, False])
+def test_opacity_entropy_matches_gradient_of_mean_visible_entropy(packed):
+    from splatax.train._entropy import penalize_entropy
+    from splatax.train._step import StepState, _packed_bits
+
+    logits = jnp.linspace(-3, 3, 35)
+    v = jnp.linspace(0.1, 1.0, 35)
+    visible = jnp.zeros((3, 35), bool).at[0, [0, 31, 32, 34]].set(True).at[2, 0].set(True)
+    n = jnp.int32(34)
+
+    def entropy(x):
+        p = jax.nn.sigmoid(x)
+        h = -p * jnp.log(p) - (1 - p) * jnp.log1p(-p)
+        return (h[jnp.array([0, 31, 32])].mean() + h[0]) / 3
+
+    state = StepState({"opacities": logits}, {}, {"opacities": v}, None, *([jnp.zeros(1)] * 3))
+    weights = jnp.array([0.03, 0.5])
+    radii = None if packed else jnp.repeat(visible[..., None], 2, axis=2)
+    words = _packed_bits(visible) if packed else None
+    new = penalize_entropy(state, weights, n, radii, words)
+    expected = logits - weights[0] * jax.grad(entropy)(logits) / jnp.sqrt(v)
+    np.testing.assert_allclose(new.params["opacities"], expected, rtol=1e-6)
+    np.testing.assert_array_equal(new.exp_avg_sqs["opacities"], v)
+    off = penalize_entropy(state, jnp.zeros(2), n, radii, words)
+    np.testing.assert_array_equal(off.params["opacities"], logits)
+
+
+def test_opacity_entropy_counts_only_live_bits_at_word_boundaries():
+    from splatax.train._entropy import _visibility
+    from splatax.train._step import _packed_bits
+
+    # Nonzero bits in padding, including the sign bit of each full word.
+    visible = np.ones((3, 96), dtype=bool)
+    visible[1, ::3] = False
+    visible[2] = False
+    packed = _packed_bits(jnp.asarray(visible))
+    for n in (0, 1, 31, 32, 33, 63, 64, 65):
+        actual, counts = _visibility(packed.reshape(-1), 65, jnp.int32(n))
+        expected = visible[:, :65] & (np.arange(65) < n)
+        np.testing.assert_array_equal(actual, expected)
+        np.testing.assert_array_equal(counts, expected.sum(axis=1, keepdims=True))
+
+
+@pytest.mark.parametrize("padded", [False, True])
+def test_fast_final_prune_after_statistics_end(padded):
+    g, batch = small_scene(5, sh_degree=0, size=(16, 16), focal=16)
+    g = g.replace(logit_opacities=jnp.array([-6.0, -1.0, 2.0, -4.0, 0.2]))
+    config = TrainConfig.fast(
+        fewer_gaussians=True,
+        sh_degree=0,
+        use_bucketing=padded,
+        bucket_min_size=8,
+        opacities_lr=0.0,
+        opacities_lr_final=None,
+        storage="float32",
+    )
+    config = dataclasses.replace(
+        config,
+        strategy=dataclasses.replace(config.strategy, cap_max=8, final_prune_metric="opacity"),
+    )
+    state = create_state(g, config, extras={"id": jnp.arange(5)})
+    state, _ = run_steps(state, batch, [699, 700, 750, 751])
+    assert state.num_gaussians == 3
+    np.testing.assert_array_equal(state.extras["id"][:3], [1, 2, 4])
+    assert state.stats.count.shape == (1,)
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_fewer_gaussians_entropy_changes_only_visible_logits(backend):
+    g, batch = small_scene(40, sh_degree=3)
+    g = g.replace(means=g.means.at[0, 2].set(-10))
+    views = seen_from(batch, 0.0, 0.1)
+    config = TrainConfig.fast(fewer_gaussians=True, resolution_schedule=(), storage="float32")
+    # With Pallas, exercise the multi-camera projection with packed visibility.
+    config = dataclasses.replace(
+        config, strategy=dataclasses.replace(config.strategy, cap_max=16384)
+    )
+    with _backend_env(backend):
+        outputs = []
+        for weight in (0.0, config.opacity_entropy):
+            start = create_state(g, dataclasses.replace(config, opacity_entropy=weight))
+            spec = _inputs.step_spec(start.replace(step=201), [views], None)
+            assert spec.has_entropy == bool(weight)
+            if backend == "pallas":
+                from splatax._src.pallas._mgpu import _is_blackwell
+
+                assert spec.fuses_cameras == _is_blackwell()
+            result, _ = run_steps(start, views, [201])
+            outputs.append(state_arrays(result))
+    before, after = outputs
+    opacity = "params.logit_opacities"
+    for name in before.keys() - {opacity}:
+        np.testing.assert_allclose(before[name], after[name], rtol=1e-5, atol=1e-7, err_msg=name)
+    assert before[opacity][0] == after[opacity][0]
+    assert np.any(after[opacity][1:] < before[opacity][1:])
+
+
+def test_final_prune_after_resuming_training(tmp_path):
+    from splatax.train import load_checkpoint, save_checkpoint
+
+    g, batch = small_scene(6, sh_degree=0, size=(16, 16), focal=16)
+    g = g.replace(logit_opacities=jnp.array([-7.0, 0.1, 1.0, -6.0, -0.1, -1.0]))
+    config = TrainConfig.fast(
+        fewer_gaussians=True, sh_degree=0, storage="float32", bucket_min_size=8
+    )
+    config = dataclasses.replace(config, strategy=dataclasses.replace(config.strategy, cap_max=8))
+    original, _ = run_steps(create_state(g, config), batch, [699, 749])
+    # A large GPU training already sorted the rows when collecting statistics ended.
+    original = original.replace(sorted_at=700)
+    path = save_checkpoint(tmp_path / "at_750", original)
+    resumed = load_checkpoint(path, create_state(g, config))
+    assert resumed.step == 750 and resumed.sorted_at == original.sorted_at
+    for step in (750, 751):
+        assert original.step == resumed.step == step
+        resumed, _ = train_step(resumed, batch)
+        original, _ = train_step(original, batch)
+        assert resumed.num_gaussians == original.num_gaussians == 4
+        np.testing.assert_array_equal(resumed.gaussians.means, original.gaussians.means)

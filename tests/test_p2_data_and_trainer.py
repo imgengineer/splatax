@@ -976,6 +976,7 @@ def test_checkpoints_of_older_versions(tmp_path: Path, monkeypatch):
     resumed = load_checkpoint(tmp_path, create_state(gaussians, config))
     assert (resumed.step, resumed.scene_scale, resumed.stats.num_initial) == (1, 2.0, 8)
     assert resumed.shn_threshold == -1.0 and resumed.pairs[1:] == (0, 0, 0)
+    assert resumed.sorted_at == -1
     arrays = state_arrays(resumed)
     np.testing.assert_array_equal(arrays["extras.component_index"], tags // 4)
     np.testing.assert_array_equal(arrays["extras.tag"], tags)
@@ -1382,3 +1383,54 @@ def test_lpips_pretrained_alex_and_vgg_architectures_and_fallback_warning(
     assert d_vgg > 0.0 and math.isfinite(d_vgg)
     g_vgg = jax.grad(lambda x: lp_vgg(x, noisy))(img)
     assert bool(jnp.all(jnp.isfinite(g_vgg))) and float(jnp.linalg.norm(g_vgg)) > 0.0
+
+
+def test_fast_fewer_gaussians_settings(tmp_path, capsys):
+    args = ["--strategy", "fast", "--fewer-gaussians"]
+    config = _config_of_the_command(*args, "--steps", "2000")
+    assert config == TrainConfig.fast(
+        2000, fewer_gaussians=True, normalize=False, normal_start_iter=7000, dist_start_iter=3000
+    )
+    assert config.strategy.grow_grad2d == 0.00055
+    assert config.strategy.cap_max == 1_900_000
+    assert config.resolution_schedule == ((600, 4), (1100, 2))
+    assert config.sh_degree_interval == 300 and config.shN_lr == 0.0015
+    assert config.sh0_lr == 0.0035 and config.opacities_lr_final == 0.02
+    assert config.ssim_lambda == 0.8
+    assert config.strategy.final_prune_iter == 1500
+    assert config.strategy.final_prune_opa == 0.03
+    assert config.strategy.final_prune_metric == "importance"
+    direct = _config_of_the_command(*args, "--final-prune-metric", "opacity")
+    assert direct.strategy.final_prune_metric == "opacity"
+    assert config.opacity_entropy == 0.03
+    custom = _config_of_the_command(
+        *args,
+        "--grow-grad2d",
+        "0.0006",
+        "--opacity-entropy",
+        "0",
+        "--post-prune-opa",
+        "0.025",
+        "--resolution-schedule",
+        "200:4,450:2",
+        "--cap-max",
+        "1600000",
+    )
+    assert custom.resolution_schedule == ((200, 4), (450, 2))
+    assert custom.strategy.cap_max == 1_600_000
+    assert custom.strategy.final_prune_opa == 0.025 and custom.strategy.prune_opa == 0.005
+    assert custom.strategy.grow_grad2d == 0.0006 and custom.opacity_entropy == 0
+    assert custom.strategy.final_prune_iter == 750
+    default = TrainConfig.fast()
+    assert default.strategy.grow_grad2d == 0.00045 and default.strategy.cap_max == 2_500_000
+    assert default.sh_degree_interval == 200 and default.shN_lr == 0.001
+    assert default.sh0_lr == 0.0025 and default.opacities_lr_final == 0.01
+    assert default.ssim_lambda == 0.65 and default.resolution_schedule == ((400, 4), (600, 2))
+    with pytest.raises(SystemExit):
+        main([str(tmp_path), "--strategy", "fast", "--final-prune-metric", "opacity"])
+    assert "--final-prune-metric requires --fewer-gaussians" in capsys.readouterr().err
+    assert default.strategy.final_prune_iter is None and default.opacity_entropy == 0
+    for invalid in (["--fewer-gaussians"], ["--strategy", "mcmc", "--opacity-entropy", "0.03"]):
+        with pytest.raises(SystemExit):
+            main([str(tmp_path), *invalid])
+        assert "require --strategy fast" in capsys.readouterr().err

@@ -165,11 +165,15 @@ def _phases(
     schedule: list[_Images],
     makers: dict[int, _BatchMaker],
 ) -> Phases:
-    """The steps from which on there are other images, and batches with their shapes."""
+    """Steps where the images or the compiled training program change, and batch shapes."""
     changes = [step for step, _ in (*config.batch_schedule, *config.resolution_schedule)]
     if changes:
         # `compile_ahead` then does not look further than the next of these steps.
         changes.append(config.strategy.refine_stop_iter)
+        # A new degree can start inside an image phase. Only some kernels take it
+        # as a dynamic argument, in which case compile_soon reuses the same job.
+        interval = max(config.sh_degree_interval, 1)
+        changes.extend(i * interval for i in range(1, config.sh_degree + 1))
     phases: dict[int, Batch | list[Batch]] = {}
     for step in sorted({0, *changes}):
         if step < len(schedule):

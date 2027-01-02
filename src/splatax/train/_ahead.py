@@ -45,8 +45,7 @@ from ._step import StepSpec, compiled_step
 
 #: Number of steps to look ahead.
 _NUM_STEPS = 1000
-#: For the first step of each part of a training with images of another size, or another number of
-#: them, batches with their shapes
+#: Batch shapes at changes of image dimensions, batch size, statistics or SH degree.
 Phases = Mapping[int, Batch | Sequence[Batch]]
 #: On the CPU, a step takes about as long as a compilation, and both need all cores.
 _PLATFORMS = ("gpu",)
@@ -116,8 +115,8 @@ def compile_first_steps(
 def compile_phases(state: TrainState, phases: Phases) -> None:
     """Compile the first step of each phase that starts within the next 1,000 steps.
 
-    The keys of ``phases`` are the numbers of these steps, from which on they have other sizes, and
-    the values are batches with the shapes of the images.
+    The keys of ``phases`` are the numbers of these steps, and the values are batches with the
+    shapes of the images.
     """
     config, step = state.config, int(state.step)
     if step % 100 != 0 or not _looks_ahead(config, array_device(state.params.means)):

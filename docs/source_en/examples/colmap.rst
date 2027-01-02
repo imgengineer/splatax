@@ -67,10 +67,66 @@ The settings, which :meth:`splatax.train.TrainConfig.fast` returns, follow
 * A pixel ignores what lies behind once the transmittance falls to 0.1 %, instead of 0.01 %
   (``TrainConfig.min_transmittance``). The steps take 5 % less time, and the quality is the same.
 
-With ``--steps``, all of these points in time scale. More steps improve the result: 2,000 steps
-exceed the quality of the default training. All images need the same size. The arrays have room for
-``--cap-max`` (2,500,000) Gaussians from the start, so that nothing has to be compiled again when the
-scene grows. Smaller scenes train a little faster and with less memory with a lower limit.
+With ``--steps``, all of these points in time scale. In the Mip-NeRF 360 evaluation, 2,000 steps
+exceeded the quality of the default training. All images need the same size.
+On the GPU with bucketing, training usually reserves space for ``--cap-max`` Gaussians (2,500,000 by default)
+to avoid recompiling when the scene grows. Each round of splits can at most double the count.
+If the remaining rounds cannot reach the limit, training reserves only the attainable number
+of rows rounded up to a multiple of 1,024. A lower limit can save memory on smaller scenes.
+
+Using fewer Gaussians
+"""""""""""""""""""""
+
+Add ``--fewer-gaussians`` to ``--strategy fast`` to favor smaller models. The usual fast settings
+stay unchanged. Compare both runs on the same held-out views, as smaller models can lose detail.
+
+.. code-block:: bash
+
+   uv run splatax-train /path/to/360_v2/garden --factor 4 --test-every 8 \
+       --strategy fast --fewer-gaussians --output results/garden_fewer.ply
+
+In Python use ``TrainConfig.fast(fewer_gaussians=True)``. A run of 1,000 steps starts at step 0.
+
+* The threshold for a long-axis split rises from 0.00045 to 0.00055 and the limit on the number
+  of Gaussians falls from 2.5 to 1.9 million. Override them with ``--grow-grad2d`` and ``--cap-max``.
+* Training switches to half resolution at step 300 and full resolution at step 550. The loss is
+  0.2 L1 + 0.8 (1 − SSIM) + 6 L2. Using larger images earlier helps retain detail and increases
+  the number of pixels processed.
+* The spherical harmonics gain a degree every 150 steps. The learning rates for degree zero and
+  the higher degrees are 0.0035 and 0.0015 respectively. The final opacity learning rate is 0.02.
+* After each prune at steps 200, 400 and 600, the next 100 steps penalize the entropy of visible
+  opacities every other step, encouraging values near zero or one. The weight is 0.03.
+  Disable it with ``--opacity-entropy 0``. This separate update after Adam leaves the reported
+  loss and the second moments used for pruning unchanged at that step.
+* At step 750, count the Gaussians with an opacity below 0.03 (``--post-prune-opa``) and
+  remove that many Gaussians with the lowest scores. The score multiplies the importance
+  estimate used for periodic pruning by the squared opacity. This can preserve faint Gaussians
+  that affect the image. With ``--final-prune-metric opacity``, remove those below the threshold
+  directly. The same rule applies without usable scores. If all are below the threshold, the
+  most opaque Gaussian survives. The remaining Gaussians
+  keep their optimizer moments for further training.
+
+These times scale with ``--steps``. In Python, adjust the last prune with the ``FastStrategy``
+fields ``final_prune_iter``, ``final_prune_opa`` and ``final_prune_metric``.
+
+To compare both settings, run ``examples/benchmarks/bench_fast_training.py`` in separate
+processes on an idle GPU with the same images and step count. It prepares the batches,
+warms up once and measures the training loop. A separate warm-up precedes the per-view
+rendering measurements. It then scores 8-bit RGB using PSNR, SSIM and pretrained AlexNet
+LPIPS. All training images must fit in memory. Use ``--repeats 0`` for a single quality
+check without timings.
+
+.. code-block:: bash
+
+   uv run python examples/benchmarks/bench_fast_training.py /path/to/360_v2/garden \
+       --factor 4 --repeats 3 --fewer-gaussians --output-json results/garden_fewer.json
+
+Both commands accept ``--cap-max`` to limit growth and ``--grow-grad2d`` to set the split
+threshold. To compare the final pruning rules, add
+``--post-prune-opa 0.04`` to ``--fewer-gaussians`` and run once with
+``--final-prune-metric importance`` and once with ``--final-prune-metric opacity``.
+The threshold sets how many rows to remove. Importance pruning can keep some Gaussians
+below the threshold.
 
 Other Options
 ^^^^^^^^^^^^^

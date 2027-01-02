@@ -130,6 +130,9 @@ class TrainConfig:
         ssim_window: Width of the window of SSIM in pixels, an odd number.
         l2_lambda: Weight of the mean squared error in the image loss.
         opacity_reg: Weight of the mean opacity in the loss.
+        opacity_entropy: Weight of the entropy of visible opacities with ``FastStrategy``.
+            Applied separately from Adam's moments on alternate steps during the first half
+            of each period after a periodic prune, until splitting ends. Zero disables it.
         scale_reg: Weight of the mean scale in the loss.
         normal_loss_weight: Weight of the loss between the rendered normals and the normals of the
             depth map. ``"2dgs"`` only.
@@ -214,6 +217,7 @@ class TrainConfig:
     ssim_window: int = 11
     l2_lambda: float = 0.0
     opacity_reg: float = 0.0
+    opacity_entropy: float = 0.0
     scale_reg: float = 0.0
     normal_loss_weight: float = 0.0
     normal_loss_depth: DepthMode = "expected"
@@ -273,6 +277,10 @@ class TrainConfig:
                 "strategy must be a DefaultStrategy, a FastStrategy or an MCMCStrategy, got "
                 f"{self.strategy!r}"
             )
+        if not math.isfinite(self.opacity_entropy) or self.opacity_entropy < 0:
+            raise ValueError("opacity_entropy must be finite and nonnegative")
+        if self.opacity_entropy and not isinstance(self.strategy, FastStrategy):
+            raise ValueError("opacity_entropy requires FastStrategy")
         if self.ssim_window < 1 or self.ssim_window % 2 == 0:
             raise ValueError(f"ssim_window must be odd and positive, got {self.ssim_window}")
         if not 1 <= self.shN_update_every <= 32:
@@ -288,7 +296,9 @@ class TrainConfig:
             raise ValueError(f"antialiased=True requires method='3dgs', got {self.method!r}")
 
     @classmethod
-    def fast(cls, max_steps: int = 1000, **settings: Any) -> TrainConfig:
+    def fast(
+        cls, max_steps: int = 1000, *, fewer_gaussians: bool = False, **settings: Any
+    ) -> TrainConfig:
         """Settings of a short training with the quality of the default one of 30,000 steps.
 
         They follow `InstantGS <https://arxiv.org/abs/2612.29510>`_. A step trains with four images,
@@ -298,7 +308,11 @@ class TrainConfig:
 
         Args:
             max_steps: Number of steps, with which all other points in time scale.
-            settings: Other fields of this class.
+            fewer_gaussians: Limit growth to 1.9 million and raise the split threshold.
+                Increase the image resolution and SH degree earlier, emphasize SSIM, and
+                adjust the learning rates of colors and opacities. Reduce opacity entropy
+                after periodic pruning, then prune by importance at 75% of training.
+            settings: Other fields of this class. A supplied strategy replaces the preset strategy.
         """
 
         def at(fraction: float) -> int:
@@ -328,6 +342,24 @@ class TrainConfig:
             "l2_lambda": 6.0,
             "min_transmittance": 1e-3,
         }
+        if fewer_gaussians:
+            defaults.update(
+                strategy=dataclasses.replace(
+                    strategy,
+                    cap_max=1_900_000,
+                    grow_grad2d=0.00055,
+                    final_prune_iter=at(0.75) if at(0.75) < max_steps else None,
+                    final_prune_opa=0.03,
+                    final_prune_metric="importance",
+                ),
+                opacity_entropy=0.03,
+                resolution_schedule=((at(0.3), 4), (at(0.55), 2)),
+                sh_degree_interval=at(0.15),
+                sh0_lr=3.5e-3,
+                shN_lr=1.5e-3,
+                opacities_lr_final=0.02,
+                ssim_lambda=0.8,
+            )
         return cls(max_steps=max_steps, **defaults | settings)
 
 

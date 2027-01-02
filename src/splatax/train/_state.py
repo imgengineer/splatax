@@ -183,7 +183,16 @@ def first_capacity(config: TrainConfig, n: int, step: int, device: jax.Device) -
                     n += num_new_gaussians(n, strategy.cap_max)
             return max(-(-n // 1024) * 1024, config.bucket_min_size)
         if isinstance(strategy, FastStrategy):
-            return max(-(-max(n, strategy.cap_max) // 1024) * 1024, config.bucket_min_size)
+            # A split creates at most one extra row per Gaussian. Small scenes and
+            # short runs may never be able to reach the configured limit.
+            first = max(step, strategy.refine_start_iter + 1)
+            every = strategy.refine_every
+            for s in range(-(-first // every) * every, stop, every):
+                if n >= strategy.cap_max:
+                    break
+                if not strategy.prune_fraction or s % strategy.prune_every:
+                    n = min(2 * n, strategy.cap_max)
+            return max(-(-n // 1024) * 1024, config.bucket_min_size)
         if max(step, strategy.refine_start_iter) < stop:
             n = max(n, min(4 * n, 1 << 20, most_gaussians(strategy)))
     return training_capacity(config, n)

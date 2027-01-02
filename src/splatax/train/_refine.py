@@ -29,12 +29,10 @@ from ..densify._ops_common import (
 )
 from ..densify._ops_default import (
     RefinementLimits,
-    decide_fast_refinement,
     decide_refinement,
-    lay_out_refinement,
-    plan_fast_refinement,
     plan_refinement,
 )
+from ..densify._ops_fast import decide_fast_refinement, plan_fast_refinement
 from ..densify._ops_mcmc import (
     InPlaceChange,
     _inject_noise_means_bucket_jit,
@@ -43,6 +41,7 @@ from ..densify._ops_mcmc import (
     plan_mcmc_refinement,
     plan_mcmc_refinement_on_device,
 )
+from ..densify._ops_split import lay_out_refinement
 from ..densify._padding import _INVISIBLE, resized
 from ._config import TrainConfig
 from ._state import FIELDS, array_device, empty_stats, from_dict, training_capacity
@@ -128,7 +127,8 @@ def _plan(
     scene_scale: float,
 ) -> _Plan:
     if isinstance(strategy, FastStrategy):
-        moments, limits = arrays.exp_avg_sqs["opacities"], fast_limits(strategy, step, n)
+        limits = fast_limits(strategy, step, n)
+        moments = arrays.exp_avg_sqs["opacities"]
         code, counts = decide_fast_refinement(
             arrays.params, moments, stats.grad2d, stats.count, n, limits
         )
@@ -230,7 +230,8 @@ def _refine_with_numpy(
 ) -> int:
     params = from_dict(arrays.params)
     if isinstance(strategy, FastStrategy):
-        moments, limits = arrays.exp_avg_sqs["opacities"], fast_limits(strategy, step, n)
+        limits = fast_limits(strategy, step, n)
+        moments = arrays.exp_avg_sqs["opacities"]
         change = plan_fast_refinement(params, moments, stats.grad2d, stats.count, limits)
     else:
         statistics, thresholds = _statistics_and_limits(strategy, step, arrays, stats, scene_scale)
@@ -349,6 +350,12 @@ def compile_refinement(
             _gather(arrays, change)
         _add_noise(arrays, strategy, n, keys.next(), 0.0)
     else:
+        if isinstance(strategy, FastStrategy) and strategy.final_prune_iter is not None:
+            # The last prune uses a separate program after gradient statistics end.
+            limits = fast_limits(strategy, strategy.final_prune_iter, n)
+            decide_fast_refinement(
+                params, arrays.exp_avg_sqs["opacities"], stats.grad2d, stats.count, n, limits
+            )
         plan = _plan(strategy, step, arrays, stats, n, keys.next(), scene_scale)
         _gather(arrays, in_morton_order(plan.with_capacity(capacity), n))
         if isinstance(strategy, DefaultStrategy):

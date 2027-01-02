@@ -58,7 +58,58 @@
 * 尺度、旋转与高阶球谐的学习率更高，不透明度的学习率在训练中下降。
 * 像素的透射率降到 0.1% 时，后面的高斯就不再参与，默认训练是 0.01%（``TrainConfig.min_transmittance``）。每步用时减少 5%，质量不变。
 
-使用 ``--steps`` 时，所有这些时间点按比例缩放。步数越多结果越好：2,000 步就超过默认训练的质量。所有图像的尺寸必须相同。数组从一开始就容得下 ``--cap-max``\ （2,500,000）个高斯，因此场景变大时不需要重新编译。对较小的场景，调低这个上限会稍快，也更省显存。
+使用 ``--steps`` 时，所有这些时间点按比例缩放。在 Mip-NeRF 360 评测中，2,000 步的画质
+超过了默认训练。所有图像的尺寸必须相同。
+在 GPU 上启用分桶时，通常按 ``--cap-max``\ （默认 2,500,000）预留空间，避免场景变大时重新编译。
+每轮分裂至多使数量翻倍。若剩余轮次不足以达到上限，就只为可能达到的数量预留空间，
+并按 1,024 行向上取整。对较小的场景，调低上限可以进一步节省显存。
+
+减少快速训练的高斯数
+""""""""""""""""""""
+
+使用 ``--strategy fast --fewer-gaussians`` 可以减小模型。如果细节容易丢失，建议在相同的验证视角下
+对比画质。原来的 ``--strategy fast`` 设置保持不变。
+
+.. code-block:: bash
+
+   uv run splatax-train /path/to/360_v2/garden --factor 4 --test-every 8 \
+       --strategy fast --fewer-gaussians --output results/garden_fewer.ply
+
+在 Python 中使用 ``TrainConfig.fast(fewer_gaussians=True)``。以 1,000 步训练为例，步号从 0 开始。
+
+* 长轴分裂的梯度阈值从 0.00045 升至 0.00055，高斯数上限从 250 万降到 190 万。
+  ``--grow-grad2d`` 和 ``--cap-max`` 可以覆盖这两项。
+* 第 300 步开始用一半分辨率，第 550 步恢复原分辨率。损失为
+  0.2 L1 + 0.8 (1 − SSIM) + 6 L2。更早使用大图能保留细节，也增加了每步处理的像素数。
+* 球谐系数每 150 步升一阶。零阶和高阶系数的学习率分别为 0.0035 和 0.0015，
+  不透明度的最终学习率为 0.02。
+* 在步号 200、400 和 600 的周期剪枝后，接下来的 100 步中每隔一步惩罚可见高斯的不透明度熵，
+  使不透明度趋向 0 或 1。权重为 0.03，用 ``--opacity-entropy 0`` 关闭。这项更新在 Adam 之后
+  单独应用，不计入当步报告的损失和用于剪枝的二阶动量。
+* 在步号 750，先数出有多少个高斯的不透明度低于 0.03（``--post-prune-opa``），
+  然后删除同样数量的低分高斯。分数为周期剪枝的影响估计乘以不透明度的平方，
+  所以对画面影响大的低不透明度高斯也有机会保留。使用 ``--final-prune-metric opacity``
+  则直接删去低于门槛的高斯。无法估计影响时按不透明度筛选。
+  若所有高斯都低于门槛，保留不透明度最高的一个。
+  剩下的高斯沿用原来的动量继续训练。
+
+改变 ``--steps`` 会按比例调整上述时间点。可以用 ``FastStrategy`` 的 ``final_prune_iter``、
+``final_prune_opa`` 和 ``final_prune_metric`` 调整末次剪枝。
+
+运行 ``examples/benchmarks/bench_fast_training.py`` 比较这两组设置时，每组单独启动一个进程，
+在空闲 GPU 上使用相同的数据和步数。脚本准备好所有批次，预热一轮后测量整个训练循环，
+并在单独预热后测量每个验证视角的渲染时间。最后用 8 位 RGB 计算 PSNR、SSIM 和预训练
+AlexNet LPIPS。图像需能全部放入内存。``--repeats 0`` 只训练一次并评测画质，不计时。
+
+.. code-block:: bash
+
+   uv run python examples/benchmarks/bench_fast_training.py /path/to/360_v2/garden \
+       --factor 4 --repeats 3 --fewer-gaussians --output-json results/garden_fewer.json
+
+两条命令都可以用 ``--cap-max`` 限制数量，用 ``--grow-grad2d`` 设置分裂阈值。要单独比较末次剪枝，
+可在 ``--fewer-gaussians`` 后加 ``--post-prune-opa 0.04``，再分别使用
+``--final-prune-metric importance`` 和 ``--final-prune-metric opacity``。
+门槛决定删除数量，影响度筛选会保留部分不透明度低于门槛的高斯。
 
 其他选项
 ^^^^^^^^

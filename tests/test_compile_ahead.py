@@ -459,7 +459,7 @@ def test_the_last_sort_finds_the_program_of_the_ones_before(compiled_here):
 
 
 @pytest.mark.parametrize("backend", _BACKENDS)
-@pytest.mark.parametrize("name", ["default", "fast"])
+@pytest.mark.parametrize("name", ["default", "fast", "fewer"])
 def test_a_training_compiles_its_steps_and_the_evaluation_in_other_threads(
     name, backend, compiled_here, monkeypatch, tmp_path
 ):
@@ -475,12 +475,19 @@ def test_a_training_compiles_its_steps_and_the_evaluation_in_other_threads(
         frames.append(Frame(path, camera, i))
     points = np.random.default_rng(0).normal(size=(157, 3)) * 0.4 + [0.0, 0.0, 3.0]
     config = TrainConfig(max_steps=102, sh_degree=1, num_workers=0)
-    if name == "fast":
+    if name in ("fast", "fewer"):
         # All changes of the images, of the number of Gaussians and of the statistics
         strategy = FastStrategy(refine_start_iter=0, refine_every=2, prune_every=4, cap_max=4000)
         config = TrainConfig.fast(
             20,
-            strategy=dataclasses.replace(strategy, refine_stop_iter=14, grow_grad2d=1e-9),
+            fewer_gaussians=name == "fewer",
+            strategy=dataclasses.replace(
+                strategy,
+                refine_stop_iter=14,
+                grow_grad2d=1e-9,
+                final_prune_iter=15 if name == "fewer" else None,
+                final_prune_metric="importance" if name == "fewer" else "opacity",
+            ),
             sh_degree=1,
             num_workers=0,
         )
@@ -505,13 +512,16 @@ def test_a_training_compiles_its_steps_and_the_evaluation_in_other_threads(
         )
     assert np.isfinite(scores[config.max_steps]["psnr"])
     programs = {"_compiled_step", "_split", "render", "_final_images", "image_metrics"}
-    if name == "fast":
+    if name in ("fast", "fewer"):
         assert state.num_gaussians > 157
         # The training is too short to compile for the evaluation.
         programs = {"_split", "_gpu_fast_refine_code"}
         if jax.default_backend() == "gpu":  # Otherwise, the arrays grow.
-            assert state.params.means.shape[0] == 4096
+            # Three rounds can split, so 157 points can produce at most 1,256 rows.
+            assert state.params.means.shape[0] == 2048
             programs |= {"_compiled_step", "_rows_of", "_updated_in_place"}
+            if name == "fewer":
+                programs.add("_final_prune_code")
     assert not programs & {name.removeprefix("jit(").removesuffix(")") for name in compiled_here}
 
 
@@ -672,6 +682,23 @@ def test_first_capacity_has_room_for_the_gaussians_of_the_strategy():
     assert first_capacity(fast, 1000, 0, gpu) == 100_352
     assert _next_capacity(fast, 1100, 100_352, 0) == 100_352
     assert _next_capacity(TrainConfig(), 1100, 100_352, 0) == 2048
+
+
+def test_fast_first_capacity_reserves_only_possible_splits():
+    gpu = SimpleNamespace(platform="gpu")
+    # Steps 2, 3, 4, 6 and 7 can split. Step 5 and the last prune cannot.
+    config = TrainConfig.fast(12, fewer_gaussians=True)
+    assert first_capacity(config, 16, 0, gpu) == 1024
+    assert first_capacity(config, 100, 0, gpu) == 4096
+    # At resume, step 6 itself and step 7 still lie ahead.
+    assert first_capacity(config, 300, 6, gpu) == 2048
+    assert first_capacity(config, 300, 8, gpu) == 1024
+    strategy = dataclasses.replace(config.strategy, prune_fraction=0, prune_every=0)
+    unpruned = dataclasses.replace(config, strategy=strategy)
+    assert first_capacity(unpruned, 100, 0, gpu) == 7168
+    # Existing points cannot be discarded to meet a lower cap.
+    limited = dataclasses.replace(config, strategy=dataclasses.replace(strategy, cap_max=500))
+    assert first_capacity(limited, 1234, 0, gpu) == 2048
 
 
 def test_capacity_stays_while_it_suffices():
