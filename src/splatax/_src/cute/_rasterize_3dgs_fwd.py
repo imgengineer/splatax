@@ -17,13 +17,19 @@ from ..constants import (
     MAX_ALPHA,
     SH_C0,
 )
+from . import half2
 from ._common import (
+    _NEG_HALF_LOG2E,
     _NEG_LOG2E,
+    _bfind_u32,
     _cp_async_16,
+    _ex2_approx_ftz,
     _i32_as_f32,
     _ld_global_v2_f32,
     _ld_global_v2_i32,
     _ld_shared_v4_f32,
+    _rsqrt_approx,
+    _sqrt_approx,
     _st_global_v4_f32,
     _syncthreads_or,
 )
@@ -336,7 +342,7 @@ def _pack_aos_3dgs_sh3_kernel(
             )
 
 
-# Margins that keep `_cull_limit` and `_rect_min_sigma_le_pair_x`/`_y` conservative in float32.
+# Margins that keep `_cull_limit` and `_blocks_of_tile_3dgs` conservative in float32.
 _CULL_Q_MAX = 1.0e4
 
 
@@ -388,99 +394,60 @@ def _cull_limit(c0, c1, c2, op):
 
 
 @cute.jit
-def _rect_min_sigma_le_pair_x(
-    mx,
-    my,
-    c0,
-    c1,
-    c2,
-    limit,
-    cx,
-    cy,
-    shift: cutlass.Constexpr,
-    hx: cutlass.Constexpr,
-    hy: cutlass.Constexpr,
-):
-    """Whether the Gaussian can be blended at a pixel centre within two boxes of half size
-    ``(hx, hy)``, centred at ``(cx - shift, cy)`` and ``(cx + shift, cy)`` and sharing y/rcp.
-
-    Compares the minimum of ``sigma`` over each box with `_cull_limit`. The minimum lies at the
-    point whose x minimizes ``sigma`` along the row through the clamped centre and whose y
-    minimizes it along the column through the clamped centre: moving both coordinates away from
-    the clamped centre would need ``c1**2 >= c0 * c2`` (same test as the Pallas backend's
-    ``_mlir_ellipse_min_sigma_le``). A limit of ``+inf`` always passes.
-    """
-    y_lo = cy - cute.Float32(hy + _CULL_EXTENT_ABS)
-    y_hi = cy + cute.Float32(hy + _CULL_EXTENT_ABS)
-    ye = cute.arch.fmin(cute.arch.fmax(my, y_lo), y_hi)
-    px_h_raw = c1 * cute.arch.rcp_approx(c0) * (my - ye) + mx
-    c1_rcp_c2 = c1 * cute.arch.rcp_approx(c2)
-    is_inf = limit == cute.Float32(math.inf)
-
-    x_lo_l = (cx - cute.Float32(shift)) - cute.Float32(hx + _CULL_EXTENT_ABS)
-    x_hi_l = (cx - cute.Float32(shift)) + cute.Float32(hx + _CULL_EXTENT_ABS)
-    xe_l = cute.arch.fmin(cute.arch.fmax(mx, x_lo_l), x_hi_l)
-    py_v_l = cute.arch.fmin(cute.arch.fmax(c1_rcp_c2 * (mx - xe_l) + my, y_lo), y_hi)
-    px_h_l = cute.arch.fmin(cute.arch.fmax(px_h_raw, x_lo_l), x_hi_l)
-    dx_l = mx - px_h_l
-    dy_l = my - py_v_l
-    s_l = c1 * (dx_l * dy_l) + cute.Float32(0.5) * (c0 * (dx_l * dx_l) + c2 * (dy_l * dy_l))
-
-    x_lo_r = (cx + cute.Float32(shift)) - cute.Float32(hx + _CULL_EXTENT_ABS)
-    x_hi_r = (cx + cute.Float32(shift)) + cute.Float32(hx + _CULL_EXTENT_ABS)
-    xe_r = cute.arch.fmin(cute.arch.fmax(mx, x_lo_r), x_hi_r)
-    py_v_r = cute.arch.fmin(cute.arch.fmax(c1_rcp_c2 * (mx - xe_r) + my, y_lo), y_hi)
-    px_h_r = cute.arch.fmin(cute.arch.fmax(px_h_raw, x_lo_r), x_hi_r)
-    dx_r = mx - px_h_r
-    dy_r = my - py_v_r
-    s_r = c1 * (dx_r * dy_r) + cute.Float32(0.5) * (c0 * (dx_r * dx_r) + c2 * (dy_r * dy_r))
-
-    return (is_inf or s_l <= limit), (is_inf or s_r <= limit)
+def _scaled_exponent(dx, dy, s0, s1, s2):
+    """Explicitly rounded ``dx*(s0*dx + s1*dy) + (s2*dy)*dy`` so AoS and SoA match bit-for-bit."""
+    return half2.ffma(
+        dx,
+        half2.ffma(s0, dx, half2.fmul(s1, dy)),
+        half2.fmul(half2.fmul(s2, dy), dy),
+    )
 
 
 @cute.jit
-def _rect_min_sigma_le_pair_y(
-    mx,
-    my,
-    c0,
-    c1,
-    c2,
-    limit,
-    cx,
-    cy,
-    shift: cutlass.Constexpr,
-    hx: cutlass.Constexpr,
-    hy: cutlass.Constexpr,
-):
-    """`_rect_min_sigma_le_pair_x` for boxes at ``(cx, cy - shift)`` and ``(cx, cy + shift)``
-    sharing x/rcp.
+def _blocks_of_tile_3dgs(mx_rel, my_rel, c0, c1, c2, limit) -> cutlass.Int32:
+    """16-bit mask of 4x4 pixel blocks inside a 16x16 tile reached by a 3DGS ellipse.
+
+    ``mx_rel`` and ``my_rel`` are the Gaussian mean relative to the tile corner ``(tx*16, ty*16)``.
+    Bit ``4 * row + col`` corresponds to 4x4 block ``(col, row)`` (which matches CuTe's
+    ``2 * warp + (lane >> 4)`` pixel layout). Returns ``0xFFFF`` when ``limit == +inf``
+    (non-positive-definite or ill-conditioned conic) and ``0`` when ``limit <= 0``.
     """
-    x_lo = cx - cute.Float32(hx + _CULL_EXTENT_ABS)
-    x_hi = cx + cute.Float32(hx + _CULL_EXTENT_ABS)
-    xe = cute.arch.fmin(cute.arch.fmax(mx, x_lo), x_hi)
-    py_v_raw = c1 * cute.arch.rcp_approx(c2) * (mx - xe) + my
-    c1_rcp_c0 = c1 * cute.arch.rcp_approx(c0)
-    is_inf = limit == cute.Float32(math.inf)
+    inv_c0 = cute.arch.rcp_approx(c0)
+    s = c1 * inv_c0
+    k = c2 * inv_c0 - s * s
+    size = (cute.Float32(2.0) * limit) * inv_c0
+    ratio = size * cute.arch.rcp_approx(k)
+    farthest = (s * ratio) * _rsqrt_approx(s * s * ratio + size)
 
-    y_lo_t = (cy - cute.Float32(shift)) - cute.Float32(hy + _CULL_EXTENT_ABS)
-    y_hi_t = (cy - cute.Float32(shift)) + cute.Float32(hy + _CULL_EXTENT_ABS)
-    ye_t = cute.arch.fmin(cute.arch.fmax(my, y_lo_t), y_hi_t)
-    px_h_t = cute.arch.fmin(cute.arch.fmax(c1_rcp_c0 * (my - ye_t) + mx, x_lo), x_hi)
-    py_v_t = cute.arch.fmin(cute.arch.fmax(py_v_raw, y_lo_t), y_hi_t)
-    dx_t = mx - px_h_t
-    dy_t = my - py_v_t
-    s_t = c1 * (dx_t * dy_t) + cute.Float32(0.5) * (c0 * (dx_t * dx_t) + c2 * (dy_t * dy_t))
+    blocks = cutlass.Uint32(0)
+    quarter = cute.Float32(0.25)
+    c_first_off = cute.Float32(-(3.5 + _CULL_EXTENT_ABS) / 4.0)
+    c_last_off = cute.Float32(-(0.5 - _CULL_EXTENT_ABS) / 4.0)
+    for row in cutlass.range_constexpr(4):
+        low = my_rel - cute.Float32(4 * row + 3.5 + _CULL_EXTENT_ABS)
+        high = my_rel - cute.Float32(4 * row + 0.5 - _CULL_EXTENT_ABS)
 
-    y_lo_b = (cy + cute.Float32(shift)) - cute.Float32(hy + _CULL_EXTENT_ABS)
-    y_hi_b = (cy + cute.Float32(shift)) + cute.Float32(hy + _CULL_EXTENT_ABS)
-    ye_b = cute.arch.fmin(cute.arch.fmax(my, y_lo_b), y_hi_b)
-    px_h_b = cute.arch.fmin(cute.arch.fmax(c1_rcp_c0 * (my - ye_b) + mx, x_lo), x_hi)
-    py_v_b = cute.arch.fmin(cute.arch.fmax(py_v_raw, y_lo_b), y_hi_b)
-    dx_b = mx - px_h_b
-    dy_b = my - py_v_b
-    s_b = c1 * (dx_b * dy_b) + cute.Float32(0.5) * (c0 * (dx_b * dx_b) + c2 * (dy_b * dy_b))
+        dy_l = cute.arch.fmin(cute.arch.fmax(-farthest, low), high)
+        w_l = _sqrt_approx(size - k * dy_l * dy_l)
+        left = mx_rel + s * dy_l - w_l
 
-    return (is_inf or s_t <= limit), (is_inf or s_b <= limit)
+        dy_r = cute.arch.fmin(cute.arch.fmax(farthest, low), high)
+        w_r = _sqrt_approx(size - k * dy_r * dy_r)
+        right = mx_rel + s * dy_r + w_r
+
+        first_f = cute.arch.fmin(left * quarter + c_first_off, cute.Float32(8.0))
+        last_f = cute.arch.fmax(right * quarter + c_last_off, cute.Float32(-8.0))
+        first = cute.max(cutlass.Int32(cute.ceil(first_f)), cutlass.Int32(0))
+        last = cute.min(cutlass.Int32(cute.floor(last_f)), cutlass.Int32(3))
+        cols = (cutlass.Uint32(15) << cutlass.Uint32(first)) & (
+            cutlass.Uint32(15) >> cutlass.Uint32(cutlass.Int32(3) - last)
+        )
+        blocks = blocks | (cols << cutlass.Uint32(4 * row))
+
+    res = cutlass.Int32(blocks)
+    res = cutlass.select_(limit <= cute.Float32(0.0), cutlass.Int32(0), res)
+    res = cutlass.select_(limit == cute.Float32(math.inf), cutlass.Int32(0xFFFF), res)
+    return res
 
 
 @cute.kernel
@@ -603,21 +570,18 @@ def _forward_3dgs_kernel(
         s_aos = smem.allocate_tensor(
             cutlass.Float32, cute.make_layout(2 * fwd_batch * aos_stride), byte_alignment=16
         )
-        # Keep block/warp-uniform metadata in SMEM rather than per-thread live registers
+        # Keep block-uniform metadata in SMEM rather than per-thread live registers
         # across the inner blending loop so ptxas stays <= 40 regs with zero spills.
-        s_meta_i = smem.allocate_tensor(cutlass.Int32, cute.make_layout(4), byte_alignment=16)
-        s_meta_f = smem.allocate_tensor(cutlass.Float32, cute.make_layout(16), byte_alignment=16)
+        s_meta_i = smem.allocate_tensor(cutlass.Int32, cute.make_layout(6), byte_alignment=16)
         if tid == 0:
             s_meta_i[0] = cutlass.Int32(0)  # s_ck slot
             s_meta_i[1] = tile_global
             s_meta_i[2] = start
             s_meta_i[3] = end - start
+            s_meta_i[4] = tx * 16
+            s_meta_i[5] = ty * 16
             if cutlass.const_expr(split_ckpts > 0):
                 tile_lseg[tile_global] = cutlass.Int32(0)
-        if cutlass.const_expr(tile_size == 16):
-            if lane == 0:
-                s_meta_f[warp_i] = cute.Float32(tx * 16 + (warp_i & 1) * 8) + cute.Float32(4.0)
-                s_meta_f[8 + warp_i] = cute.Float32(ty * 16 + (warp_i >> 1) * 4) + cute.Float32(2.0)
         cute.arch.sync_threads()
 
         end_rel = s_meta_i[3]
@@ -626,17 +590,21 @@ def _forward_3dgs_kernel(
             rel_base = cutlass.Int32(0)
             batch_len = cute.min(cutlass.Int32(fwd_batch), end_rel)
             if cutlass.const_expr(tile_size == 16):
-                # 64 threads load 1 flatten_id each (no 3x redundant loads) and issue all
-                # 16B cp.async copies for that Gaussian.
-                if tid < batch_len:
-                    g0 = flatten_ids[s_meta_i[2] + tid]
-                    s_gid[tid] = g0
-                    if g0 >= 0:
-                        for v_i in cutlass.range_constexpr(n_vecs):
-                            _cp_async_16(
-                                s_aos.iterator + tid * aos_stride + v_i * 4,
-                                packed_attrs.iterator + g0 * aos_stride + v_i * 4,
-                            )
+                # 64 threads load 1 flatten_id each (reversed within each 32-Gaussian half so
+                # bit 31 is Gaussian 0 and bfind.u32 pops front-to-back) and issue cp.async.
+                if tid < fwd_batch:
+                    slot0 = tid ^ 31
+                    if tid < batch_len:
+                        g0 = flatten_ids[s_meta_i[2] + tid]
+                        s_gid[slot0] = g0
+                        if g0 >= 0:
+                            for v_i in cutlass.range_constexpr(n_vecs):
+                                _cp_async_16(
+                                    s_aos.iterator + slot0 * aos_stride + v_i * 4,
+                                    packed_attrs.iterator + g0 * aos_stride + v_i * 4,
+                                )
+                    else:
+                        s_gid[slot0] = cutlass.Int32(0)
             else:
                 if warp_i < n_vecs and lane < batch_len:
                     g0 = flatten_ids[s_meta_i[2] + lane]
@@ -659,6 +627,28 @@ def _forward_3dgs_kernel(
                                     )
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(0)
+            if cutlass.const_expr(tile_size == 16):
+                if tid < batch_len:
+                    slot0 = tid ^ 31
+                    if s_gid[slot0] >= 0:
+                        st = slot0 * aos_stride
+                        mx_j, my_j, c0_j, c1_j = _ld_shared_v4_f32(s_aos.iterator + st)
+                        c2_j = s_aos[st + 4]
+                        if cutlass.const_expr(aos_stride == 12):
+                            lim_j = s_aos[st + _AOS_CULL_SLOT]
+                        else:
+                            lim_j = _cull_limit(c0_j, c1_j, c2_j, s_aos[st + 5])
+                        s_gid[slot0] = _blocks_of_tile_3dgs(
+                            mx_j - cute.Float32(s_meta_i[4]),
+                            my_j - cute.Float32(s_meta_i[5]),
+                            c0_j,
+                            c1_j,
+                            c2_j,
+                            lim_j,
+                        )
+                        s_aos[st + 2] = c0_j * cute.Float32(_NEG_HALF_LOG2E)
+                        s_aos[st + 3] = c1_j * cute.Float32(_NEG_LOG2E)
+                        s_aos[st + 4] = c2_j * cute.Float32(_NEG_HALF_LOG2E)
             cute.arch.sync_threads()
 
             block_active = True
@@ -674,15 +664,19 @@ def _forward_3dgs_kernel(
                 if has_next:
                     nxt_off = nxt * fwd_batch
                     if cutlass.const_expr(tile_size == 16):
-                        if tid < next_len:
-                            g_n = flatten_ids[s_meta_i[2] + next_rel + tid]
-                            s_gid[nxt_off + tid] = g_n
-                            if g_n >= 0:
-                                for v_i in cutlass.range_constexpr(n_vecs):
-                                    _cp_async_16(
-                                        s_aos.iterator + (nxt_off + tid) * aos_stride + v_i * 4,
-                                        packed_attrs.iterator + g_n * aos_stride + v_i * 4,
-                                    )
+                        if tid < fwd_batch:
+                            slot_n = nxt_off + (tid ^ 31)
+                            if tid < next_len:
+                                g_n = flatten_ids[s_meta_i[2] + next_rel + tid]
+                                s_gid[slot_n] = g_n
+                                if g_n >= 0:
+                                    for v_i in cutlass.range_constexpr(n_vecs):
+                                        _cp_async_16(
+                                            s_aos.iterator + slot_n * aos_stride + v_i * 4,
+                                            packed_attrs.iterator + g_n * aos_stride + v_i * 4,
+                                        )
+                            else:
+                                s_gid[slot_n] = cutlass.Int32(0)
                     else:
                         if warp_i < n_vecs and lane < next_len:
                             g_n = flatten_ids[s_meta_i[2] + next_rel + lane]
@@ -707,42 +701,17 @@ def _forward_3dgs_kernel(
 
                 cur_off = cur * fwd_batch
                 if cutlass.const_expr(tile_size == 16):
-                    # Process 64 staged Gaussians in two halves of 32. Lane j tests Gaussian
-                    # j of the half against the warp's two 4x4 pixel blocks, and each
-                    # half-warp then walks only the Gaussians that can reach its block.
+                    # Process 64 staged Gaussians in two halves of 32 using the CTA-wide 4x4
+                    # block mask stored in s_gid (negative entries mark list sentinels).
+                    w_shift = cutlass.Uint32(warp_i << 1)
                     for h_i in cutlass.range_constexpr(2):
                         if cute.arch.vote_any_sync(not done):
                             h_off = h_i * 32
-                            slot_j = h_off + lane
-                            hit_l = False
-                            hit_r = False
-                            neg = False
-                            if slot_j < batch_len:
-                                if s_gid[cur_off + slot_j] < 0:
-                                    neg = True
-                                else:
-                                    st = (cur_off + slot_j) * aos_stride
-                                    mx_j, my_j, c0_j, c1_j = _ld_shared_v4_f32(s_aos.iterator + st)
-                                    c2_j = s_aos[st + 4]
-                                    if cutlass.const_expr(aos_stride == 12):
-                                        lim_j = s_aos[st + _AOS_CULL_SLOT]
-                                    else:
-                                        lim_j = _cull_limit(c0_j, c1_j, c2_j, s_aos[st + 5])
-                                    w_cx_j = s_meta_f[tid >> 5]
-                                    w_cy_j = s_meta_f[8 + (tid >> 5)]
-                                    hit_l, hit_r = _rect_min_sigma_le_pair_x(
-                                        mx_j,
-                                        my_j,
-                                        c0_j,
-                                        c1_j,
-                                        c2_j,
-                                        lim_j,
-                                        w_cx_j,
-                                        w_cy_j,
-                                        2.0,
-                                        1.5,
-                                        1.5,
-                                    )
+                            blk = s_gid[cur_off + h_off + lane]
+                            neg = blk < cutlass.Int32(0)
+                            bw = cutlass.Uint32(blk) >> w_shift
+                            hit_l = (not neg) and ((bw & cutlass.Uint32(1)) != cutlass.Uint32(0))
+                            hit_r = (not neg) and ((bw & cutlass.Uint32(2)) != cutlass.Uint32(0))
                             neg_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(neg))
                             live_l = cutlass.Uint32(cute.arch.vote_ballot_sync(hit_l))
                             live_r = cutlass.Uint32(cute.arch.vote_ballot_sync(hit_r))
@@ -750,50 +719,63 @@ def _forward_3dgs_kernel(
                             if neg_mask != cutlass.Uint32(0):
                                 # A negative id ends every pixel's list: blend only the
                                 # Gaussians staged before the first one, then stop.
-                                n_before = cutlass.Int32(cute.arch.clz(cute.arch.brev(neg_mask)))
+                                first_neg = _bfind_u32(neg_mask)
                                 live = live & (
-                                    (cutlass.Uint32(1) << cutlass.Uint32(n_before))
-                                    - cutlass.Uint32(1)
+                                    cutlass.Uint32(0xFFFFFFFE) << cutlass.Uint32(first_neg)
                                 )
                             while live != cutlass.Uint32(0) and not done:
-                                k_bit = cutlass.Int32(cute.arch.clz(cute.arch.brev(live)))
-                                live = live & (live - cutlass.Uint32(1))
-                                k = h_off + k_bit
-                                sb = (cur_off + k) * aos_stride
-                                mx, my, c0, c1 = _ld_shared_v4_f32(s_aos.iterator + sb)
-                                c2, op, col0, col1 = _ld_shared_v4_f32(s_aos.iterator + sb + 4)
+                                k_bit = _bfind_u32(live)
+                                live = live ^ (cutlass.Uint32(1) << cutlass.Uint32(k_bit))
+                                sb = (cur_off + h_off + k_bit) * aos_stride
+                                mx, my, s0, s1 = _ld_shared_v4_f32(s_aos.iterator + sb)
+                                s2, op, col0, col1 = _ld_shared_v4_f32(s_aos.iterator + sb + 4)
                                 dx = mx - px_f
                                 dy = my - py_f
-                                sigma = (
-                                    cute.Float32(0.5) * (c0 * dx * dx + c2 * dy * dy) + c1 * dx * dy
-                                )
+                                exponent = _scaled_exponent(dx, dy, s0, s1, s2)
                                 alpha = cute.arch.fmin(
                                     cute.Float32(MAX_ALPHA),
-                                    op * cute.exp2(cute.Float32(_NEG_LOG2E) * sigma),
+                                    op * _ex2_approx_ftz(exponent),
                                 )
-                                hit = sigma >= cute.Float32(0.0) and alpha >= cute.Float32(
+                                hit = exponent <= cute.Float32(0.0) and alpha >= cute.Float32(
                                     ALPHA_THRESHOLD
                                 )
-                                next_T = T * (cute.Float32(1.0) - alpha)
+                                fac = half2.fmul(alpha, T)
+                                next_T = half2.fsub(T, fac)
                                 keep = next_T > cute.Float32(min_transmittance)
-                                if hit and keep:
-                                    fac = alpha * T
-                                    if cutlass.const_expr(use_scalar_acc):
-                                        acc0 = acc0 + fac * col0
+                                is_blended = hit and keep
+                                if cutlass.const_expr(use_scalar_acc):
+                                    acc0 = cutlass.select_(
+                                        is_blended, half2.ffma(fac, col0, acc0), acc0
+                                    )
+                                    if cutlass.const_expr(cdim >= 2):
+                                        acc1 = cutlass.select_(
+                                            is_blended, half2.ffma(fac, col1, acc1), acc1
+                                        )
+                                    if cutlass.const_expr(cdim >= 3):
+                                        acc2 = cutlass.select_(
+                                            is_blended, half2.ffma(fac, s_aos[sb + 8], acc2), acc2
+                                        )
+                                    if cutlass.const_expr(cdim >= 4):
+                                        acc3 = cutlass.select_(
+                                            is_blended, half2.ffma(fac, s_aos[sb + 9], acc3), acc3
+                                        )
+                                    T = cutlass.select_(is_blended, next_T, T)
+                                    if cutlass.const_expr(save_bwd_state):
+                                        last_local = cutlass.select_(
+                                            is_blended,
+                                            rel_base + (h_off + (k_bit ^ 31)),
+                                            last_local,
+                                        )
+                                else:
+                                    if is_blended:
+                                        acc[0] = half2.ffma(fac, col0, acc[0])
                                         if cutlass.const_expr(cdim >= 2):
-                                            acc1 = acc1 + fac * col1
-                                        if cutlass.const_expr(cdim >= 3):
-                                            acc2 = acc2 + fac * s_aos[sb + 8]
-                                        if cutlass.const_expr(cdim >= 4):
-                                            acc3 = acc3 + fac * s_aos[sb + 9]
-                                    else:
-                                        acc[0] = acc[0] + fac * col0
-                                        if cutlass.const_expr(cdim >= 2):
-                                            acc[1] = acc[1] + fac * col1
+                                            acc[1] = half2.ffma(fac, col1, acc[1])
                                         for c in cutlass.range_constexpr(2, cdim):
-                                            acc[c] = acc[c] + fac * s_aos[sb + 6 + c]
-                                    T = next_T
-                                    last_local = rel_base + k
+                                            acc[c] = half2.ffma(fac, s_aos[sb + 6 + c], acc[c])
+                                        T = next_T
+                                        if cutlass.const_expr(save_bwd_state):
+                                            last_local = rel_base + (h_off + (k_bit ^ 31))
                                 done = done or (hit and not keep)
                             if neg_mask != cutlass.Uint32(0):
                                 done = True
@@ -808,32 +790,53 @@ def _forward_3dgs_kernel(
                                 sb = (cur_off + k) * aos_stride
                                 dx = s_aos[sb] - px_f
                                 dy = s_aos[sb + 1] - py_f
-                                c0 = s_aos[sb + 2]
-                                c1 = s_aos[sb + 3]
-                                c2 = s_aos[sb + 4]
+                                s0 = s_aos[sb + 2] * cute.Float32(_NEG_HALF_LOG2E)
+                                s1 = s_aos[sb + 3] * cute.Float32(_NEG_LOG2E)
+                                s2 = s_aos[sb + 4] * cute.Float32(_NEG_HALF_LOG2E)
                                 op = s_aos[sb + 5]
-                                sigma = (
-                                    cute.Float32(0.5) * (c0 * dx * dx + c2 * dy * dy) + c1 * dx * dy
-                                )
-                                if sigma >= cute.Float32(0.0):
+                                exponent = _scaled_exponent(dx, dy, s0, s1, s2)
+                                if exponent <= cute.Float32(0.0):
                                     alpha = cute.arch.fmin(
                                         cute.Float32(MAX_ALPHA),
-                                        op * cute.exp2(cute.Float32(_NEG_LOG2E) * sigma),
+                                        op * _ex2_approx_ftz(exponent),
                                     )
                                     if alpha >= cute.Float32(ALPHA_THRESHOLD):
-                                        next_T = T * (cute.Float32(1.0) - alpha)
+                                        fac = half2.fmul(alpha, T)
+                                        next_T = half2.fsub(T, fac)
                                         if next_T <= cute.Float32(min_transmittance):
                                             done = True
                                         else:
-                                            fac = alpha * T
                                             for c in cutlass.range_constexpr(cdim):
-                                                acc[c] = acc[c] + fac * s_aos[sb + 6 + c]
+                                                acc[c] = half2.ffma(fac, s_aos[sb + 6 + c], acc[c])
                                             T = next_T
                                             last_local = rel_base + k
                             k += 1
 
                 if has_next:
                     cute.arch.cp_async_wait_group(0)
+                    if cutlass.const_expr(tile_size == 16):
+                        nxt_off = nxt * fwd_batch
+                        if tid < next_len:
+                            slot_n = nxt_off + (tid ^ 31)
+                            if s_gid[slot_n] >= 0:
+                                st = slot_n * aos_stride
+                                mx_j, my_j, c0_j, c1_j = _ld_shared_v4_f32(s_aos.iterator + st)
+                                c2_j = s_aos[st + 4]
+                                if cutlass.const_expr(aos_stride == 12):
+                                    lim_j = s_aos[st + _AOS_CULL_SLOT]
+                                else:
+                                    lim_j = _cull_limit(c0_j, c1_j, c2_j, s_aos[st + 5])
+                                s_gid[slot_n] = _blocks_of_tile_3dgs(
+                                    mx_j - cute.Float32(s_meta_i[4]),
+                                    my_j - cute.Float32(s_meta_i[5]),
+                                    c0_j,
+                                    c1_j,
+                                    c2_j,
+                                    lim_j,
+                                )
+                                s_aos[st + 2] = c0_j * cute.Float32(_NEG_HALF_LOG2E)
+                                s_aos[st + 3] = c1_j * cute.Float32(_NEG_LOG2E)
+                                s_aos[st + 4] = c2_j * cute.Float32(_NEG_HALF_LOG2E)
                 block_active = _syncthreads_or(
                     cutlass.Int32(0) if done else cutlass.Int32(1)
                 ) != cutlass.Int32(0)
@@ -897,9 +900,9 @@ def _forward_3dgs_kernel(
                 if g >= 0:
                     s_mx[tid] = means2d[g * 2]
                     s_my[tid] = means2d[g * 2 + 1]
-                    s_c0[tid] = conics[g * 3]
-                    s_c1[tid] = conics[g * 3 + 1]
-                    s_c2[tid] = conics[g * 3 + 2]
+                    s_c0[tid] = conics[g * 3] * cute.Float32(_NEG_HALF_LOG2E)
+                    s_c1[tid] = conics[g * 3 + 1] * cute.Float32(_NEG_LOG2E)
+                    s_c2[tid] = conics[g * 3 + 2] * cute.Float32(_NEG_HALF_LOG2E)
                     s_op[tid] = opacities[g]
             cute.arch.sync_threads()
 
@@ -912,24 +915,21 @@ def _forward_3dgs_kernel(
                     else:
                         dx = s_mx[k] - px_f
                         dy = s_my[k] - py_f
-                        sigma = (
-                            cute.Float32(0.5) * (s_c0[k] * dx * dx + s_c2[k] * dy * dy)
-                            + s_c1[k] * dx * dy
-                        )
-                        if sigma >= cute.Float32(0.0):
-                            alpha = cute.min(
+                        exponent = _scaled_exponent(dx, dy, s_c0[k], s_c1[k], s_c2[k])
+                        if exponent <= cute.Float32(0.0):
+                            alpha = cute.arch.fmin(
                                 cute.Float32(MAX_ALPHA),
-                                s_op[k] * cute.exp2(cute.Float32(_NEG_LOG2E) * sigma),
+                                s_op[k] * _ex2_approx_ftz(exponent),
                             )
                             if alpha >= cute.Float32(ALPHA_THRESHOLD):
-                                next_T = T * (cute.Float32(1.0) - alpha)
+                                fac = half2.fmul(alpha, T)
+                                next_T = half2.fsub(T, fac)
                                 if next_T <= cute.Float32(min_transmittance):
                                     done = True
                                 else:
-                                    fac = alpha * T
                                     base_c = g * cdim
                                     for c in cutlass.range_constexpr(cdim):
-                                        acc[c] = acc[c] + fac * colors[base_c + c]
+                                        acc[c] = half2.ffma(fac, colors[base_c + c], acc[c])
                                     T = next_T
                                     last_local = (batch_start - start) + k
                     k += 1

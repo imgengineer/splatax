@@ -257,6 +257,54 @@ def _sqrt_approx(val, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _rsqrt_approx(val, *, loc=None, ip=None):
+    """Reciprocal square root from one instruction (PTX rsqrt.approx.f32)."""
+    return cutlass.Float32(
+        llvm.inline_asm(
+            cutlass.Float32.mlir_type,
+            [cutlass.Float32(val).ir_value(loc=loc, ip=ip)],
+            "rsqrt.approx.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ex2_approx_ftz(val, *, loc=None, ip=None):
+    """Single-instruction ``2^val`` flushing subnormals to zero (PTX ex2.approx.ftz.f32)."""
+    return cutlass.Float32(
+        llvm.inline_asm(
+            cutlass.Float32.mlir_type,
+            [cutlass.Float32(val).ir_value(loc=loc, ip=ip)],
+            "ex2.approx.ftz.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _bfind_u32(val, *, loc=None, ip=None):
+    """0-based index of the most significant set bit of a uint32, or -1 if 0 (PTX bfind.u32)."""
+    return cutlass.Int32(
+        llvm.inline_asm(
+            cutlass.Int32.mlir_type,
+            [cutlass.Uint32(val).ir_value(loc=loc, ip=ip)],
+            "bfind.u32 $0, $1;",
+            "=r,r",
+            has_side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _i32_as_f32(val, *, loc=None, ip=None):
     """Bitcast Int32 to Float32 (PTX mov.b32)."""
     return cutlass.Float32(
@@ -661,22 +709,6 @@ def _ld_shared_v2_f32(ptr, *, loc=None, ip=None):
     return (
         cutlass.Float32(llvm.extractvalue(f32_ty, res, [0], loc=loc, ip=ip)),
         cutlass.Float32(llvm.extractvalue(f32_ty, res, [1], loc=loc, ip=ip)),
-    )
-
-
-@dsl_user_op
-def _ex2_approx_f16(val, *, loc=None, ip=None):
-    """Compute ``2^val`` via SM75+/PTX7.0+ ``ex2.approx.f16`` (caller clamps val to [-20, 0])."""
-    return cutlass.Float32(
-        llvm.inline_asm(
-            cutlass.Float32.mlir_type,
-            [cutlass.Float32(val).ir_value(loc=loc, ip=ip)],
-            "{ .reg .b16 h0, h1; cvt.rn.f16.f32 h0, $1; ex2.approx.f16 h1, h0; cvt.f32.f16 $0, h1; }",
-            "=f,f",
-            has_side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
     )
 
 

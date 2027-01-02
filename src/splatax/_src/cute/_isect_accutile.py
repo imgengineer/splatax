@@ -39,7 +39,10 @@ def _accutile_chord(px, py, a, b, c, disc, t, is_y, coord):
     )
     root = cute.sqrt(rad)
     mid = half2.fmul(-b, delta)
-    return half2.fsub(mid, root) / coeff + pv, half2.fadd(mid, root) / coeff + pv
+    inv_c = cute.arch.rcp_approx(coeff)
+    return half2.ffma(half2.fsub(mid, root), inv_c, pv), half2.ffma(
+        half2.fadd(mid, root), inv_c, pv
+    )
 
 
 @cute.jit
@@ -125,7 +128,7 @@ def _accutile_ext_setup(
     safe_disc = disc if valid else cute.Float32(-1.0)
     safe_a = a if valid else cute.Float32(1.0)
     safe_c = c if valid else cute.Float32(1.0)
-    inv_disc = (-t) / safe_disc
+    inv_disc = (-t) * cute.arch.rcp_approx(safe_disc)
     px = emx - cute.Float32(0.5)
     py = emy - cute.Float32(0.5)
     x_ext = cute.sqrt(cute.max(inv_disc * safe_c, cute.Float32(0.0)))
@@ -159,10 +162,12 @@ def _accutile_ext_setup(
         y1 = cute.min(y1, cy1)
     valid = valid and (x1 > x0) and (y1 > y0)
 
-    argmin_x = py + b * x_ext / safe_c
-    argmax_x = py - b * x_ext / safe_c
-    argmin_y = px + b * y_ext / safe_a
-    argmax_y = px - b * y_ext / safe_a
+    bx_c = b * x_ext * cute.arch.rcp_approx(safe_c)
+    by_a = b * y_ext * cute.arch.rcp_approx(safe_a)
+    argmin_x = py + bx_c
+    argmax_x = py - bx_c
+    argmin_y = px + by_a
+    argmax_y = px - by_a
     is_y = (y1 - y0) < (x1 - x0)
     u0 = y0 if is_y else x0
     u1 = y1 if is_y else x1
@@ -481,28 +486,39 @@ def _accutile_process(
     if disc < 0.0 and a > 0.0 and c > 0.0 and opacity >= cute.Float32(ALPHA_THRESHOLD):
         t = cute.min(
             cute.Float32(GAUSSIAN_EXTEND * GAUSSIAN_EXTEND),
-            2.0 * cute.log(opacity / cute.Float32(ALPHA_THRESHOLD)),
+            cute.Float32(2.0) * cute.log(opacity * cute.Float32(1.0 / ALPHA_THRESHOLD)),
         )
         if t > 0.0:
-            px = mean_x - 0.5
-            py = mean_y - 0.5
-            x_ext = cute.sqrt(cute.max(-t * c / disc, cute.Float32(0.0)))
-            y_ext = cute.sqrt(cute.max(-t * a / disc, cute.Float32(0.0)))
+            inv_ts = cute.arch.rcp_approx(cute.Float32(tile_size))
+            inv_disc = (-t) * cute.arch.rcp_approx(disc)
+            px = mean_x - cute.Float32(0.5)
+            py = mean_y - cute.Float32(0.5)
+            x_ext = cute.sqrt(cute.max(inv_disc * c, cute.Float32(0.0)))
+            y_ext = cute.sqrt(cute.max(inv_disc * a, cute.Float32(0.0)))
             xmin, xmax = px - x_ext, px + x_ext
             ymin, ymax = py - y_ext, py + y_ext
-            x0 = cute.max(0, cute.min(tile_width, cutlass.Int32(cute.floor(xmin / tile_size))))
+            x0 = cute.max(0, cute.min(tile_width, cutlass.Int32(cute.floor(xmin * inv_ts))))
             x1 = cute.max(
-                0, cute.min(tile_width, cutlass.Int32(cute.floor((xmax + tile_size) / tile_size)))
+                0,
+                cute.min(
+                    tile_width, cutlass.Int32(cute.floor((xmax + cute.Float32(tile_size)) * inv_ts))
+                ),
             )
-            y0 = cute.max(0, cute.min(tile_height, cutlass.Int32(cute.floor(ymin / tile_size))))
+            y0 = cute.max(0, cute.min(tile_height, cutlass.Int32(cute.floor(ymin * inv_ts))))
             y1 = cute.max(
-                0, cute.min(tile_height, cutlass.Int32(cute.floor((ymax + tile_size) / tile_size)))
+                0,
+                cute.min(
+                    tile_height,
+                    cutlass.Int32(cute.floor((ymax + cute.Float32(tile_size)) * inv_ts)),
+                ),
             )
             if x1 > x0 and y1 > y0:
-                argmin_x = py + b * x_ext / c
-                argmax_x = py - b * x_ext / c
-                argmin_y = px + b * y_ext / a
-                argmax_y = px - b * y_ext / a
+                bx_c = b * x_ext * cute.arch.rcp_approx(c)
+                by_a = b * y_ext * cute.arch.rcp_approx(a)
+                argmin_x = py + bx_c
+                argmax_x = py - bx_c
+                argmin_y = px + by_a
+                argmax_y = px - by_a
                 is_y = (y1 - y0) < (x1 - x0)
                 u0, u1, v0, v1 = x0, x1, y0, y1
                 bu_min, bu_max, bv_min, bv_max = xmin, xmax, ymin, ymax
@@ -515,7 +531,7 @@ def _accutile_process(
                 can_inl = False
                 fmask = cutlass.Uint32(0)
                 if cutlass.const_expr((not emit) and inline_meta):
-                    can_inl = (u1 - u0 <= cutlass.Int32(3)) and (v1 - v0 <= cutlass.Int32(3))
+                    can_inl = (u1 - u0 <= cutlass.Int32(4)) and (v1 - v0 <= cutlass.Int32(4))
 
                 lower_min, lower_max = bv_max, bv_min
                 line = cute.Float32(u0 * tile_size)
@@ -535,9 +551,10 @@ def _accutile_process(
                         emin = bv_min
                     if line <= arg_max and arg_max < next_line:
                         emax = bv_max
-                    first = cute.max(v0, cute.min(v1, cutlass.Int32(cute.floor(emin / tile_size))))
+                    first = cute.max(v0, cute.min(v1, cutlass.Int32(cute.floor(emin * inv_ts))))
                     end = cute.min(
-                        v1, cute.max(v0, cutlass.Int32(cute.floor(emax / tile_size) + 1))
+                        v1,
+                        cute.max(v0, cutlass.Int32(cute.floor(emax * inv_ts) + cute.Float32(1.0))),
                     )
                     if cutlass.const_expr(emit):
                         for v in range(first, end):
@@ -552,24 +569,25 @@ def _accutile_process(
                         count += span
                         if cutlass.const_expr((not emit) and inline_meta):
                             if can_inl:
-                                sp_c = cute.min(span, cutlass.Int32(3))
+                                sp_c = cute.min(span, cutlass.Int32(4))
                                 v_rel = cute.min(
-                                    cute.max(first - v0, cutlass.Int32(0)), cutlass.Int32(2)
+                                    cute.max(first - v0, cutlass.Int32(0)), cutlass.Int32(3)
                                 )
                                 u_rel = cute.min(
-                                    cute.max(u - u0, cutlass.Int32(0)), cutlass.Int32(2)
+                                    cute.max(u - u0, cutlass.Int32(0)), cutlass.Int32(3)
                                 )
                                 v_bits = (
                                     (cutlass.Uint32(1) << cutlass.Uint32(sp_c)) - cutlass.Uint32(1)
                                 ) << cutlass.Uint32(v_rel)
                                 step_bits = cutlass.Uint32(0)
                                 if is_y:
-                                    step_bits = v_bits << cutlass.Uint32(u_rel * 3)
+                                    step_bits = v_bits << cutlass.Uint32(u_rel << 2)
                                 else:
-                                    col_pat = (
-                                        (v_bits & cutlass.Uint32(1))
-                                        | ((v_bits & cutlass.Uint32(2)) << cutlass.Uint32(2))
-                                        | ((v_bits & cutlass.Uint32(4)) << cutlass.Uint32(4))
+                                    t_sc = (
+                                        v_bits | (v_bits << cutlass.Uint32(6))
+                                    ) & cutlass.Uint32(0x0303)
+                                    col_pat = (t_sc | (t_sc << cutlass.Uint32(3))) & cutlass.Uint32(
+                                        0x1111
                                     )
                                     step_bits = col_pat << cutlass.Uint32(u_rel)
                                 fmask = fmask | step_bits
@@ -580,7 +598,7 @@ def _accutile_process(
                         t0 = y0 * tile_width + x0
                         packed_u = (
                             cutlass.Uint32(0x80000000)
-                            | (fmask << cutlass.Uint32(16))
+                            | (fmask << cutlass.Uint32(15))
                             | cutlass.Uint32(t0)
                         )
                         count = cutlass.Int32(packed_u)

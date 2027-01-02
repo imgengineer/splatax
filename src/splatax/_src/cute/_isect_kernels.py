@@ -470,15 +470,15 @@ def _emit_tiles_accutile_kernel(
     use_aos_geom: cutlass.Constexpr = False,
     inline_meta: cutlass.Constexpr = False,
 ):
-    """Hybrid AccuTile emitter: warp-staged 3x3 inline_meta + per-thread (<32) + warp-coop (>=32)."""
+    """Hybrid AccuTile emitter: warp-staged 4x4 inline_meta + per-thread (<32) + warp-coop (>=32)."""
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     if cutlass.const_expr(inline_meta):
         smem = SmemAllocator()
         s_keys = smem.allocate_tensor(
-            out_tile_keys.element_type, cute.make_layout(8 * 288), byte_alignment=16
+            out_tile_keys.element_type, cute.make_layout(8 * 512), byte_alignment=16
         )
-        s_fids = smem.allocate_tensor(cutlass.Int32, cute.make_layout(8 * 288), byte_alignment=16)
+        s_fids = smem.allocate_tensor(cutlass.Int32, cute.make_layout(8 * 512), byte_alignment=16)
     eff_n = (
         cute.min(cute.max(vis_count[0], cutlass.Int32(0)), cutlass.Int32(n_entries))
         if cutlass.const_expr(has_vis_count)
@@ -498,11 +498,11 @@ def _emit_tiles_accutile_kernel(
             all_inl = cutlass.Uint32(cute.arch.vote_ballot_sync(is_inl)) == cutlass.Uint32(
                 0xFFFFFFFF
             )
-            tw_m3 = tile_width - cutlass.Int32(3)
+            tw_m4 = tile_width - cutlass.Int32(4)
             if all_inl:
                 u_raw = cutlass.Uint32(raw_cnt)
-                t0 = cutlass.Int32(u_raw & cutlass.Uint32(0xFFFF))
-                mask = (u_raw >> cutlass.Uint32(16)) & cutlass.Uint32(0x1FF)
+                t0 = cutlass.Int32(u_raw & cutlass.Uint32(0x7FFF))
+                mask = (u_raw >> cutlass.Uint32(15)) & cutlass.Uint32(0xFFFF)
                 cnt_a = cutlass.Int32(cute.arch.popc(mask))
                 end_a = end_offsets_ord[j]
                 slot_a = end_a - cnt_a
@@ -510,31 +510,31 @@ def _emit_tiles_accutile_kernel(
                 w_start = cute.arch.shuffle_sync(slot_a, 0)
                 w_end = cute.arch.shuffle_sync(end_a, 31)
                 w_tot = w_end - w_start
-                w_sm = warp * 288
+                w_sm = warp * 512
                 rel_sl = slot_a - w_start
                 rem_m = mask
                 while rem_m != cutlass.Uint32(0):
                     bit_i = cutlass.Int32(cute.arch.clz(cute.arch.brev(rem_m)))
                     rem_m = rem_m & (rem_m - cutlass.Uint32(1))
-                    dy_i = (bit_i * cutlass.Int32(11)) >> cutlass.Int32(5)
-                    tk_i = t0 + bit_i + dy_i * tw_m3
+                    dy_i = bit_i >> cutlass.Int32(2)
+                    tk_i = t0 + bit_i + dy_i * tw_m4
                     _store_tile_key(s_keys, w_sm + rel_sl, cutlass.Uint32(tk_i))
                     s_fids[w_sm + rel_sl] = fid_a
                     rel_sl += 1
                 cute.arch.sync_warp()
-                if w_start < max_pairs:
+                if w_start >= 0 and w_start < max_pairs:
+                    safe_tot = cute.min(w_tot, max_pairs - w_start)
                     p = lane
-                    while p < w_tot:
+                    while p < safe_tot:
                         g_sl = w_start + p
-                        if g_sl >= 0 and g_sl < max_pairs:
-                            out_tile_keys[g_sl] = s_keys[w_sm + p]
-                            out_fids[g_sl] = s_fids[w_sm + p]
+                        out_tile_keys[g_sl] = s_keys[w_sm + p]
+                        out_fids[g_sl] = s_fids[w_sm + p]
                         p += 32
                 cnt = cutlass.Int32(0)
             elif is_inl:
                 u_raw = cutlass.Uint32(raw_cnt)
-                t0 = cutlass.Int32(u_raw & cutlass.Uint32(0xFFFF))
-                mask = (u_raw >> cutlass.Uint32(16)) & cutlass.Uint32(0x1FF)
+                t0 = cutlass.Int32(u_raw & cutlass.Uint32(0x7FFF))
+                mask = (u_raw >> cutlass.Uint32(15)) & cutlass.Uint32(0xFFFF)
                 cnt_b = cutlass.Int32(cute.arch.popc(mask))
                 g_sl = end_offsets_ord[j] - cnt_b
                 fid_b = order[j] if cutlass.const_expr(ordered) else j
@@ -542,8 +542,8 @@ def _emit_tiles_accutile_kernel(
                 while rem_m != cutlass.Uint32(0):
                     bit_i = cutlass.Int32(cute.arch.clz(cute.arch.brev(rem_m)))
                     rem_m = rem_m & (rem_m - cutlass.Uint32(1))
-                    dy_i = (bit_i * cutlass.Int32(11)) >> cutlass.Int32(5)
-                    tk_i = t0 + bit_i + dy_i * tw_m3
+                    dy_i = bit_i >> cutlass.Int32(2)
+                    tk_i = t0 + bit_i + dy_i * tw_m4
                     if g_sl >= 0 and g_sl < max_pairs:
                         _store_tile_key(out_tile_keys, g_sl, cutlass.Uint32(tk_i))
                         out_fids[g_sl] = fid_b
@@ -771,42 +771,50 @@ def _emit_tiles_accutile_kernel(
                     if disc < 0.0 and a > 0.0 and c > 0.0 and op >= cute.Float32(ALPHA_THRESHOLD):
                         t = cute.min(
                             cute.Float32(GAUSSIAN_EXTEND * GAUSSIAN_EXTEND),
-                            2.0 * cute.log(op / cute.Float32(ALPHA_THRESHOLD)),
+                            cute.Float32(2.0) * cute.log(op * cute.Float32(1.0 / ALPHA_THRESHOLD)),
                         )
                         if t > 0.0:
-                            px = mx - 0.5
-                            py = my - 0.5
-                            x_ext = cute.sqrt(cute.max(-t * c / disc, cute.Float32(0.0)))
-                            y_ext = cute.sqrt(cute.max(-t * a / disc, cute.Float32(0.0)))
+                            inv_ts_l = cute.arch.rcp_approx(cute.Float32(tile_size))
+                            inv_disc_l = (-t) * cute.arch.rcp_approx(disc)
+                            px = mx - cute.Float32(0.5)
+                            py = my - cute.Float32(0.5)
+                            x_ext = cute.sqrt(cute.max(inv_disc_l * c, cute.Float32(0.0)))
+                            y_ext = cute.sqrt(cute.max(inv_disc_l * a, cute.Float32(0.0)))
                             xmin, xmax = px - x_ext, px + x_ext
                             ymin, ymax = py - y_ext, py + y_ext
                             x0 = cute.max(
                                 0,
-                                cute.min(tile_width, cutlass.Int32(cute.floor(xmin / tile_size))),
+                                cute.min(tile_width, cutlass.Int32(cute.floor(xmin * inv_ts_l))),
                             )
                             x1 = cute.max(
                                 0,
                                 cute.min(
                                     tile_width,
-                                    cutlass.Int32(cute.floor((xmax + tile_size) / tile_size)),
+                                    cutlass.Int32(
+                                        cute.floor((xmax + cute.Float32(tile_size)) * inv_ts_l)
+                                    ),
                                 ),
                             )
                             y0 = cute.max(
                                 0,
-                                cute.min(tile_height, cutlass.Int32(cute.floor(ymin / tile_size))),
+                                cute.min(tile_height, cutlass.Int32(cute.floor(ymin * inv_ts_l))),
                             )
                             y1 = cute.max(
                                 0,
                                 cute.min(
                                     tile_height,
-                                    cutlass.Int32(cute.floor((ymax + tile_size) / tile_size)),
+                                    cutlass.Int32(
+                                        cute.floor((ymax + cute.Float32(tile_size)) * inv_ts_l)
+                                    ),
                                 ),
                             )
                             if x1 > x0 and y1 > y0:
-                                argmin_x = py + b * x_ext / c
-                                argmax_x = py - b * x_ext / c
-                                argmin_y = px + b * y_ext / a
-                                argmax_y = px - b * y_ext / a
+                                bx_c = b * x_ext * cute.arch.rcp_approx(c)
+                                by_a = b * y_ext * cute.arch.rcp_approx(a)
+                                argmin_x = py + bx_c
+                                argmax_x = py - bx_c
+                                argmin_y = px + by_a
+                                argmax_y = px - by_a
                                 is_y = (y1 - y0) < (x1 - x0)
                                 u0, u1, v0, v1 = x0, x1, y0, y1
                                 bu_min, bu_max, bv_min, bv_max = xmin, xmax, ymin, ymax
@@ -844,14 +852,16 @@ def _emit_tiles_accutile_kernel(
                                         first_u = cute.max(
                                             v0,
                                             cute.min(
-                                                v1, cutlass.Int32(cute.floor(emin / tile_size))
+                                                v1, cutlass.Int32(cute.floor(emin * inv_ts_l))
                                             ),
                                         )
                                         end_u = cute.min(
                                             v1,
                                             cute.max(
                                                 v0,
-                                                cutlass.Int32(cute.floor(emax / tile_size) + 1),
+                                                cutlass.Int32(
+                                                    cute.floor(emax * inv_ts_l) + cute.Float32(1.0)
+                                                ),
                                             ),
                                         )
                                         if end_u > first_u:

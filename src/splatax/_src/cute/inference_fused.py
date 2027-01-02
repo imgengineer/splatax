@@ -31,15 +31,16 @@ from . import half2
 from ._common import (
     _NEG_HALF_LOG2E,
     _NEG_LOG2E,
+    _bfind_u32,
     _cp_async_16,
-    _ex2_approx_f16,
     _ex2_approx_f16x2,
+    _ex2_approx_ftz,
     _ld_shared_v2_f32,
     _ld_shared_v4_f32,
     _st_global_u64,
     _syncthreads_or,
 )
-from ._rasterize_3dgs_fwd import _cull_limit, _rect_min_sigma_le_pair_x
+from ._rasterize_3dgs_fwd import _blocks_of_tile_3dgs, _cull_limit
 from .rasterize import _lpt_tile_order, _should_use_lpt
 
 
@@ -122,14 +123,12 @@ def _infer_rast_rgbt_f16_kernel(
         s_p1 = smem.allocate_tensor(
             cutlass.Float32, cute.make_layout(2 * fwd_batch * 4), byte_alignment=16
         )
-        s_meta_i = smem.allocate_tensor(cutlass.Int32, cute.make_layout(2), byte_alignment=16)
-        s_meta_f = smem.allocate_tensor(cutlass.Float32, cute.make_layout(16), byte_alignment=16)
+        s_meta_i = smem.allocate_tensor(cutlass.Int32, cute.make_layout(4), byte_alignment=16)
         if tid == 0:
             s_meta_i[0] = start
             s_meta_i[1] = end - start
-        if lane == 0:
-            s_meta_f[warp] = cute.Float32(tx * 16 + (warp & 1) * 8) + cute.Float32(4.0)
-            s_meta_f[8 + warp] = cute.Float32(ty * 16 + (warp >> 1) * 4) + cute.Float32(2.0)
+            s_meta_i[2] = tx * 16
+            s_meta_i[3] = ty * 16
         cute.arch.sync_threads()
 
         end_rel = s_meta_i[1]
@@ -137,14 +136,36 @@ def _infer_rast_rgbt_f16_kernel(
             cur = cutlass.Int32(0)
             rel_base = cutlass.Int32(0)
             batch_len = cute.min(cutlass.Int32(fwd_batch), end_rel)
-            if tid < batch_len:
-                g0 = flatten_ids[s_meta_i[0] + tid]
-                s_gid[tid] = g0
-                if g0 >= 0:
-                    _cp_async_16(s_p0.iterator + tid * 4, packed_aos.iterator + g0 * 8)
-                    _cp_async_16(s_p1.iterator + tid * 4, packed_aos.iterator + g0 * 8 + 4)
+            if tid < fwd_batch:
+                slot0 = tid ^ 31
+                if tid < batch_len:
+                    g0 = flatten_ids[s_meta_i[0] + tid]
+                    s_gid[slot0] = g0
+                    if g0 >= 0:
+                        _cp_async_16(s_p0.iterator + slot0 * 4, packed_aos.iterator + g0 * 8)
+                        _cp_async_16(s_p1.iterator + slot0 * 4, packed_aos.iterator + g0 * 8 + 4)
+                else:
+                    s_gid[slot0] = cutlass.Int32(0)
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(0)
+            if tid < batch_len:
+                slot0 = tid ^ 31
+                if s_gid[slot0] >= 0:
+                    st4 = slot0 * 4
+                    mx_j, my_j, c0_j, c1_j = _ld_shared_v4_f32(s_p0.iterator + st4)
+                    c2_j, op_j = _ld_shared_v2_f32(s_p1.iterator + st4)
+                    lim_j = _cull_limit(c0_j, c1_j, c2_j, op_j)
+                    s_gid[slot0] = _blocks_of_tile_3dgs(
+                        mx_j - cute.Float32(s_meta_i[2]),
+                        my_j - cute.Float32(s_meta_i[3]),
+                        c0_j,
+                        c1_j,
+                        c2_j,
+                        lim_j,
+                    )
+                    s_p0[st4 + 2] = c0_j * cute.Float32(_NEG_HALF_LOG2E)
+                    s_p0[st4 + 3] = c1_j * cute.Float32(_NEG_LOG2E)
+                    s_p1[st4] = c2_j * cute.Float32(_NEG_HALF_LOG2E)
             cute.arch.sync_threads()
 
             block_active = True
@@ -159,95 +180,95 @@ def _infer_rast_rgbt_f16_kernel(
                 )
                 if has_next:
                     nxt_off = nxt * fwd_batch
-                    if tid < next_len:
-                        g_n = flatten_ids[s_meta_i[0] + next_rel + tid]
-                        s_gid[nxt_off + tid] = g_n
-                        if g_n >= 0:
-                            dst4 = (nxt_off + tid) * 4
-                            _cp_async_16(s_p0.iterator + dst4, packed_aos.iterator + g_n * 8)
-                            _cp_async_16(s_p1.iterator + dst4, packed_aos.iterator + g_n * 8 + 4)
+                    if tid < fwd_batch:
+                        slot_n = nxt_off + (tid ^ 31)
+                        if tid < next_len:
+                            g_n = flatten_ids[s_meta_i[0] + next_rel + tid]
+                            s_gid[slot_n] = g_n
+                            if g_n >= 0:
+                                dst4 = slot_n * 4
+                                _cp_async_16(s_p0.iterator + dst4, packed_aos.iterator + g_n * 8)
+                                _cp_async_16(
+                                    s_p1.iterator + dst4, packed_aos.iterator + g_n * 8 + 4
+                                )
+                        else:
+                            s_gid[slot_n] = cutlass.Int32(0)
                     cute.arch.cp_async_commit_group()
 
                 cur_off = cur * fwd_batch
+                w_shift = cutlass.Uint32(warp << 1)
                 for h_i in cutlass.range_constexpr(2):
                     if cute.arch.vote_any_sync(not done):
                         h_off = h_i * 32
-                        slot_j = h_off + lane
-                        hit_l = False
-                        hit_r = False
-                        neg = False
-                        if slot_j < batch_len:
-                            if s_gid[cur_off + slot_j] < 0:
-                                neg = True
-                            else:
-                                st4 = (cur_off + slot_j) * 4
-                                mx_j, my_j, c0_j, c1_j = _ld_shared_v4_f32(s_p0.iterator + st4)
-                                c2_j, op_j = _ld_shared_v2_f32(s_p1.iterator + st4)
-                                lim_j = _cull_limit(c0_j, c1_j, c2_j, op_j)
-                                w_cx_j = s_meta_f[tid >> 5]
-                                w_cy_j = s_meta_f[8 + (tid >> 5)]
-                                hit_l, hit_r = _rect_min_sigma_le_pair_x(
-                                    mx_j,
-                                    my_j,
-                                    c0_j,
-                                    c1_j,
-                                    c2_j,
-                                    lim_j,
-                                    w_cx_j,
-                                    w_cy_j,
-                                    2.0,
-                                    1.5,
-                                    1.5,
-                                )
+                        blk = s_gid[cur_off + h_off + lane]
+                        neg = blk < cutlass.Int32(0)
+                        bw = cutlass.Uint32(blk) >> w_shift
+                        hit_l = (not neg) and ((bw & cutlass.Uint32(1)) != cutlass.Uint32(0))
+                        hit_r = (not neg) and ((bw & cutlass.Uint32(2)) != cutlass.Uint32(0))
                         neg_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(neg))
                         live_l = cutlass.Uint32(cute.arch.vote_ballot_sync(hit_l))
                         live_r = cutlass.Uint32(cute.arch.vote_ballot_sync(hit_r))
                         live = cutlass.select_(lane >= 16, live_r, live_l)
                         if neg_mask != cutlass.Uint32(0):
-                            n_before = cutlass.Int32(cute.arch.clz(cute.arch.brev(neg_mask)))
-                            live = live & (
-                                (cutlass.Uint32(1) << cutlass.Uint32(n_before)) - cutlass.Uint32(1)
-                            )
+                            first_neg = _bfind_u32(neg_mask)
+                            live = live & (cutlass.Uint32(0xFFFFFFFE) << cutlass.Uint32(first_neg))
                         while live != cutlass.Uint32(0) and not done:
-                            k_bit = cutlass.Int32(cute.arch.clz(cute.arch.brev(live)))
-                            live = live & (live - cutlass.Uint32(1))
+                            k_bit = _bfind_u32(live)
+                            live = live ^ (cutlass.Uint32(1) << cutlass.Uint32(k_bit))
                             s4 = (cur_off + h_off + k_bit) * 4
-                            mx_k, my_k, c0_k, c1_k = _ld_shared_v4_f32(s_p0.iterator + s4)
-                            c2_k, op_k, rg_f, b0_f = _ld_shared_v4_f32(s_p1.iterator + s4)
+                            mx_k, my_k, s0_k, s1_k = _ld_shared_v4_f32(s_p0.iterator + s4)
+                            s2_k, op_k, rg_f, b0_f = _ld_shared_v4_f32(s_p1.iterator + s4)
                             dx = mx_k - px_f
                             dy = my_k - py_f
-                            sigma = (
-                                cute.Float32(0.5) * (c0_k * dx * dx + c2_k * dy * dy)
-                                + c1_k * dx * dy
-                            )
-                            ok = sigma >= cute.Float32(0.0)
-                            e = (
-                                cute.arch.fmax(
-                                    sigma * cute.Float32(_NEG_LOG2E), cute.Float32(-20.0)
-                                )
-                                if ok
-                                else cute.Float32(-20.0)
-                            )
+                            exponent = dx * (s0_k * dx + s1_k * dy) + (s2_k * dy) * dy
                             alpha = cute.arch.fmin(
-                                cute.Float32(MAX_ALPHA), op_k * _ex2_approx_f16(e)
+                                cute.Float32(MAX_ALPHA),
+                                op_k * _ex2_approx_ftz(exponent),
                             )
-                            if ok and alpha >= cute.Float32(ALPHA_THRESHOLD):
-                                fac = alpha * T
-                                next_T = T - fac
-                                if next_T <= cute.Float32(TRANSMITTANCE_THRESHOLD):
-                                    done = True
-                                else:
-                                    rg_u = half2.float_bits(rg_f)
-                                    b0_u = half2.float_bits(b0_f)
-                                    acc_r = acc_r + half2.get(rg_u, False) * fac
-                                    acc_g = acc_g + half2.get(rg_u, True) * fac
-                                    acc_b = acc_b + half2.get(b0_u, False) * fac
-                                    T = next_T
+                            is_seen = (exponent <= cute.Float32(0.0)) and (
+                                alpha >= cute.Float32(ALPHA_THRESHOLD)
+                            )
+                            fac = alpha * T
+                            next_T = T - fac
+                            is_open = next_T > cute.Float32(TRANSMITTANCE_THRESHOLD)
+                            is_blended = is_seen and is_open
+                            rg_u = half2.float_bits(rg_f)
+                            b0_u = half2.float_bits(b0_f)
+                            acc_r = cutlass.select_(
+                                is_blended, acc_r + half2.get(rg_u, False) * fac, acc_r
+                            )
+                            acc_g = cutlass.select_(
+                                is_blended, acc_g + half2.get(rg_u, True) * fac, acc_g
+                            )
+                            acc_b = cutlass.select_(
+                                is_blended, acc_b + half2.get(b0_u, False) * fac, acc_b
+                            )
+                            T = cutlass.select_(is_blended, next_T, T)
+                            done = done or (is_seen and (not is_open))
                         if neg_mask != cutlass.Uint32(0):
                             done = True
 
                 if has_next:
                     cute.arch.cp_async_wait_group(0)
+                    nxt_off = nxt * fwd_batch
+                    if tid < next_len:
+                        slot_n = nxt_off + (tid ^ 31)
+                        if s_gid[slot_n] >= 0:
+                            dst4 = slot_n * 4
+                            mx_j, my_j, c0_j, c1_j = _ld_shared_v4_f32(s_p0.iterator + dst4)
+                            c2_j, op_j = _ld_shared_v2_f32(s_p1.iterator + dst4)
+                            lim_j = _cull_limit(c0_j, c1_j, c2_j, op_j)
+                            s_gid[slot_n] = _blocks_of_tile_3dgs(
+                                mx_j - cute.Float32(s_meta_i[2]),
+                                my_j - cute.Float32(s_meta_i[3]),
+                                c0_j,
+                                c1_j,
+                                c2_j,
+                                lim_j,
+                            )
+                            s_p0[dst4 + 2] = c0_j * cute.Float32(_NEG_HALF_LOG2E)
+                            s_p0[dst4 + 3] = c1_j * cute.Float32(_NEG_LOG2E)
+                            s_p1[dst4] = c2_j * cute.Float32(_NEG_HALF_LOG2E)
                 block_active = _syncthreads_or(
                     cutlass.Int32(0) if done else cutlass.Int32(1)
                 ) != cutlass.Int32(0)

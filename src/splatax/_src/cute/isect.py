@@ -252,7 +252,7 @@ def should_use_inline_meta_3dgs_cute(
     has_lp: bool = False,
     coalesced_emit: bool | None = None,
 ) -> bool:
-    """Return whether ``isect_tiles_cute`` packs 3x3 inline tile bitmasks into ``counts``."""
+    """Return whether ``isect_tiles_cute`` packs 4x4 inline tile bitmasks into ``counts``."""
     tile_n_bits = bits_for_count(tile_width * tile_height)
     num_tile_keys = max(n_imgs_total << tile_n_bits, 1)
     use_radix = sort and num_tile_keys <= (1 << 24)
@@ -263,6 +263,7 @@ def should_use_inline_meta_3dgs_cute(
         and not has_lp
         and not x64
         and n_imgs_total == 1
+        and tile_width * tile_height <= 32767
         and num_tile_keys <= 65534
         and use_radix
         and n_entries >= _COMPACT_VIS_IDS_MIN
@@ -392,7 +393,7 @@ def isect_tiles_cute(
         if not use_inline_meta:
             return counts
         u = counts.astype(jnp.uint32)
-        m = jnp.bitwise_and(jnp.right_shift(u, jnp.uint32(16)), jnp.uint32(0x1FF))
+        m = jnp.bitwise_and(jnp.right_shift(u, jnp.uint32(15)), jnp.uint32(0xFFFF))
         return jnp.where(counts < 0, jax.lax.population_count(m).astype(jnp.int32), counts)
 
     # Depth-first ordering: for large scenes (>= _COMPACT_VIS_IDS_MIN), visible-only compaction +

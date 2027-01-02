@@ -555,10 +555,10 @@ def _float_to_sortable_u32(val, *, loc=None, ip=None):
 
 @cute.jit
 def _decode_inline_count(c_raw):
-    """Decode raw count or negative 3x3 inline tile bitmask word into its tile count."""
+    """Decode raw count or negative 4x4 inline tile bitmask word into its tile count."""
     res = c_raw
     if c_raw < cutlass.Int32(0):
-        m = (cutlass.Uint32(c_raw) >> cutlass.Uint32(16)) & cutlass.Uint32(0x1FF)
+        m = (cutlass.Uint32(c_raw) >> cutlass.Uint32(15)) & cutlass.Uint32(0xFFFF)
         res = cutlass.Int32(cute.arch.popc(m))
     return res
 
