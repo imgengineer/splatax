@@ -525,7 +525,11 @@ def _fused_update(
         bits = _packed_bits(is_visible)
         vis_words = jnp.bitwise_or.reduce(bits, axis=0)
         if fuses_sh:
-            g_colors = jnp.where(sh_colors > 0.0, grads.colors, 0.0)
+            g_colors = (
+                jnp.where(is_visible[..., None], grads.colors, 0.0)
+                if sh_colors is None
+                else jnp.where(sh_colors > 0.0, grads.colors, 0.0)
+            )
             g_params["sh0"], sh_colors = jnp.sum(g_colors, axis=0)[:, None], None
             if color_grads is not None and visible is not None:
                 color_grads = color_grads.at[inputs.slot].set(g_colors.astype(jnp.bfloat16))

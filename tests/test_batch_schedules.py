@@ -120,6 +120,134 @@ def test_kernels_that_take_all_cameras_at_once(options, monkeypatch):
         assert np.linalg.norm(difference) < 1e-3 * np.linalg.norm(change), name
 
 
+@pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"absgrad": True},
+        {"antialiased": True},
+        {"scale_reg": 0.01},
+        {"opacity_reg": 0.01, "antialiased": True},
+    ],
+    ids=str,
+)
+def test_cute_kernels_that_take_all_cameras_at_once(options, monkeypatch):
+    """Multi-camera CuTe projection + quats/scales Adam matches the general multi-camera path."""
+    options = dict(options)
+    gaussians, batch = small_scene(20_000, sh_degree=3, size=(200, 160), focal=250.0)
+    gaussians = gaussians.replace(log_scales=gaussians.log_scales - 1.5)
+    views = seen_from(batch, 0.0, 0.2, -0.2, 0.4)
+    strategy = DefaultStrategy(absgrad=options.pop("absgrad", False))
+    config = TrainConfig(strategy=strategy, storage="float32", shN_update_every=8, **options)
+    fuses, results = _inputs._fuses_cameras_cute, []
+    with _backend_env("cute"):
+        for is_fused in (False, True):
+            monkeypatch.setattr(
+                _inputs, "_fuses_cameras_cute", fuses if is_fused else lambda *_: False
+            )
+            steps = record_compiled_steps(monkeypatch)
+            state, losses = run_steps(create_state(gaussians, config), views, range(5001, 5004))
+            assert {spec.fuses_cameras for spec in steps} == {is_fused}
+            results.append((state_arrays(state), losses))
+    (expected, losses), (got, new_losses) = results
+    np.testing.assert_allclose(new_losses, losses, rtol=1e-5)
+    np.testing.assert_array_equal(got["stats.count"], expected["stats.count"])
+    np.testing.assert_allclose(got["stats.grad2d"], expected["stats.grad2d"], rtol=1e-3, atol=1e-8)
+    for name, field in (
+        ("means", "means"),
+        ("quats", "quats"),
+        ("log_scales", "log_scales"),
+        ("logit_opacities", "logit_opacities"),
+        ("sh0", "sh0"),
+        ("shN", "shN"),
+    ):
+        change = expected[f"params.{name}"] - np.asarray(getattr(gaussians, field))
+        difference = got[f"params.{name}"] - expected[f"params.{name}"]
+        assert np.linalg.norm(difference) < 1e-3 * np.linalg.norm(change), name
+
+
+@pytest.mark.gpu
+@pytest.mark.cute
+@pytest.mark.parametrize("calc_comp", [False, True])
+def test_cute_multicam_defer_activation_bwd_parity(calc_comp: bool):
+    """Multi-camera CuTe projection with defer_activation_bwd matches activated projection."""
+    from splatax._src.cute.projection import fully_fused_projection_cute
+
+    gaussians, batch = small_scene(512, sh_degree=0, size=(96, 80), focal=120.0)
+    views = seen_from(batch, 0.0, 0.25, -0.25)
+    viewmats = views.cameras.viewmats
+    Ks = views.cameras.Ks
+    means = gaussians.means
+    quats = gaussians.quats
+    log_scales = gaussians.log_scales
+    logit_opa = gaussians.logit_opacities
+
+    def ref_loss(m, q, ls, lo):
+        s = jnp.exp(ls)
+        op = jax.nn.sigmoid(lo)
+        r, m2d, dep, con, comp = fully_fused_projection_cute(
+            m,
+            None,
+            q,
+            s,
+            viewmats,
+            Ks,
+            96,
+            80,
+            calc_compensations=calc_comp,
+            opacities=op,
+            compute_cam_grad=False,
+        )
+        eff_op = op[None, :] * comp if calc_comp else jnp.broadcast_to(op[None, :], dep.shape)
+        vis = (jnp.all(r > 0, axis=-1)).astype(jnp.float32)
+        return (
+            jnp.sum(m2d * vis[..., None] * 0.01)
+            + jnp.sum(con * vis[..., None] * 0.1)
+            + jnp.sum(eff_op * vis)
+        )
+
+    def defer_loss(m, q, ls, lo):
+        r, m2d, _, con, eff_op = fully_fused_projection_cute(
+            m,
+            None,
+            q,
+            ls,
+            viewmats,
+            Ks,
+            96,
+            80,
+            calc_compensations=calc_comp,
+            opacities=lo,
+            compute_cam_grad=False,
+            defer_activation_bwd=True,
+        )
+        vis = (jnp.all(r > 0, axis=-1)).astype(jnp.float32)
+        return (
+            jnp.sum(m2d * vis[..., None] * 0.01)
+            + jnp.sum(con * vis[..., None] * 0.1)
+            + jnp.sum(eff_op * vis)
+        )
+
+    val_ref, grads_ref = jax.value_and_grad(ref_loss, argnums=(0, 1, 2, 3))(
+        means, quats, log_scales, logit_opa
+    )
+    val_def, grads_def = jax.value_and_grad(defer_loss, argnums=(0, 1, 2, 3))(
+        means, quats, log_scales, logit_opa
+    )
+    np.testing.assert_allclose(val_def, val_ref, rtol=1e-5, atol=1e-5)
+    # defer_activation_bwd returns dL/d(activated_scale) and dL/d(activated_opacity).
+    expected_grads = (
+        grads_ref[0],
+        grads_ref[1],
+        grads_ref[2] / jnp.exp(log_scales),
+        grads_ref[3] / (jax.nn.sigmoid(logit_opa) * (1.0 - jax.nn.sigmoid(logit_opa))),
+    )
+    for got, exp in zip(grads_def, expected_grads, strict=True):
+        np.testing.assert_allclose(got, exp, rtol=1e-4, atol=1e-4)
+
+
 def _frames(tmp_path: Path, count: int, width: int, height: int) -> list[Frame]:
     """Images of random colors from cameras on an arc."""
     rng, frames = np.random.default_rng(5), []

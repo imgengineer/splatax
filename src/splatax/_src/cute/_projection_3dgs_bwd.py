@@ -303,7 +303,10 @@ def _proj_3dgs_bwd_kernel(
                     comp_v = cute.sqrt(cute.max(ratio, c_mc2))
                     sig_op = _sigmoid(opa_in[bn])
                     v_comp_eff = v_comp_in * sig_op
-                    g_opa[bn] = v_comp_in * comp_v
+                    if cutlass.const_expr(single_cam):
+                        g_opa[bn] = v_comp_in * comp_v
+                    else:
+                        cute.arch.atomic_add(g_opa.iterator + bn, v_comp_in * comp_v)
                 else:
                     comp_v = comps[idx]
                     v_comp_eff = v_comp_in
@@ -573,6 +576,8 @@ def _zero_proj3d_grads_kernel(
             _zero_vec4(g_scales, bn_count * 3, i, z)
             if i == 0:
                 g_covars[0] = z
+        if cutlass.const_expr(fuse_comp_opa):
+            _zero_vec4(g_opa, bn_count, i, z)
     else:
         if i == 0:
             if cutlass.const_expr(use_covars):
@@ -715,7 +720,7 @@ def _proj_3dgs_adam_kernel(
     viewmat: cute.Tensor,
     K: cute.Tensor,
     opa_in: cute.Tensor,
-    radii: cute.Tensor,  # [N*2] i32 or vis_words [cdiv(N,32)] i32
+    radii: cute.Tensor,  # [C*N*2] i32 or vis_words [C*n_vis_words] i32
     conics: cute.Tensor,
     v_means2d: cute.Tensor,
     v_conics: cute.Tensor,
@@ -724,11 +729,14 @@ def _proj_3dgs_adam_kernel(
     n_active: cute.Tensor,  # and the seed of the rounding
     g_means: cute.Tensor,
     g_opa: cute.Tensor,
+    n_cams: int,
     n_gauss: int,
+    n_vis_words: int,
     width: int,
     height: int,
     eps2d: float,
     calc_comp: cutlass.Constexpr,
+    reduce_opa: cutlass.Constexpr,
     has_vis_words: cutlass.Constexpr,
     has_scale_reg: cutlass.Constexpr,
     scale_reg: float,
@@ -738,20 +746,25 @@ def _proj_3dgs_adam_kernel(
     one_m_b2: float,
     eps: float,
 ):
-    """Fused single-camera pinhole 3DGS projection backward + in-place quats/scales Adam."""
+    """Fused multi-camera pinhole 3DGS projection backward + in-place quats/scales Adam."""
     tid, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     i = bidx * 256 + tid
     n_act = cute.min(cute.max(n_active[0], cutlass.Int32(0)), cutlass.Int32(n_gauss))
     seed = n_active[1]
     if i < n_act:
-        vis = False
-        if cutlass.const_expr(has_vis_words):
-            w_vis = cutlass.Uint32(radii[i >> 5])
-            vis = ((w_vis >> cutlass.Uint32(i & 31)) & cutlass.Uint32(1)) != cutlass.Uint32(0)
-        else:
-            rx, ry = _ld_global_v2_i32(radii.iterator + i * 2)
-            vis = rx > 0 and ry > 0
+        any_vis = False
+        c_v = cutlass.Int32(0)
+        while c_v < n_cams and not any_vis:
+            if cutlass.const_expr(has_vis_words):
+                w_vis = cutlass.Uint32(radii[c_v * n_vis_words + (i >> 5)])
+                any_vis = ((w_vis >> cutlass.Uint32(i & 31)) & cutlass.Uint32(1)) != cutlass.Uint32(
+                    0
+                )
+            else:
+                rx_v, ry_v = _ld_global_v2_i32(radii.iterator + (c_v * n_gauss + i) * 2)
+                any_vis = rx_v > 0 and ry_v > 0
+            c_v += 1
 
         z0 = cute.Float32(0.0)
         gqw = z0
@@ -761,218 +774,245 @@ def _proj_3dgs_adam_kernel(
         gsx = z0
         gsy = z0
         gsz = z0
+        g_op_acc = z0
 
-        if vis:
-            vu, vv = _ld_global_v2_f32(v_means2d.iterator + i * 2)
+        if any_vis:
             i3 = i * 3
-            vc0 = v_conics[i3]
-            vc1_in = v_conics[i3 + 1]
-            vc2 = v_conics[i3 + 2]
-            v_comp_in = v_opacities[i] if cutlass.const_expr(calc_comp) else z0
-            has_any = (
-                vu != z0
-                or vv != z0
-                or vc0 != z0
-                or vc1_in != z0
-                or vc2 != z0
-                or (cutlass.const_expr(calc_comp) and v_comp_in != z0)
+            mx = means[i3]
+            my = means[i3 + 1]
+            mz = means[i3 + 2]
+            qw, qx, qy, qz = _ld_global_v4_f32(p_quats.iterator + i * 4)
+            q_n2 = half2.ffma(qw, qw, half2.ffma(qx, qx, half2.ffma(qy, qy, half2.fmul(qz, qz))))
+            q_inv = cute.rsqrt(cute.max(q_n2, cute.Float32(1e-12)))
+            w = qw * q_inv
+            x = qx * q_inv
+            y = qy * q_inv
+            z = qz * q_inv
+            sx = cute.exp(p_scales[i3])
+            sy = cute.exp(p_scales[i3 + 1])
+            sz = cute.exp(p_scales[i3 + 2])
+            q00, q01, q02, q10, q11, q12, q20, q21, q22 = _quat_to_rot_unit(w, x, y, z)
+            s00, s01, s02, s11, s12, s22 = _cov_from_rot_scale(
+                q00, q01, q02, q10, q11, q12, q20, q21, q22, sx, sy, sz
             )
-            if not has_any:
-                g_means[i3] = z0
-                g_means[i3 + 1] = z0
-                g_means[i3 + 2] = z0
-                if cutlass.const_expr(calc_comp):
-                    g_opa[i] = z0
-            else:
-                R00 = viewmat[0]
-                R01 = viewmat[1]
-                R02 = viewmat[2]
-                t0 = viewmat[3]
-                R10 = viewmat[4]
-                R11 = viewmat[5]
-                R12 = viewmat[6]
-                t1 = viewmat[7]
-                R20 = viewmat[8]
-                R21 = viewmat[9]
-                R22 = viewmat[10]
-                t2 = viewmat[11]
+            sig_op = _sigmoid(opa_in[i]) if cutlass.const_expr(calc_comp) else z0
 
-                mx = means[i3]
-                my = means[i3 + 1]
-                mz = means[i3 + 2]
-                tx = R00 * mx + R01 * my + R02 * mz + t0
-                ty = R10 * mx + R11 * my + R12 * mz + t1
-                tz = R20 * mx + R21 * my + R22 * mz + t2
+            gm0 = z0
+            gm1 = z0
+            gm2 = z0
+            vs00 = z0
+            vs01 = z0
+            vs02 = z0
+            vs11 = z0
+            vs12 = z0
+            vs22 = z0
+            any_grad = False
 
-                qw, qx, qy, qz = _ld_global_v4_f32(p_quats.iterator + i * 4)
-                q_n2 = half2.ffma(
-                    qw, qw, half2.ffma(qx, qx, half2.ffma(qy, qy, half2.fmul(qz, qz)))
-                )
-                q_inv = cute.rsqrt(cute.max(q_n2, cute.Float32(1e-12)))
-                w = qw * q_inv
-                x = qx * q_inv
-                y = qy * q_inv
-                z = qz * q_inv
-                sx = cute.exp(p_scales[i3])
-                sy = cute.exp(p_scales[i3 + 1])
-                sz = cute.exp(p_scales[i3 + 2])
-                r00, r01, r02, r10, r11, r12, r20, r21, r22 = _quat_to_rot_unit(w, x, y, z)
-                m00, m01, m02 = r00 * sx, r01 * sy, r02 * sz
-                m10, m11, m12 = r10 * sx, r11 * sy, r12 * sz
-                m20, m21, m22 = r20 * sx, r21 * sy, r22 * sz
-                s00 = m00 * m00 + m01 * m01 + m02 * m02
-                s01 = m00 * m10 + m01 * m11 + m02 * m12
-                s02 = m00 * m20 + m01 * m21 + m02 * m22
-                s11 = m10 * m10 + m11 * m11 + m12 * m12
-                s12 = m10 * m20 + m11 * m21 + m12 * m22
-                s22 = m20 * m20 + m21 * m21 + m22 * m22
-
-                a00 = R00 * s00 + R01 * s01 + R02 * s02
-                a01 = R00 * s01 + R01 * s11 + R02 * s12
-                a02 = R00 * s02 + R01 * s12 + R02 * s22
-                a10 = R10 * s00 + R11 * s01 + R12 * s02
-                a11 = R10 * s01 + R11 * s11 + R12 * s12
-                a12 = R10 * s02 + R11 * s12 + R12 * s22
-                a20 = R20 * s00 + R21 * s01 + R22 * s02
-                a21 = R20 * s01 + R21 * s11 + R22 * s12
-                a22 = R20 * s02 + R21 * s12 + R22 * s22
-
-                cc00 = a00 * R00 + a01 * R01 + a02 * R02
-                cc01 = a00 * R10 + a01 * R11 + a02 * R12
-                cc02 = a00 * R20 + a01 * R21 + a02 * R22
-                cc11 = a10 * R10 + a11 * R11 + a12 * R12
-                cc12 = a10 * R20 + a11 * R21 + a12 * R22
-                cc22 = a20 * R20 + a21 * R21 + a22 * R22
-
-                fx = K[0]
-                fy = K[4]
-                cx = K[2]
-                cy = K[5]
-                safe_tz = tz if cute.abs(tz) > cute.Float32(1e-8) else cute.Float32(1.0)
-                rz = _rcp_rn(safe_tz)
-                rz2 = rz * rz
-                inv_fx = _rcp_rn(fx)
-                inv_fy = _rcp_rn(fy)
-                tan_fovx = cute.Float32(0.5) * cute.Float32(width) * inv_fx
-                tan_fovy = cute.Float32(0.5) * cute.Float32(height) * inv_fy
-                lim_xp = (cute.Float32(width) - cx) * inv_fx + cute.Float32(0.3) * tan_fovx
-                lim_xn = cx * inv_fx + cute.Float32(0.3) * tan_fovx
-                lim_yp = (cute.Float32(height) - cy) * inv_fy + cute.Float32(0.3) * tan_fovy
-                lim_yn = cy * inv_fy + cute.Float32(0.3) * tan_fovy
-                rx_ratio = tx * rz
-                ry_ratio = ty * rz
-                tx_in = rx_ratio >= -lim_xn and rx_ratio <= lim_xp
-                ty_in = ry_ratio >= -lim_yn and ry_ratio <= lim_yp
-                tx_c = tz * cute.min(cute.max(rx_ratio, -lim_xn), lim_xp)
-                ty_c = tz * cute.min(cute.max(ry_ratio, -lim_yn), lim_yp)
-                j00 = fx * rz
-                j02 = -fx * tx_c * rz2
-                j11 = fy * rz
-                j12 = -fy * ty_c * rz2
-
-                b00 = j00 * cc00 + j02 * cc02
-                b01 = j00 * cc01 + j02 * cc12
-                b02 = j00 * cc02 + j02 * cc22
-                b10 = j11 * cc01 + j12 * cc02
-                b11 = j11 * cc11 + j12 * cc12
-                b12 = j11 * cc12 + j12 * cc22
-
-                # 1. Backward through conics = inv(cov2d + eps2d * I)
-                c0 = conics[i3]
-                c1 = conics[i3 + 1]
-                c2 = conics[i3 + 2]
-                vc1 = cute.Float32(0.5) * vc1_in
-                t00 = _conic_dot(c0, vc0, c1, vc1, True)
-                t01 = _conic_dot(c0, vc1, c1, vc2, True)
-                t10 = _conic_dot(c1, vc0, c2, vc1, True)
-                t11 = _conic_dot(c1, vc1, c2, vc2, True)
-                v_cov2d_00 = -_conic_dot(t00, c0, t01, c1, True)
-                v_cov2d_01 = -_conic_dot(t00, c1, t01, c2, True)
-                v_cov2d_11 = -_conic_dot(t10, c1, t11, c2, True)
-
-                if cutlass.const_expr(calc_comp):
-                    v00 = b00 * j00 + b02 * j02
-                    v01 = b01 * j11 + b02 * j12
-                    v11 = b11 * j11 + b12 * j12
-                    c00_b = v00 + eps2d
-                    c11_b = v11 + eps2d
-                    det_b = c00_b * c11_b - v01 * v01
-                    det_o = v00 * v11 - v01 * v01
-                    ratio = det_o / cute.max(det_b, cute.Float32(1e-12))
-                    c_mc2 = cute.Float32(MIN_COMPENSATION * MIN_COMPENSATION)
-                    comp_v = cute.sqrt(cute.max(ratio, c_mc2))
-                    sig_op = _sigmoid(opa_in[i])
-                    v_comp_eff = v_comp_in * sig_op
-                    g_opa[i] = v_comp_in * comp_v
-                    if ratio > c_mc2 and comp_v > z0:
-                        v_ratio = cute.Float32(0.5) * v_comp_eff / comp_v
-                        inv_db = _rcp_rn(det_b)
-                        v_do = v_ratio * inv_db
-                        v_db = -v_ratio * det_o * inv_db * inv_db
-                        v_cov2d_00 += v_do * v11 + v_db * c11_b
-                        v_cov2d_11 += v_do * v00 + v_db * c00_b
-                        v_cov2d_01 += -(v_do + v_db) * v01
-
-                # 2. Backward through cov2d = J @ cov_c @ J^T
-                jt00 = j00 * v_cov2d_00
-                jt01 = j00 * v_cov2d_01
-                jt10 = j11 * v_cov2d_01
-                jt11 = j11 * v_cov2d_11
-                jt20 = j02 * v_cov2d_00 + j12 * v_cov2d_01
-                jt21 = j02 * v_cov2d_01 + j12 * v_cov2d_11
-
-                vcc00 = jt00 * j00
-                vcc01 = jt01 * j11
-                vcc02 = jt00 * j02 + jt01 * j12
-                vcc11 = jt11 * j11
-                vcc12 = jt10 * j02 + jt11 * j12
-                vcc22 = jt20 * j02 + jt21 * j12
-
-                vj00 = cute.Float32(2.0) * (v_cov2d_00 * b00 + v_cov2d_01 * b10)
-                vj02 = cute.Float32(2.0) * (v_cov2d_00 * b02 + v_cov2d_01 * b12)
-                vj11 = cute.Float32(2.0) * (v_cov2d_01 * b01 + v_cov2d_11 * b11)
-                vj12 = cute.Float32(2.0) * (v_cov2d_01 * b02 + v_cov2d_11 * b12)
-
-                # 3. Backward through means2d and J -> v_mean_c
-                vtx = fx * rz * vu
-                vty = fy * rz * vv
-                vtz = -(fx * tx * vu + fy * ty * vv) * rz2
-                vtz += -(fx * vj00 + fy * vj11) * rz2
-                vtz += cute.Float32(2.0) * (fx * tx_c * vj02 + fy * ty_c * vj12) * rz2 * rz
-                v_txc = -fx * rz2 * vj02
-                v_tyc = -fy * rz2 * vj12
-                if tx_in:
-                    vtx += v_txc
+            c = cutlass.Int32(0)
+            while c < n_cams:
+                vis_c = False
+                if cutlass.const_expr(has_vis_words):
+                    w_vis_c = cutlass.Uint32(radii[c * n_vis_words + (i >> 5)])
+                    vis_c = (
+                        (w_vis_c >> cutlass.Uint32(i & 31)) & cutlass.Uint32(1)
+                    ) != cutlass.Uint32(0)
                 else:
-                    vtz += v_txc * (tx_c * rz)
-                if ty_in:
-                    vty += v_tyc
-                else:
-                    vtz += v_tyc * (ty_c * rz)
+                    rx_c, ry_c = _ld_global_v2_i32(radii.iterator + (c * n_gauss + i) * 2)
+                    vis_c = rx_c > 0 and ry_c > 0
+                if vis_c:
+                    ci = c * n_gauss + i
+                    ci2 = ci * 2
+                    ci3 = ci * 3
+                    vu, vv = _ld_global_v2_f32(v_means2d.iterator + ci2)
+                    vc0 = v_conics[ci3]
+                    vc1_in = v_conics[ci3 + 1]
+                    vc2 = v_conics[ci3 + 2]
+                    v_comp_in = (
+                        v_opacities[ci] if cutlass.const_expr(calc_comp or reduce_opa) else z0
+                    )
+                    if cutlass.const_expr(reduce_opa and not calc_comp):
+                        g_op_acc = g_op_acc + v_comp_in
+                    has_any = (
+                        vu != z0
+                        or vv != z0
+                        or vc0 != z0
+                        or vc1_in != z0
+                        or vc2 != z0
+                        or (cutlass.const_expr(calc_comp) and v_comp_in != z0)
+                    )
+                    if has_any:
+                        any_grad = True
+                        vm_b = c * 16
+                        R00 = viewmat[vm_b]
+                        R01 = viewmat[vm_b + 1]
+                        R02 = viewmat[vm_b + 2]
+                        t0 = viewmat[vm_b + 3]
+                        R10 = viewmat[vm_b + 4]
+                        R11 = viewmat[vm_b + 5]
+                        R12 = viewmat[vm_b + 6]
+                        t1 = viewmat[vm_b + 7]
+                        R20 = viewmat[vm_b + 8]
+                        R21 = viewmat[vm_b + 9]
+                        R22 = viewmat[vm_b + 10]
+                        t2 = viewmat[vm_b + 11]
 
-                # 4. Backward through world_to_cam -> g_means
-                g_means[i3] = R00 * vtx + R10 * vty + R20 * vtz
-                g_means[i3 + 1] = R01 * vtx + R11 * vty + R21 * vtz
-                g_means[i3 + 2] = R02 * vtx + R12 * vty + R22 * vtz
+                        tx = R00 * mx + R01 * my + R02 * mz + t0
+                        ty = R10 * mx + R11 * my + R12 * mz + t1
+                        tz = R20 * mx + R21 * my + R22 * mz + t2
 
-                p00 = R00 * vcc00 + R10 * vcc01 + R20 * vcc02
-                p01 = R00 * vcc01 + R10 * vcc11 + R20 * vcc12
-                p02 = R00 * vcc02 + R10 * vcc12 + R20 * vcc22
-                p10 = R01 * vcc00 + R11 * vcc01 + R21 * vcc02
-                p11 = R01 * vcc01 + R11 * vcc11 + R21 * vcc12
-                p12 = R01 * vcc02 + R11 * vcc12 + R21 * vcc22
-                p20 = R02 * vcc00 + R12 * vcc01 + R22 * vcc02
-                p21 = R02 * vcc01 + R12 * vcc11 + R22 * vcc12
-                p22 = R02 * vcc02 + R12 * vcc12 + R22 * vcc22
+                        a00 = R00 * s00 + R01 * s01 + R02 * s02
+                        a01 = R00 * s01 + R01 * s11 + R02 * s12
+                        a02 = R00 * s02 + R01 * s12 + R02 * s22
+                        a10 = R10 * s00 + R11 * s01 + R12 * s02
+                        a11 = R10 * s01 + R11 * s11 + R12 * s12
+                        a12 = R10 * s02 + R11 * s12 + R12 * s22
+                        a20 = R20 * s00 + R21 * s01 + R22 * s02
+                        a21 = R20 * s01 + R21 * s11 + R22 * s12
+                        a22 = R20 * s02 + R21 * s12 + R22 * s22
 
-                vs00 = p00 * R00 + p01 * R10 + p02 * R20
-                vs01 = p00 * R01 + p01 * R11 + p02 * R21
-                vs02 = p00 * R02 + p01 * R12 + p02 * R22
-                vs11 = p10 * R01 + p11 * R11 + p12 * R21
-                vs12 = p10 * R02 + p11 * R12 + p12 * R22
-                vs22 = p20 * R02 + p21 * R12 + p22 * R22
+                        cc00 = a00 * R00 + a01 * R01 + a02 * R02
+                        cc01 = a00 * R10 + a01 * R11 + a02 * R12
+                        cc02 = a00 * R20 + a01 * R21 + a02 * R22
+                        cc11 = a10 * R10 + a11 * R11 + a12 * R12
+                        cc12 = a10 * R20 + a11 * R21 + a12 * R22
+                        cc22 = a20 * R20 + a21 * R21 + a22 * R22
 
-                q00, q01, q02, q10, q11, q12, q20, q21, q22 = _quat_to_rot_unit(w, x, y, z)
+                        k_b = c * 9
+                        fx = K[k_b]
+                        fy = K[k_b + 4]
+                        cx = K[k_b + 2]
+                        cy = K[k_b + 5]
+                        safe_tz = tz if cute.abs(tz) > cute.Float32(1e-8) else cute.Float32(1.0)
+                        rz = _rcp_rn(safe_tz)
+                        rz2 = rz * rz
+                        inv_fx = _rcp_rn(fx)
+                        inv_fy = _rcp_rn(fy)
+                        tan_fovx = cute.Float32(0.5) * cute.Float32(width) * inv_fx
+                        tan_fovy = cute.Float32(0.5) * cute.Float32(height) * inv_fy
+                        lim_xp = (cute.Float32(width) - cx) * inv_fx + cute.Float32(0.3) * tan_fovx
+                        lim_xn = cx * inv_fx + cute.Float32(0.3) * tan_fovx
+                        lim_yp = (cute.Float32(height) - cy) * inv_fy + cute.Float32(0.3) * tan_fovy
+                        lim_yn = cy * inv_fy + cute.Float32(0.3) * tan_fovy
+                        rx_ratio = tx * rz
+                        ry_ratio = ty * rz
+                        tx_in = rx_ratio >= -lim_xn and rx_ratio <= lim_xp
+                        ty_in = ry_ratio >= -lim_yn and ry_ratio <= lim_yp
+                        tx_c = tz * cute.min(cute.max(rx_ratio, -lim_xn), lim_xp)
+                        ty_c = tz * cute.min(cute.max(ry_ratio, -lim_yn), lim_yp)
+                        j00 = fx * rz
+                        j02 = -fx * tx_c * rz2
+                        j11 = fy * rz
+                        j12 = -fy * ty_c * rz2
+
+                        b00 = j00 * cc00 + j02 * cc02
+                        b01 = j00 * cc01 + j02 * cc12
+                        b02 = j00 * cc02 + j02 * cc22
+                        b10 = j11 * cc01 + j12 * cc02
+                        b11 = j11 * cc11 + j12 * cc12
+                        b12 = j11 * cc12 + j12 * cc22
+
+                        # 1. Backward through conics = inv(cov2d + eps2d * I)
+                        c0 = conics[ci3]
+                        c1 = conics[ci3 + 1]
+                        c2 = conics[ci3 + 2]
+                        vc1 = cute.Float32(0.5) * vc1_in
+                        t00 = _conic_dot(c0, vc0, c1, vc1, True)
+                        t01 = _conic_dot(c0, vc1, c1, vc2, True)
+                        t10 = _conic_dot(c1, vc0, c2, vc1, True)
+                        t11 = _conic_dot(c1, vc1, c2, vc2, True)
+                        v_cov2d_00 = -_conic_dot(t00, c0, t01, c1, True)
+                        v_cov2d_01 = -_conic_dot(t00, c1, t01, c2, True)
+                        v_cov2d_11 = -_conic_dot(t10, c1, t11, c2, True)
+
+                        if cutlass.const_expr(calc_comp):
+                            v00 = b00 * j00 + b02 * j02
+                            v01 = b01 * j11 + b02 * j12
+                            v11 = b11 * j11 + b12 * j12
+                            c00_b = v00 + eps2d
+                            c11_b = v11 + eps2d
+                            det_b = c00_b * c11_b - v01 * v01
+                            det_o = v00 * v11 - v01 * v01
+                            ratio = det_o / cute.max(det_b, cute.Float32(1e-12))
+                            c_mc2 = cute.Float32(MIN_COMPENSATION * MIN_COMPENSATION)
+                            comp_v = cute.sqrt(cute.max(ratio, c_mc2))
+                            v_comp_eff = v_comp_in * sig_op
+                            g_op_acc = g_op_acc + v_comp_in * comp_v
+                            if ratio > c_mc2 and comp_v > z0:
+                                v_ratio = cute.Float32(0.5) * v_comp_eff / comp_v
+                                inv_db = _rcp_rn(det_b)
+                                v_do = v_ratio * inv_db
+                                v_db = -v_ratio * det_o * inv_db * inv_db
+                                v_cov2d_00 += v_do * v11 + v_db * c11_b
+                                v_cov2d_11 += v_do * v00 + v_db * c00_b
+                                v_cov2d_01 += -(v_do + v_db) * v01
+
+                        # 2. Backward through cov2d = J @ cov_c @ J^T
+                        jt00 = j00 * v_cov2d_00
+                        jt01 = j00 * v_cov2d_01
+                        jt10 = j11 * v_cov2d_01
+                        jt11 = j11 * v_cov2d_11
+                        jt20 = j02 * v_cov2d_00 + j12 * v_cov2d_01
+                        jt21 = j02 * v_cov2d_01 + j12 * v_cov2d_11
+
+                        vcc00 = jt00 * j00
+                        vcc01 = jt01 * j11
+                        vcc02 = jt00 * j02 + jt01 * j12
+                        vcc11 = jt11 * j11
+                        vcc12 = jt10 * j02 + jt11 * j12
+                        vcc22 = jt20 * j02 + jt21 * j12
+
+                        vj00 = cute.Float32(2.0) * (v_cov2d_00 * b00 + v_cov2d_01 * b10)
+                        vj02 = cute.Float32(2.0) * (v_cov2d_00 * b02 + v_cov2d_01 * b12)
+                        vj11 = cute.Float32(2.0) * (v_cov2d_01 * b01 + v_cov2d_11 * b11)
+                        vj12 = cute.Float32(2.0) * (v_cov2d_01 * b02 + v_cov2d_11 * b12)
+
+                        # 3. Backward through means2d and J -> v_mean_c
+                        vtx = fx * rz * vu
+                        vty = fy * rz * vv
+                        vtz = -(fx * tx * vu + fy * ty * vv) * rz2
+                        vtz += -(fx * vj00 + fy * vj11) * rz2
+                        vtz += cute.Float32(2.0) * (fx * tx_c * vj02 + fy * ty_c * vj12) * rz2 * rz
+                        v_txc = -fx * rz2 * vj02
+                        v_tyc = -fy * rz2 * vj12
+                        if tx_in:
+                            vtx += v_txc
+                        else:
+                            vtz += v_txc * (tx_c * rz)
+                        if ty_in:
+                            vty += v_tyc
+                        else:
+                            vtz += v_tyc * (ty_c * rz)
+
+                        # 4. Accumulate world-space means & covariance gradients across cameras
+                        gm0 = gm0 + (R00 * vtx + R10 * vty + R20 * vtz)
+                        gm1 = gm1 + (R01 * vtx + R11 * vty + R21 * vtz)
+                        gm2 = gm2 + (R02 * vtx + R12 * vty + R22 * vtz)
+
+                        p00 = R00 * vcc00 + R10 * vcc01 + R20 * vcc02
+                        p01 = R00 * vcc01 + R10 * vcc11 + R20 * vcc12
+                        p02 = R00 * vcc02 + R10 * vcc12 + R20 * vcc22
+                        p10 = R01 * vcc00 + R11 * vcc01 + R21 * vcc02
+                        p11 = R01 * vcc01 + R11 * vcc11 + R21 * vcc12
+                        p12 = R01 * vcc02 + R11 * vcc12 + R21 * vcc22
+                        p20 = R02 * vcc00 + R12 * vcc01 + R22 * vcc02
+                        p21 = R02 * vcc01 + R12 * vcc11 + R22 * vcc12
+                        p22 = R02 * vcc02 + R12 * vcc12 + R22 * vcc22
+
+                        vs00 = vs00 + (p00 * R00 + p01 * R10 + p02 * R20)
+                        vs01 = vs01 + (p00 * R01 + p01 * R11 + p02 * R21)
+                        vs02 = vs02 + (p00 * R02 + p01 * R12 + p02 * R22)
+                        vs11 = vs11 + (p10 * R01 + p11 * R11 + p12 * R21)
+                        vs12 = vs12 + (p10 * R02 + p11 * R12 + p12 * R22)
+                        vs22 = vs22 + (p20 * R02 + p21 * R12 + p22 * R22)
+                c += 1
+
+            g_means[i3] = gm0
+            g_means[i3 + 1] = gm1
+            g_means[i3 + 2] = gm2
+            if cutlass.const_expr(calc_comp or reduce_opa):
+                g_opa[i] = g_op_acc
+
+            if any_grad:
                 wq00 = vs00 * q00 + vs01 * q10 + vs02 * q20
                 wq10 = vs01 * q00 + vs11 * q10 + vs12 * q20
                 wq20 = vs02 * q00 + vs12 * q10 + vs22 * q20
@@ -1064,6 +1104,8 @@ def _proj_3dgs_adam_kernel(
                         eps,
                         seed,
                     )
+        elif cutlass.const_expr(calc_comp or reduce_opa):
+            g_opa[i] = z0
 
         if cutlass.const_expr(has_scale_reg):
             lr_s = lrs[1]
@@ -1114,11 +1156,14 @@ def launch_proj_3dgs_adam(
     g_means: cute.Tensor,
     g_opa: cute.Tensor,
     *,
+    n_cams: int,
     n_gauss: int,
+    n_vis_words: int,
     width: int,
     height: int,
     eps2d: float,
     calc_comp: cutlass.Constexpr,
+    reduce_opa: cutlass.Constexpr,
     has_vis_words: cutlass.Constexpr,
     has_scale_reg: cutlass.Constexpr,
     scale_reg: float,
@@ -1128,7 +1173,7 @@ def launch_proj_3dgs_adam(
     one_m_b2: float,
     eps: float,
 ):
-    if n_gauss > 0:
+    if n_gauss > 0 and n_cams > 0:
         _proj_3dgs_adam_kernel(
             means,
             p_quats,
@@ -1149,11 +1194,14 @@ def launch_proj_3dgs_adam(
             n_active,
             g_means,
             g_opa,
+            n_cams,
             n_gauss,
+            n_vis_words,
             width,
             height,
             eps2d,
             calc_comp,
+            reduce_opa,
             has_vis_words,
             has_scale_reg,
             scale_reg,

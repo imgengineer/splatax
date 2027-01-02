@@ -177,7 +177,12 @@ def project_3d(
         options.visible_only
         and options.color_carrier is not None
         and compact_layout
-        and (C == 1 or (options.projection_carriers is not None and projection_backend == "pallas"))
+        and (
+            C == 1
+            or (
+                options.projection_carriers is not None and projection_backend in ("pallas", "cute")
+            )
+        )
         and axis_name is None
         and not (options.camera_grad or options.alpha_grad)
         and config.depth is None
@@ -188,9 +193,21 @@ def project_3d(
         and grid.visible_only(projection_backend, means, coeffs, max_isects)
     )
 
+    can_defer_cute = (
+        projection_backend == "cute"
+        and not (ut or eval3d)
+        and axis_name is None
+        and not (options.camera_grad or options.direction_grad or options.alpha_grad)
+        and config.depth is None
+        and not config.info
+        and extras is None
+        and covariances is None
+        and lidar is None
+        and not (config.deterministic and C > 1)
+    )
     carriers = options.projection_carriers
     if not (
-        visible_only
+        (visible_only or can_defer_cute)
         and options.raw_activations
         and means2d_perturbation is not None
         and cameras.model == "pinhole"
@@ -207,7 +224,10 @@ def project_3d(
     if (
         visible_only
         and options.shN_gate is None
-        and (projection_backend == "cute" or options.active_sh_degree is not None)
+        and (
+            (projection_backend == "cute" and C == 1)
+            or (projection_backend == "pallas" and options.active_sh_degree is not None)
+        )
     ):
         pack_sh3 = pack_sh3_inputs(
             means,

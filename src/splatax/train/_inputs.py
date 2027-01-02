@@ -144,8 +144,10 @@ def step_spec(
     fuses_cameras = (
         not has_one_camera
         and not has_aux
-        and backend == "pallas"
-        and _fuses_cameras(config, step, capacity)
+        and (
+            (backend == "pallas" and _fuses_cameras(config, step, capacity))
+            or (backend == "cute" and _fuses_cameras_cute(config))
+        )
     )
     # The kernels of this back end take the degree as an argument.
     is_dynamic = (
@@ -215,6 +217,16 @@ def _fuses_cameras(config: TrainConfig, step: int, capacity: int) -> bool:
         # The words with a bit for each Gaussian must not contain two cameras.
         and capacity % 32 == 0
         and capacity >= _COMPACT_VIS_IDS_MIN
+    )
+
+
+def _fuses_cameras_cute(config: TrainConfig) -> bool:
+    """Whether the CuTe backend can fuse projection and quats/scales Adam across cameras."""
+    return (
+        config.method == "3dgs"
+        and config.sh_degree > 0
+        and not config.deterministic
+        and not jax.config.jax_enable_x64
     )
 
 

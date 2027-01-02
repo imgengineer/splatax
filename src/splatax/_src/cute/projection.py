@@ -329,7 +329,11 @@ def _proj_3dgs_bwd(
     hcon, vcon_a = _unpack_cot_f32(vcon)
     hcmp, vcomp_a = _unpack_cot_f32(vcomp)
     fuse_comp_opa = bool(defer_activation_bwd and calc_comp and hcmp)
-    g_op_pass = vcomp_a if (defer_activation_bwd and not calc_comp and hcmp) else None
+    g_op_pass = (
+        (vcomp_a if single_cam else jnp.sum(vcomp_a.reshape(B, C, N), axis=1).reshape(-1))
+        if (defer_activation_bwd and not calc_comp and hcmp)
+        else None
+    )
     if defer_activation_bwd:
         comp = jnp.zeros((1,), dtype=jnp.float32)
         if not calc_comp:
@@ -424,13 +428,9 @@ def fully_fused_projection_cute(
     if tile_count_spec is not None and not has_opa:
         raise ValueError("tile_count_spec requires opacities")
     if defer_activation_bwd and (
-        use_covars
-        or opacities is None
-        or C != 1
-        or B * N == 0
-        or opacities.shape != (*batch_shape, N)
+        use_covars or opacities is None or B * N == 0 or opacities.shape != (*batch_shape, N)
     ):
-        raise ValueError("defer_activation_bwd requires single-camera scales and opacities")
+        raise ValueError("defer_activation_bwd requires scales and opacities")
 
     if B * C * N == 0:
         out_b = (*batch_shape, C, N)
@@ -533,11 +533,13 @@ def fully_fused_projection_cute(
 
 @functools.lru_cache(maxsize=256)
 def _get_proj_3dgs_adam_call(
+    n_cams: int,
     n_gauss: int,
     width: int,
     height: int,
     eps2d: float,
     calc_comp: bool,
+    reduce_opa: bool,
     has_vis_words: bool,
     scale_reg: float,
     b1: float,
@@ -552,7 +554,7 @@ def _get_proj_3dgs_adam_call(
         compile_key=launch_proj_3dgs_adam,
         output_shape_dtype=(
             jax.ShapeDtypeStruct((n_gauss * 3,), jnp.float32),
-            jax.ShapeDtypeStruct((n_gauss if calc_comp else 1,), jnp.float32),
+            jax.ShapeDtypeStruct((n_gauss if (calc_comp or reduce_opa) else 1,), jnp.float32),
             jax.ShapeDtypeStruct((n_gauss * 4,), jnp.float32),
             jax.ShapeDtypeStruct((n_gauss * 3,), jnp.float32),
             *(
@@ -563,11 +565,14 @@ def _get_proj_3dgs_adam_call(
         input_output_aliases={1: 2, 2: 3, 3: 4, 4: 5, 5: 6, 6: 7},
         use_static_tensors=True,
         vmap_method="sequential",
+        n_cams=n_cams,
         n_gauss=n_gauss,
+        n_vis_words=(n_gauss + 31) // 32,
         width=width,
         height=height,
         eps2d=float(eps2d),
         calc_comp=calc_comp,
+        reduce_opa=reduce_opa,
         has_vis_words=has_vis_words,
         has_scale_reg=scale_reg > 0.0,
         scale_reg=float(scale_reg),
@@ -608,8 +613,11 @@ def _projection_adam_cute(
     n = int(params["means"].shape[0])
     if n == 0:
         return jnp.zeros((0, 3), jnp.float32), g_opacities, params, exp_avgs, exp_avg_sqs
+    n_cams = int(viewmats.size // 16)
+    n_vis_words = (n + 31) // 32
     eff_comp = bool(calc_comp and g_opacities is not None)
-    use_words = bool(vis_words is not None and int(vis_words.size) == (n + 31) // 32)
+    reduce_opa = bool(n_cams > 1 and g_opacities is not None)
+    use_words = bool(vis_words is not None and int(vis_words.size) == n_cams * n_vis_words)
     dummy = jnp.zeros((1,), dtype=jnp.float32)
     rad_arg = (
         vis_words.astype(jnp.int32).reshape(-1)
@@ -618,11 +626,13 @@ def _projection_adam_cute(
     )
     moments = [x[name] for name in ("quats", "scales") for x in (exp_avgs, exp_avg_sqs)]
     call = _get_proj_3dgs_adam_call(
+        n_cams,
         n,
         int(width),
         int(height),
         float(eps2d),
         eff_comp,
+        reduce_opa,
         use_words,
         float(scale_reg),
         float(b1),
@@ -643,14 +653,15 @@ def _projection_adam_cute(
         g_means2d.astype(jnp.float32).reshape(-1),
         g_conics.astype(jnp.float32).reshape(-1),
         g_opacities.astype(jnp.float32).reshape(-1)
-        if (eff_comp and g_opacities is not None)
+        if ((eff_comp or reduce_opa) and g_opacities is not None)
         else dummy,
         lrs.astype(jnp.float32).reshape(6),
         jnp.stack([jnp.asarray(x, jnp.int32).reshape(()) for x in (n_active, rounding_seed)]),
     )
-    g_op_out = (
-        gop.reshape(g_opacities.shape) if (eff_comp and g_opacities is not None) else g_opacities
-    )
+    if (eff_comp or reduce_opa) and g_opacities is not None:
+        g_op_out: Array | None = gop.reshape(n) if reduce_opa else gop.reshape(g_opacities.shape)
+    else:
+        g_op_out = g_opacities
     return (
         gm.reshape(n, 3),
         g_op_out,
