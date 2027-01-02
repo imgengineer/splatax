@@ -26,6 +26,7 @@ from ._ptx import (
     _ptx_ld_shared_i32,
     _ptx_rcp_approx,
     _ptx_rsqrt_approx,
+    _ptx_sqrt_approx,
     _ptx_st_shared_i32,
     _smem_addr_u32,
 )
@@ -571,7 +572,6 @@ def _build_eval_pair(
     f32,
     i1,
     k_st,
-    n_bn_st,
     n_pfac,
     n_sum_f,
     need_tf_vabg,
@@ -591,28 +591,8 @@ def _build_eval_pair(
         # Each hit already tests its own last contributor. A separate
         # per-pair branch duplicates the inactive gradient state.
         t_pair = [k_st[0], k_st[1]]
-        b_pair = [
-            k_st[2 : 2 + cdim],
-            k_st[2 + cdim : 2 + 2 * cdim],
-        ]
-        cur_off_st = 2 + 2 * cdim
-        bn_pair = (
-            [
-                k_st[cur_off_st : cur_off_st + 3],
-                k_st[cur_off_st + 3 : cur_off_st + 6],
-            ]
-            if eff_normal_grad
-            else [[], []]
-        )
-        cur_off_st += n_bn_st
-        rg_pair = (
-            [
-                k_st[cur_off_st : cur_off_st + 6],
-                k_st[cur_off_st + 6 : cur_off_st + 12],
-            ]
-            if compute_ray_grad
-            else [[], []]
-        )
+        bs_pair = [k_st[2], k_st[3]]
+        rg_pair = [k_st[4:10], k_st[10:16]] if compute_ray_grad else [[], []]
 
         any_p = c0_i1
         sum_acc = [c0_f32] * n_sum_f
@@ -623,22 +603,13 @@ def _build_eval_pair(
         pix_state_tys = [
             i1,
             f32,
-            *(
-                [f32]
-                * (
-                    cdim
-                    + (3 if eff_normal_grad else 0)
-                    + (6 if compute_ray_grad else 0)
-                    + n_sum_f
-                    + n_pfac
-                )
-            ),
+            f32,
+            *([f32] * ((6 if compute_ray_grad else 0) + n_sum_f + n_pfac)),
         ]
 
         for p in range(2):
             cur_t = t_pair[p]
-            cur_b = b_pair[p]
-            cur_bn = bn_pair[p]
+            cur_bs = bs_pair[p]
             cur_rg = rg_pair[p]
             rd0, rd1, rd2 = pix_rd[p]
             # Load rs00..rs22 row-by-row inline so 9 regs die before if_hit!
@@ -761,9 +732,7 @@ def _build_eval_pair(
                 ra = _ptx_rcp_approx(denom)
                 t_b = arith.mulf(cur_t, ra)
                 fac = arith.mulf(alpha, t_b)
-                va_t = arith.mulf(tf_vabgs[p], ra) if need_tf_vabg else c0_f32
 
-                buf_new: list[ir.Value] = []
                 hv0 = hv1 = hv2 = hd = c0_f32
                 s0_h = s1_h = s2_h = c0_f32
                 if use_hit_distance:
@@ -773,38 +742,19 @@ def _build_eval_pair(
                     hv0 = arith.mulf(arith.mulf(s0_h, grd0), t_hit)
                     hv1 = arith.mulf(arith.mulf(s1_h, grd1), t_hit)
                     hv2 = arith.mulf(arith.mulf(s2_h, grd2), t_hit)
-                    hd = math_d.sqrt(
+                    hd = _ptx_sqrt_approx(
                         math_d.fma(
                             hv0,
                             hv0,
                             math_d.fma(hv1, hv1, arith.mulf(hv2, hv2)),
                         )
                     )
+                dot_v = c0_f32
                 for c in range(cdim):
                     vr_c = pix_vrs[p][c]
-                    if use_hit_distance and c == cdim - 1:
-                        va_t = math_d.fma(
-                            arith.subf(
-                                arith.mulf(hd, t_b),
-                                arith.mulf(cur_b[c], ra),
-                            ),
-                            vr_c,
-                            va_t,
-                        )
-                        buf_new.append(math_d.fma(hd, fac, cur_b[c]))
-                    else:
-                        col_c = _ld_f(13 + c)
-                        va_t = math_d.fma(
-                            arith.subf(
-                                arith.mulf(col_c, t_b),
-                                arith.mulf(cur_b[c], ra),
-                            ),
-                            vr_c,
-                            va_t,
-                        )
-                        buf_new.append(math_d.fma(col_c, fac, cur_b[c]))
+                    val_c = hd if (use_hit_distance and c == cdim - 1) else _ld_f(13 + c)
+                    dot_v = arith.mulf(val_c, vr_c) if c == 0 else math_d.fma(val_c, vr_c, dot_v)
 
-                bn_new: list[ir.Value] = []
                 avn_p: list[ir.Value] = []
                 if eff_normal_grad:
                     nr02 = _ld_f(nor_off)
@@ -820,23 +770,18 @@ def _build_eval_pair(
                         cm1_f32,
                         c1_f32,
                     )
-                    nvs = (
-                        arith.mulf(sign_n, nr02),
-                        arith.mulf(sign_n, nr12),
-                        arith.mulf(sign_n, nr22),
+                    n_dot_v = math_d.fma(
+                        nr02,
+                        pix_vns[p][0],
+                        math_d.fma(nr12, pix_vns[p][1], arith.mulf(nr22, pix_vns[p][2])),
                     )
-                    for j in range(3):
-                        va_t = math_d.fma(
-                            arith.subf(
-                                arith.mulf(nvs[j], t_b),
-                                arith.mulf(cur_bn[j], ra),
-                            ),
-                            pix_vns[p][j],
-                            va_t,
-                        )
-                        bn_new.append(math_d.fma(nvs[j], fac, cur_bn[j]))
+                    dot_v = math_d.fma(sign_n, n_dot_v, dot_v)
                     sn_fac = arith.mulf(sign_n, fac)
                     avn_p = [arith.mulf(sn_fac, pix_vns[p][j]) for j in range(3)]
+
+                tf_sub_bs = arith.subf(tf_vabgs[p], cur_bs) if need_tf_vabg else arith.negf(cur_bs)
+                va_t = math_d.fma(t_b, dot_v, arith.mulf(tf_sub_bs, ra))
+                bs_new = math_d.fma(fac, dot_v, cur_bs)
 
                 unclamped = arith.cmpf(arith.CmpFPredicate.OLE, raw_a, c_max_alpha)
                 va_m = arith.select(unclamped, va_t, c0_f32)
@@ -1031,22 +976,19 @@ def _build_eval_pair(
                     [
                         c1_i1,
                         t_b,
-                        *buf_new,
-                        *bn_new,
+                        bs_new,
                         *rg_new,
                         *new_sum,
                         *pfac_p,
                     ]
                 )
             with ir.InsertionPoint(if_hit.else_block):
-                bn_v = cur_bn if eff_normal_grad else []
                 rg_v = cur_rg if compute_ray_grad else []
                 scf.yield_(
                     [
                         c0_i1 if p == 0 else any_p,
                         cur_t,
-                        *cur_b,
-                        *bn_v,
+                        cur_bs,
                         *rg_v,
                         *([c0_f32] * n_sum_f if p == 0 else sum_acc),
                         *([c0_f32] * n_pfac),
@@ -1058,20 +1000,16 @@ def _build_eval_pair(
             ri_p += 1
             t_pair[p] = pr[ri_p]
             ri_p += 1
-            b_pair[p] = pr[ri_p : ri_p + cdim]
-            ri_p += cdim
-            if eff_normal_grad:
-                bn_pair[p] = pr[ri_p : ri_p + 3]
-                ri_p += 3
+            bs_pair[p] = pr[ri_p]
+            ri_p += 1
             if compute_ray_grad:
                 rg_pair[p] = pr[ri_p : ri_p + 6]
                 ri_p += 6
             sum_acc = pr[ri_p : ri_p + n_sum_f]
             pfac_pair[p] = pr[ri_p + n_sum_f :]
 
-        bn_out = [*bn_pair[0], *bn_pair[1]] if eff_normal_grad else []
         rg_out = [*rg_pair[0], *rg_pair[1]] if compute_ray_grad else []
-        state = [*t_pair, *b_pair[0], *b_pair[1], *bn_out, *rg_out]
+        state = [*t_pair, *bs_pair, *rg_out]
         return any_p, state, sum_acc, pfac_pair[0], pfac_pair[1]
 
     return _eval_pair

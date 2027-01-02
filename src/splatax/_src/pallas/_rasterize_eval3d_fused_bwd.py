@@ -791,10 +791,9 @@ def _backward_eval3d_pallas_fused(
                     warp=warp,
                 )
 
-                # Carry floats: [T0, T1, *buf0, *buf1, *(bn0..2 p0, p1), *(gro0..2, grd0..2 p0, p1)]
-                n_bn_st = 6 if eff_normal_grad else 0
+                # Carry floats: [T0, T1, bs0, bs1, *(gro0..2, grd0..2 p0, p1)]
                 n_rg_st = 12 if compute_ray_grad else 0
-                st_f_cnt = 2 + 2 * cdim + n_bn_st + n_rg_st
+                st_f_cnt = 4 + n_rg_st
                 in_tys = [f32] * st_f_cnt
                 seg_top = (
                     arith.minsi(block_max_last, arith.subi(seg_end, c1_i32))
@@ -831,14 +830,13 @@ def _backward_eval3d_pallas_fused(
                             arith.addi(wx, lx0),
                         )
                         lpix1 = arith.addi(lpix0, c1_i32)
-                        p_in_cnt = len(ch_want)
                         p_res: list[list[ir.Value]] = []
                         for p, (pix_p, lpix_p) in enumerate(((pix0_idx, lpix0), (pix1_idx, lpix1))):
                             need_ck = arith.andi(
                                 is_int_seg,
                                 arith.cmpi(arith.CmpIPredicate.sge, pix_lasts[p], seg_end),
                             )
-                            if_cp = scf.IfOp(need_ck, [f32] * p_in_cnt, has_else=True)
+                            if_cp = scf.IfOp(need_ck, [f32, f32], has_else=True)
                             with ir.InsertionPoint(if_cp.then_block):
                                 loaded = _mlir_splitk_load_planes(
                                     ckpt_buf_ro_ir, ckpt_slot, lpix_p, n_ck_ch, ch_want
@@ -861,7 +859,7 @@ def _backward_eval3d_pallas_fused(
                                     if has_bg
                                     else arith.constant(idx_ty, 0)
                                 )
-                                ib: list[ir.Value] = []
+                                ib_s = c0_f32
                                 for c in range(cdim):
                                     out_c = memref_d.load(
                                         out_rgb_ro_ir,
@@ -884,8 +882,12 @@ def _backward_eval3d_pallas_fused(
                                             ],
                                         )
                                         out_c = arith.subf(out_c, arith.mulf(pix_tfs[p], bg_c))
-                                    ib.append(arith.subf(out_c, ck_acc[c]))
-                                ibn: list[ir.Value] = []
+                                    diff_c = arith.subf(out_c, ck_acc[c])
+                                    ib_s = (
+                                        arith.mulf(diff_c, pix_vrs[p][c])
+                                        if c == 0
+                                        else math_d.fma(diff_c, pix_vrs[p][c], ib_s)
+                                    )
                                 if eff_normal_grad:
                                     assert out_nor_ro_ir is not None
                                     p3 = arith.muli(pix_p, arith.constant(idx_ty, 3))
@@ -898,20 +900,19 @@ def _backward_eval3d_pallas_fused(
                                                 else arith.addi(p3, arith.constant(idx_ty, j))
                                             ],
                                         )
-                                        ibn.append(arith.subf(on_j, ck_nor[j]))
-                                scf.yield_([ck_t, *ib, *ibn])
+                                        ib_s = math_d.fma(
+                                            arith.subf(on_j, ck_nor[j]), pix_vns[p][j], ib_s
+                                        )
+                                scf.yield_([ck_t, ib_s])
                             with ir.InsertionPoint(if_cp.else_block):
-                                scf.yield_([pix_tfs[p], *([c0_f32] * (p_in_cnt - 1))])
+                                scf.yield_([pix_tfs[p], c0_f32])
                             p_res.append(list(if_cp.results))
                         init_floats: list[ir.Value] = [
                             p_res[0][0],
                             p_res[1][0],
-                            *p_res[0][1 : 1 + cdim],
-                            *p_res[1][1 : 1 + cdim],
+                            p_res[0][1],
+                            p_res[1][1],
                         ]
-                        if eff_normal_grad:
-                            init_floats.extend(p_res[0][1 + cdim : 4 + cdim])
-                            init_floats.extend(p_res[1][1 + cdim : 4 + cdim])
                         if compute_ray_grad:
                             init_floats.extend([c0_f32] * n_rg_st)
                     else:
@@ -1060,7 +1061,6 @@ def _backward_eval3d_pallas_fused(
                                         f32=f32,
                                         i1=i1,
                                         k_st=k_st,
-                                        n_bn_st=n_bn_st,
                                         n_pfac=n_pfac,
                                         n_sum_f=n_sum_f,
                                         need_tf_vabg=need_tf_vabg,
