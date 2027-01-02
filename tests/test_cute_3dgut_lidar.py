@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""P1.1 GPU kernel parity and gradient tests (3DGUT UT projection, Spinning LiDAR, Eval3D)."""
+"""CuTe GPU kernel parity and gradient tests (3DGUT UT projection, Spinning LiDAR, Eval3D)."""
 
 from __future__ import annotations
 

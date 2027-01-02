@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""P3 tests: shard_map and vmap of the kernels, K-means memory, compressed PLY files, and packaging."""
+"""Tests for shard_map and vmap of the kernels, K-means memory, compressed PLY files, and packaging."""
 
 from __future__ import annotations
 

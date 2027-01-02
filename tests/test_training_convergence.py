@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 splatax contributors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""P2.3 multi-step convergence quality regression tests (3DGS, 2DGS, 3DGUT)."""
+"""Multi-step convergence quality regression tests (3DGS, 2DGS, 3DGUT)."""
 
 from __future__ import annotations
 

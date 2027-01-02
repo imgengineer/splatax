@@ -28,10 +28,10 @@
 .. code-block:: bash
 
    # 训练步、预留行的数组、评估与图像加载
-   uv run pytest tests/test_p1_trainer.py -v
+   uv run pytest tests/test_trainer_steps.py -v
 
    # COLMAP 相机模型、EndoNeRF、检查点、位姿与外观优化
-   uv run pytest tests/test_p2_data_and_trainer.py -v
+   uv run pytest tests/test_colmap_cli_checkpoints.py -v
 
    # NVIDIA NCore v4 与旋转式激光雷达
    uv run pytest tests/test_ncore_io.py -v

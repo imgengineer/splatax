@@ -32,10 +32,10 @@ Targeted Test Suites
 .. code-block:: bash
 
    # Training steps, padded arrays, evaluation, and the loading of images
-   uv run pytest tests/test_p1_trainer.py -v
+   uv run pytest tests/test_trainer_steps.py -v
 
    # COLMAP camera models, EndoNeRF, checkpoints, pose and appearance optimization
-   uv run pytest tests/test_p2_data_and_trainer.py -v
+   uv run pytest tests/test_colmap_cli_checkpoints.py -v
 
    # NVIDIA NCore v4 and spinning LiDARs
    uv run pytest tests/test_ncore_io.py -v
