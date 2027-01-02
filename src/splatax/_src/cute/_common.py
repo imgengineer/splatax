@@ -862,33 +862,6 @@ def _ld_shared_v2_f32(ptr, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _ex2_approx_f16x2(a, b, *, loc=None, ip=None):
-    """Compute ``(2^a, 2^b)`` via SM80+/PTX7.0+ ``ex2.approx.f16x2`` (caller clamps to [-20, 0])."""
-    f32_ty = cutlass.Float32.mlir_type
-    st_ty = ir.Type.parse("!llvm.struct<(f32, f32)>")
-    res = llvm.inline_asm(
-        st_ty,
-        [
-            cutlass.Float32(a).ir_value(loc=loc, ip=ip),
-            cutlass.Float32(b).ir_value(loc=loc, ip=ip),
-        ],
-        "{ .reg .b32 h0, h1; .reg .b16 lo, hi; "
-        "cvt.rn.f16x2.f32 h0, $3, $2; "
-        "ex2.approx.f16x2 h1, h0; "
-        "mov.b32 {lo, hi}, h1; "
-        "cvt.f32.f16 $0, lo; cvt.f32.f16 $1, hi; }",
-        "=f,=f,f,f",
-        has_side_effects=False,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        cutlass.Float32(llvm.extractvalue(f32_ty, res, [0], loc=loc, ip=ip)),
-        cutlass.Float32(llvm.extractvalue(f32_ty, res, [1], loc=loc, ip=ip)),
-    )
-
-
-@dsl_user_op
 def _ld_shared_v4_f32(ptr, *, loc=None, ip=None):
     """Load 4 float32s (16 bytes, 16-byte aligned) from shared memory via ld.shared.v4.f32.
 
