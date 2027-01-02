@@ -352,11 +352,25 @@ def _emit_tiles_pallas(
                 )
                 tw_m4 = arith.constant(i32, tile_width - 4)
                 c2_i32 = arith.constant(i32, 2)
+                multi_img = n_entries > n_gauss_per_img
 
                 def _emit_inline_mask(
                     raw_v: ir.Value, out_id_v: ir.Value, start_sl: ir.Value, store_f
                 ) -> None:
                     t0_v = arith.andi(raw_v, arith.constant(i32, 0x7FFF))
+                    if multi_img:
+                        flat_v = (
+                            memref_d.load(vidsr, [arith.index_cast(idx_ty, out_id_v)])
+                            if has_vids
+                            else out_id_v
+                        )
+                        img_v = arith.divui(flat_v, arith.constant(i32, n_gauss_per_img))
+                        cam_off = (
+                            img_v
+                            if tile_n_bits == 0
+                            else arith.shli(img_v, arith.constant(i32, tile_n_bits))
+                        )
+                        t0_v = arith.addi(t0_v, cam_off)
                     mask_v = arith.andi(
                         arith.shrui(raw_v, arith.constant(i32, 15)), arith.constant(i32, 0xFFFF)
                     )

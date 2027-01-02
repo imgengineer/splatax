@@ -71,7 +71,6 @@ def should_use_inline_meta_3dgs(
     return (
         use_accutile
         and not x64
-        and n_imgs_total == 1
         and tile_width * tile_height <= 32767
         and num_tile_keys <= 65534
         and sort
