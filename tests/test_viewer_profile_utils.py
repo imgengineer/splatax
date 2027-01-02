@@ -231,6 +231,49 @@ def test_viewer_camera_initial_renderer_server_and_main(tmp_path, monkeypatch, c
     assert "http://127.0.0.1:8123" in capsys.readouterr().out
 
 
+def test_viewer_modes_fast_inference_and_validation(tmp_path, monkeypatch, capsys):
+    """SplatViewRenderer supports 2DGS, antialiasing, and packed FP16 fast inference."""
+    cam = _tiny_cam(16, 16)
+    gaussians = _tiny_gaussians(sh_degree=3)
+
+    for kwargs in (
+        {"method": "2dgs"},
+        {"method": "3dgs", "antialiased": True},
+        {"method": "3dgs", "fast_inference": True},
+        {"method": "3dgs", "fast_inference": True, "sh_compression": "32b"},
+    ):
+        r = viewer.SplatViewRenderer(gaussians, **kwargs)
+        for mode in viewer.VIEW_MODES:
+            img = r.render(cam, mode=mode)
+            assert img.shape == (16, 16, 3) and img.dtype == np.uint8
+
+    # Packed RGB & Alpha closely match the standard FP32 3DGS renderer.
+    ref = viewer.SplatViewRenderer(gaussians)
+    fast = viewer.SplatViewRenderer(gaussians, fast_inference=True)
+    for mode in ("RGB", "Alpha"):
+        diff = np.abs(
+            fast.render(cam, mode=mode).astype(np.int32)
+            - ref.render(cam, mode=mode).astype(np.int32)
+        )
+        assert diff.max() <= 3, mode
+
+    with pytest.raises(ValueError, match="method must be one of"):
+        viewer.SplatViewRenderer(gaussians, method="3dgut")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="antialiased requires method='3dgs'"):
+        viewer.SplatViewRenderer(gaussians, method="2dgs", antialiased=True)
+    with pytest.raises(ValueError, match="fast_inference requires method='3dgs'"):
+        viewer.SplatViewRenderer(gaussians, method="2dgs", fast_inference=True)
+    with pytest.raises(ValueError, match="fast_inference does not support antialiased"):
+        viewer.SplatViewRenderer(gaussians, antialiased=True, fast_inference=True)
+    with pytest.raises(ValueError, match="sh_compression requires fast_inference"):
+        viewer.SplatViewRenderer(gaussians, sh_compression="32b")
+
+    monkeypatch.setattr(viewer, "load_ply", lambda p: gaussians)
+    with pytest.raises(SystemExit):
+        viewer.main([str(tmp_path / "m.ply"), "--mode", "2dgs", "--antialiased"])
+    assert "antialiased requires method='3dgs'" in capsys.readouterr().err
+
+
 # ---------------------------------------------------------------------------
 # splatax.profile
 # ---------------------------------------------------------------------------

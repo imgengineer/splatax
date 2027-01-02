@@ -15,7 +15,7 @@
    * - ``splatax-train``
      - 在 COLMAP 场景上训练，评估留出的视角，保存检查点和 ``.ply`` 文件（:func:`splatax.train.main`）。见 :doc:`../examples/colmap`。
    * - ``splatax-view``
-     - 在浏览器中显示 ``.ply`` 文件的颜色、深度或不透明度。``examples/simple_viewer.py`` 还可以用 2DGS、3DGUT 和 :mod:`splatax.inference` 渲染。
+     - 在浏览器中显示 ``.ply`` 文件的颜色、深度或不透明度，支持 3DGS/2DGS（``--mode``）、抗锯齿（``--antialiased``）与 :mod:`splatax.inference` 高速 FP16 推理（``--fast-inference``）。``examples/simple_viewer.py`` 还支持 3DGUT。
    * - ``splatax-profile``
      - 对一次事先保存了参数的 :func:`splatax.render` 调用计时（:func:`splatax.profile.main`）。
 

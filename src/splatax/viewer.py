@@ -12,7 +12,7 @@ import traceback
 from pathlib import Path
 from threading import Event, Lock
 from time import perf_counter
-from typing import NamedTuple
+from typing import Literal, NamedTuple, get_args
 
 import jax
 import jax.numpy as jnp
@@ -20,14 +20,18 @@ import numpy as np
 import viser
 import viser.transforms as tf
 
+from . import inference
 from ._src.cameras import Cameras
 from .data._colmap import ColmapDataset, ColmapParser, load_colmap_images
 from .data._loading import ColmapCamera
 from .gaussians import Gaussians
+from .inference._sh_codec import SHCompression
 from .io._ply import load_ply
 from .rendering import RenderConfig
 from .rendering._capacity import render_compiled
 from .rendering._render import render_view
+
+ViewerMethod = Literal["3dgs", "2dgs"]
 
 RESOLUTIONS: dict[str, tuple[int, int]] = {
     "640x360": (640, 360),
@@ -118,15 +122,51 @@ def _render_screen(x: tuple[Gaussians, Cameras], config: RenderConfig, mode: str
 class SplatViewRenderer:
     """Renders a model for a :class:`ColmapCamera` to uint8 RGB."""
 
-    def __init__(self, gaussians: Gaussians) -> None:
+    def __init__(
+        self,
+        gaussians: Gaussians,
+        *,
+        method: ViewerMethod = "3dgs",
+        antialiased: bool = False,
+        fast_inference: bool = False,
+        sh_compression: SHCompression = "none",
+    ) -> None:
+        if method not in get_args(ViewerMethod):
+            raise ValueError(f"method must be one of {get_args(ViewerMethod)}, got {method!r}")
+        if antialiased and method != "3dgs":
+            raise ValueError("antialiased requires method='3dgs'")
+        if fast_inference and method != "3dgs":
+            raise ValueError("fast_inference requires method='3dgs'")
+        if fast_inference and antialiased:
+            raise ValueError("fast_inference does not support antialiased=True")
+        if sh_compression != "none" and not fast_inference:
+            raise ValueError("sh_compression requires fast_inference=True")
         self.gaussians = gaussians
+        self.method: ViewerMethod = method
+        self.antialiased = bool(antialiased)
+        self.fast_inference = bool(fast_inference)
+        self.sh_compression: SHCompression = sh_compression
         self.sh_degree = gaussians.sh_degree
         self.num_gaussians = gaussians.num_gaussians
+        self.packed = (
+            inference.pack(gaussians, sh_compression=sh_compression) if fast_inference else None
+        )
 
     def render(self, camera: ColmapCamera, mode: str = "RGB") -> np.ndarray:
-        config = RenderConfig()
+        if self.packed is not None and mode in ("RGB", "Alpha"):
+            rgbt = np.asarray(
+                inference.render(
+                    self.packed, camera.to_cameras(), RenderConfig(), dtype=jnp.float16
+                ).rgbt[0],
+                dtype=np.float32,
+            )
+            img = rgbt[..., :3] if mode == "RGB" else np.repeat(1.0 - rgbt[..., 3:4], 3, axis=-1)
+            return np.clip(np.rint(img * 255.0), 0.0, 255.0).astype(np.uint8)
+        config = RenderConfig(method=self.method, antialiased=self.antialiased)
         if mode == "Expected Depth":
-            config = RenderConfig(color=False, depth="expected")
+            config = RenderConfig(
+                method=self.method, antialiased=self.antialiased, color=False, depth="expected"
+            )
         x = (self.gaussians, camera.to_cameras())
         return np.asarray(render_compiled(_render_screen, x, config, mode).image)
 
@@ -155,9 +195,16 @@ class Viewer:
         server.initial_camera.fov = fov
         server.initial_camera.near = 0.2
         server.initial_camera.far = 1000.0
-        server.gui.add_markdown(
-            f"**{renderer.num_gaussians:,} Gaussians** · SH{renderer.sh_degree}"
-        )
+        tags = [f"**{renderer.num_gaussians:,} Gaussians**", f"SH{renderer.sh_degree}"]
+        if renderer.method != "3dgs":
+            tags.append(renderer.method.upper())
+        if renderer.antialiased:
+            tags.append("AA")
+        if renderer.fast_inference:
+            tags.append(
+                f"FP16 ({renderer.sh_compression})" if renderer.sh_compression != "none" else "FP16"
+            )
+        server.gui.add_markdown(" · ".join(tags))
 
         @server.on_client_connect
         def connect(client):
@@ -255,10 +302,41 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--resolution", choices=tuple(RESOLUTIONS), default="1280x720")
+    parser.add_argument(
+        "--mode",
+        choices=get_args(ViewerMethod),
+        default="3dgs",
+        help="Renderer mode (default: 3dgs)",
+    )
+    parser.add_argument(
+        "--antialiased",
+        action="store_true",
+        help="Enable Mip-Splatting antialiasing (3dgs only)",
+    )
+    parser.add_argument(
+        "--fast-inference",
+        action="store_true",
+        help="Pack the model with splatax.inference for faster FP16 RGB/Alpha rendering (3dgs only)",
+    )
+    parser.add_argument(
+        "--sh-compression",
+        choices=get_args(SHCompression),
+        default="none",
+        help="SH3 compression mode for --fast-inference (default: none)",
+    )
     args = parser.parse_args(argv)
 
     gaussians = load_ply(args.model)
-    renderer = SplatViewRenderer(gaussians)
+    try:
+        renderer = SplatViewRenderer(
+            gaussians,
+            method=args.mode,
+            antialiased=args.antialiased,
+            fast_inference=args.fast_inference,
+            sh_compression=args.sh_compression,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     initial = initial_view(gaussians, args.scene, args.images, args.normalize)
     server = viser.ViserServer(host=args.host, port=args.port, label="splatax", verbose=False)
     print(f"Viewer: http://{args.host}:{server.get_port()}", flush=True)

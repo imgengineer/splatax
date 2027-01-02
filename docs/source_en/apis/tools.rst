@@ -16,8 +16,9 @@ Installing ``splatax`` adds three commands. Each of them lists its options with 
      - Trains on a COLMAP scene, evaluates the held-out views, and saves checkpoints and a ``.ply``
        file (:func:`splatax.train.main`). See :doc:`../examples/colmap`.
    * - ``splatax-view``
-     - Shows a ``.ply`` file in the browser: colors, depths, or opacities.
-       ``examples/simple_viewer.py`` also renders with 2DGS, 3DGUT and :mod:`splatax.inference`.
+     - Shows a ``.ply`` file in the browser: colors, depths, or opacities, with 3DGS/2DGS
+       (``--mode``), antialiasing (``--antialiased``), and :mod:`splatax.inference` FP16 fast
+       rendering (``--fast-inference``). ``examples/simple_viewer.py`` also supports 3DGUT.
    * - ``splatax-profile``
      - Times a call of :func:`splatax.render` whose arguments were saved before
        (:func:`splatax.profile.main`).
