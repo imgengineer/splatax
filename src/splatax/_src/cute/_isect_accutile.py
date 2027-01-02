@@ -12,7 +12,15 @@ import cutlass.cute as cute
 
 from ..constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND
 from . import half2
-from ._common import _ld_global_v2_f32, _ld_global_v4_f32
+from ._common import (
+    _ld_global_v2_f32,
+    _ld_global_v4_f32,
+    _lg2_approx_ftz,
+    _rcp_approx_ftz,
+    _sqrt_approx,
+)
+
+_TWO_LN2 = 1.3862943611198906
 
 
 @cute.jit
@@ -37,9 +45,9 @@ def _accutile_chord(px, py, a, b, c, disc, t, is_y, coord):
     rad = cute.max(
         half2.ffma(delta, half2.fmul(disc, delta), half2.fmul(t, coeff)), cute.Float32(0.0)
     )
-    root = cute.sqrt(rad)
+    root = _sqrt_approx(rad)
     mid = half2.fmul(-b, delta)
-    inv_c = cute.arch.rcp_approx(coeff)
+    inv_c = _rcp_approx_ftz(coeff)
     return half2.ffma(half2.fsub(mid, root), inv_c, pv), half2.ffma(
         half2.fadd(mid, root), inv_c, pv
     )
@@ -122,17 +130,17 @@ def _accutile_ext_setup(
     disc = _accutile_disc(a, b, c)
     opa_ok = opacity >= cute.Float32(ALPHA_THRESHOLD)
     safe_opa = opacity if opa_ok else cute.Float32(1.0)
-    t_log = cute.Float32(2.0) * cute.log(safe_opa * cute.Float32(1.0 / ALPHA_THRESHOLD))
+    t_log = cute.Float32(_TWO_LN2) * _lg2_approx_ftz(safe_opa * cute.Float32(1.0 / ALPHA_THRESHOLD))
     t = cute.min(t_log, cute.Float32(GAUSSIAN_EXTEND * GAUSSIAN_EXTEND))
     valid = (disc < 0.0) and (a > 0.0) and (c > 0.0) and opa_ok and (t > 0.0)
     safe_disc = disc if valid else cute.Float32(-1.0)
     safe_a = a if valid else cute.Float32(1.0)
     safe_c = c if valid else cute.Float32(1.0)
-    inv_disc = (-t) * cute.arch.rcp_approx(safe_disc)
+    inv_disc = (-t) * _rcp_approx_ftz(safe_disc)
     px = emx - cute.Float32(0.5)
     py = emy - cute.Float32(0.5)
-    x_ext = cute.sqrt(cute.max(inv_disc * safe_c, cute.Float32(0.0)))
-    y_ext = cute.sqrt(cute.max(inv_disc * safe_a, cute.Float32(0.0)))
+    x_ext = _sqrt_approx(cute.max(inv_disc * safe_c, cute.Float32(0.0)))
+    y_ext = _sqrt_approx(cute.max(inv_disc * safe_a, cute.Float32(0.0)))
     xmin, xmax = px - x_ext, px + x_ext
     ymin, ymax = py - y_ext, py + y_ext
     x0 = cute.min(
@@ -162,8 +170,8 @@ def _accutile_ext_setup(
         y1 = cute.min(y1, cy1)
     valid = valid and (x1 > x0) and (y1 > y0)
 
-    bx_c = b * x_ext * cute.arch.rcp_approx(safe_c)
-    by_a = b * y_ext * cute.arch.rcp_approx(safe_a)
+    bx_c = b * x_ext * _rcp_approx_ftz(safe_c)
+    by_a = b * y_ext * _rcp_approx_ftz(safe_a)
     argmin_x = py + bx_c
     argmax_x = py - bx_c
     argmin_y = px + by_a
@@ -191,7 +199,7 @@ def _accutile_ext_setup(
     if cutlass.const_expr(has_lp):
         d_ok = opa_ok and (t > 0.0)
         safe_t = t if d_ok else cute.Float32(0.0)
-        r_lp = cute.sqrt(safe_t * cute.Float32(inv_lp_sq)) * cute.Float32(1.005) + cute.Float32(
+        r_lp = _sqrt_approx(safe_t * cute.Float32(inv_lp_sq)) * cute.Float32(1.005) + cute.Float32(
             1e-3
         )
         r2_lp = r_lp * r_lp
@@ -317,7 +325,7 @@ def _accutile_ext_strip_spans(
         du = cute.max(gap, cute.Float32(0.0))
         rem2 = r2_lp - du * du
         if rem2 >= cute.Float32(0.0):
-            vh = cute.sqrt(rem2)
+            vh = _sqrt_approx(rem2)
             df, de = _accutile_span_bounds(d_pv - vh, d_pv + vh, d_v0, d_v1, tsm1, inv_ts)
     return _union_spans(ef, ee, df, de)
 
@@ -486,15 +494,15 @@ def _accutile_process(
     if disc < 0.0 and a > 0.0 and c > 0.0 and opacity >= cute.Float32(ALPHA_THRESHOLD):
         t = cute.min(
             cute.Float32(GAUSSIAN_EXTEND * GAUSSIAN_EXTEND),
-            cute.Float32(2.0) * cute.log(opacity * cute.Float32(1.0 / ALPHA_THRESHOLD)),
+            cute.Float32(_TWO_LN2) * _lg2_approx_ftz(opacity * cute.Float32(1.0 / ALPHA_THRESHOLD)),
         )
         if t > 0.0:
-            inv_ts = cute.arch.rcp_approx(cute.Float32(tile_size))
-            inv_disc = (-t) * cute.arch.rcp_approx(disc)
+            inv_ts = _rcp_approx_ftz(cute.Float32(tile_size))
+            inv_disc = (-t) * _rcp_approx_ftz(disc)
             px = mean_x - cute.Float32(0.5)
             py = mean_y - cute.Float32(0.5)
-            x_ext = cute.sqrt(cute.max(inv_disc * c, cute.Float32(0.0)))
-            y_ext = cute.sqrt(cute.max(inv_disc * a, cute.Float32(0.0)))
+            x_ext = _sqrt_approx(cute.max(inv_disc * c, cute.Float32(0.0)))
+            y_ext = _sqrt_approx(cute.max(inv_disc * a, cute.Float32(0.0)))
             xmin, xmax = px - x_ext, px + x_ext
             ymin, ymax = py - y_ext, py + y_ext
             x0 = cute.max(0, cute.min(tile_width, cutlass.Int32(cute.floor(xmin * inv_ts))))
@@ -513,8 +521,8 @@ def _accutile_process(
                 ),
             )
             if x1 > x0 and y1 > y0:
-                bx_c = b * x_ext * cute.arch.rcp_approx(c)
-                by_a = b * y_ext * cute.arch.rcp_approx(a)
+                bx_c = b * x_ext * _rcp_approx_ftz(c)
+                by_a = b * y_ext * _rcp_approx_ftz(a)
                 argmin_x = py + bx_c
                 argmax_x = py - bx_c
                 argmin_y = px + by_a

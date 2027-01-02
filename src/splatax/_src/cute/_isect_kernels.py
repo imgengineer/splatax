@@ -12,10 +12,12 @@ import cutlass.cute as cute
 from cutlass.memory import SmemAllocator
 
 from ..constants import ALPHA_THRESHOLD, GAUSSIAN_EXTEND
+from ._common import _lg2_approx_ftz, _rcp_approx_ftz, _sqrt_approx
 from ._isect_accutile import (
     _EMIT_THREADS,
     _EMIT_WARPS,
     _EMIT_WCAP,
+    _TWO_LN2,
     _accutile_chord,
     _accutile_disc,
     _accutile_ext_process,
@@ -145,15 +147,15 @@ def _emit_one_coop(
         if disc < 0.0 and a > 0.0 and c > 0.0 and op >= cute.Float32(ALPHA_THRESHOLD):
             t = cute.min(
                 cute.Float32(GAUSSIAN_EXTEND * GAUSSIAN_EXTEND),
-                cute.Float32(2.0) * cute.log(op * cute.Float32(1.0 / ALPHA_THRESHOLD)),
+                cute.Float32(_TWO_LN2) * _lg2_approx_ftz(op * cute.Float32(1.0 / ALPHA_THRESHOLD)),
             )
             if t > 0.0:
-                inv_ts_c = cute.arch.rcp_approx(cute.Float32(tile_size))
-                inv_disc_c = (-t) * cute.arch.rcp_approx(disc)
+                inv_ts_c = _rcp_approx_ftz(cute.Float32(tile_size))
+                inv_disc_c = (-t) * _rcp_approx_ftz(disc)
                 px = mx - cute.Float32(0.5)
                 py = my - cute.Float32(0.5)
-                x_ext = cute.sqrt(cute.max(inv_disc_c * c, cute.Float32(0.0)))
-                y_ext = cute.sqrt(cute.max(inv_disc_c * a, cute.Float32(0.0)))
+                x_ext = _sqrt_approx(cute.max(inv_disc_c * c, cute.Float32(0.0)))
+                y_ext = _sqrt_approx(cute.max(inv_disc_c * a, cute.Float32(0.0)))
                 xmin, xmax = px - x_ext, px + x_ext
                 ymin, ymax = py - y_ext, py + y_ext
                 x0 = cute.max(0, cute.min(tile_width, cutlass.Int32(cute.floor(xmin * inv_ts_c))))
@@ -173,8 +175,8 @@ def _emit_one_coop(
                     ),
                 )
                 if x1 > x0 and y1 > y0:
-                    bx_c = b * x_ext * cute.arch.rcp_approx(c)
-                    by_a = b * y_ext * cute.arch.rcp_approx(a)
+                    bx_c = b * x_ext * _rcp_approx_ftz(c)
+                    by_a = b * y_ext * _rcp_approx_ftz(a)
                     argmin_x = py + bx_c
                     argmax_x = py - bx_c
                     argmin_y = px + by_a
@@ -810,15 +812,16 @@ def _emit_tiles_accutile_kernel(
                     if disc < 0.0 and a > 0.0 and c > 0.0 and op >= cute.Float32(ALPHA_THRESHOLD):
                         t = cute.min(
                             cute.Float32(GAUSSIAN_EXTEND * GAUSSIAN_EXTEND),
-                            cute.Float32(2.0) * cute.log(op * cute.Float32(1.0 / ALPHA_THRESHOLD)),
+                            cute.Float32(_TWO_LN2)
+                            * _lg2_approx_ftz(op * cute.Float32(1.0 / ALPHA_THRESHOLD)),
                         )
                         if t > 0.0:
-                            inv_ts_l = cute.arch.rcp_approx(cute.Float32(tile_size))
-                            inv_disc_l = (-t) * cute.arch.rcp_approx(disc)
+                            inv_ts_l = _rcp_approx_ftz(cute.Float32(tile_size))
+                            inv_disc_l = (-t) * _rcp_approx_ftz(disc)
                             px = mx - cute.Float32(0.5)
                             py = my - cute.Float32(0.5)
-                            x_ext = cute.sqrt(cute.max(inv_disc_l * c, cute.Float32(0.0)))
-                            y_ext = cute.sqrt(cute.max(inv_disc_l * a, cute.Float32(0.0)))
+                            x_ext = _sqrt_approx(cute.max(inv_disc_l * c, cute.Float32(0.0)))
+                            y_ext = _sqrt_approx(cute.max(inv_disc_l * a, cute.Float32(0.0)))
                             xmin, xmax = px - x_ext, px + x_ext
                             ymin, ymax = py - y_ext, py + y_ext
                             x0 = cute.max(
@@ -848,8 +851,8 @@ def _emit_tiles_accutile_kernel(
                                 ),
                             )
                             if x1 > x0 and y1 > y0:
-                                bx_c = b * x_ext * cute.arch.rcp_approx(c)
-                                by_a = b * y_ext * cute.arch.rcp_approx(a)
+                                bx_c = b * x_ext * _rcp_approx_ftz(c)
+                                by_a = b * y_ext * _rcp_approx_ftz(a)
                                 argmin_x = py + bx_c
                                 argmax_x = py - bx_c
                                 argmin_y = px + by_a
@@ -932,7 +935,6 @@ def _emit_tiles_accutile_kernel(
                                                             s_pos,
                                                             prefix_l | cutlass.Uint32(tid_v),
                                                         )
-                                                        s_fids[s_pos] = fid_l
                                                 cute.arch.sync_warp()
                                                 if cur_off >= 0 and cur_off < max_pairs:
                                                     safe_tot = cute.min(
@@ -942,7 +944,7 @@ def _emit_tiles_accutile_kernel(
                                                     while p < safe_tot:
                                                         slot = cur_off + p
                                                         out_tile_keys[slot] = s_keys[w_sm + p]
-                                                        out_fids[slot] = s_fids[w_sm + p]
+                                                        out_fids[slot] = fid_l
                                                         p += 32
                                                 cute.arch.sync_warp()
                                             else:
