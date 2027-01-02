@@ -908,3 +908,95 @@ def test_av_trainer_pandaset_npz_and_checkpoint_eval(tmp_path: Path) -> None:
     assert np.isfinite(eval_res["mean_psnr"])
     assert (eval_dir / "summary.json").is_file()
     assert (eval_dir / "renders" / "eval_f2_front.png").is_file()
+
+
+def test_ncore_helpers_and_parser_error_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Exercise NCore helper edge cases, mask resizing/dilation, and parser/dataset validation."""
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from splatax.data import _ncore as nc
+
+    with pytest.raises(ValueError, match="Invalid camera resolution"):
+        nc._extract_resolution(SimpleNamespace(resolution=[640]))
+    assert nc._extract_resolution(SimpleNamespace(resolution=[640, 480])) == (640, 480)
+
+    assert nc._parse_optional_coeffs(None) is None
+    assert nc._parse_optional_coeffs([0.0, 0.0]) is None
+    assert nc._parse_optional_coeffs([0.1, 0.0]) is not None
+
+    # _load_ego_mask: missing key, PIL image, 3-ch ndarray, with and without dilation
+    assert nc._load_ego_mask(SimpleNamespace(get_mask_images=dict), 0) is None
+    pil_ego = Image.fromarray(np.array([[0, 255], [0, 0]], dtype=np.uint8))
+    m_pil = nc._load_ego_mask(SimpleNamespace(get_mask_images=lambda: {"ego": pil_ego}), 0)
+    assert m_pil is not None and m_pil.dtype == bool and int(m_pil.sum()) == 1
+    arr3 = np.zeros((5, 5, 3), dtype=np.uint8)
+    arr3[2, 2, :] = 1
+    m_dil = nc._load_ego_mask(SimpleNamespace(get_mask_images=lambda: {"ego": arr3}), 1)
+    assert m_dil is not None and m_dil.shape == (5, 5) and int(m_dil.sum()) == 5
+
+    # _resize_rgb & _resize_mask: both identity and resized shapes
+    img = np.full((6, 8, 3), 100, dtype=np.uint8)
+    assert nc._resize_rgb(img, 8, 6) is img
+    assert nc._resize_rgb(img, 4, 3).shape == (3, 4, 3)
+    msk = np.ones((6, 8), dtype=bool)
+    assert nc._resize_mask(msk, 8, 6) is msk
+    assert nc._resize_mask(msk, 4, 3).shape == (3, 4)
+
+    # _open_sequence_loader: missing file & missing required JSON keys
+    stub_parser = object.__new__(nc.NCoreParser)
+    with pytest.raises(FileNotFoundError, match="is not a file"):
+        stub_parser._open_sequence_loader(tmp_path / "missing.json")
+    bad_meta = tmp_path / "bad.json"
+    bad_meta.write_text('{"version": 4}', encoding="utf-8")
+    with pytest.raises(ValueError, match="not a valid NCore v4"):
+        stub_parser._open_sequence_loader(bad_meta)
+
+    # _resolve_sensor_ids: ambiguity, missing IDs, and verbose single-sensor auto-detection
+    stub_parser._verbose = True
+    multi_loader = SimpleNamespace(
+        camera_ids=["cam_a", "cam_b"], lidar_ids=["lid_a"], point_clouds_ids=["pc_b"]
+    )
+    with pytest.raises(ValueError, match="Multiple camera sensors"):
+        stub_parser._resolve_sensor_ids(multi_loader, None, ["lid_a"])
+    with pytest.raises(ValueError, match="Multiple point cloud sources"):
+        stub_parser._resolve_sensor_ids(multi_loader, ["cam_a"], None)
+    with pytest.raises(ValueError, match="not found in dataset cameras"):
+        stub_parser._resolve_sensor_ids(multi_loader, ["cam_missing"], ["lid_a"])
+    with pytest.raises(ValueError, match="not found in dataset point cloud"):
+        stub_parser._resolve_sensor_ids(multi_loader, ["cam_a"], ["lid_missing"])
+    single_loader = SimpleNamespace(camera_ids=["cam_a"], lidar_ids=["lid_a"], point_clouds_ids=[])
+    stub_parser._resolve_sensor_ids(single_loader, None, None)
+    assert stub_parser.camera_ids == ["cam_a"] and stub_parser.lidar_ids == ["lid_a"]
+
+    # _get_pc_color: generic fallback, bad shape, bad dtype
+    pc_none = SimpleNamespace(has_attribute=lambda k: False)
+    src_gen = SimpleNamespace(
+        has_pc_generic_data=lambda i, k: True,
+        get_pc_generic_data=lambda i, k: np.zeros((4, 3), dtype=np.uint8),
+    )
+    assert nc.NCoreParser._get_pc_color(pc_none, src_gen, 0, "rgb", 4).shape == (4, 3)
+    src_bad_shape = SimpleNamespace(
+        has_pc_generic_data=lambda i, k: True,
+        get_pc_generic_data=lambda i, k: np.zeros((3, 3), dtype=np.uint8),
+    )
+    with pytest.raises(ValueError, match="does not match"):
+        nc.NCoreParser._get_pc_color(pc_none, src_bad_shape, 0, "rgb", 4)
+    src_bad_dtype = SimpleNamespace(
+        has_pc_generic_data=lambda i, k: True,
+        get_pc_generic_data=lambda i, k: np.zeros((4, 3), dtype=np.float32),
+    )
+    with pytest.raises(ValueError, match="Expected uint8 RGB"):
+        nc.NCoreParser._get_pc_color(pc_none, src_bad_dtype, 0, "rgb", 4)
+
+    # NCoreDataset validation & load_ncore_lidar_gt empty-lidar guard
+    fake_parser = SimpleNamespace(frame_list=[0, 1], test_every=2, lidar_ids=[])
+    with pytest.raises(ValueError, match="split must be"):
+        nc.NCoreDataset(fake_parser, split="test")  # type: ignore[arg-type]
+    ds = nc.NCoreDataset(fake_parser, split="train")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="steps must be nonnegative"):
+        ds.to_grain_dataset(steps=-1)
+
+    monkeypatch.setattr(nc, "_import_ncore", lambda: (SimpleNamespace(), SimpleNamespace(), None))
+    assert nc.load_ncore_lidar_gt(fake_parser) is None  # type: ignore[arg-type]

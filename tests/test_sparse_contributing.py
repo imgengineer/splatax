@@ -221,3 +221,47 @@ def test_sparse_intersection_capacity_is_for_active_tiles_only(backend):
         kept = lists(intersect(*inputs, subset, max_intersections=total // 2))
         assert sum(map(len, kept)) == total // 2
         assert all(got == full[: len(got)] for got, full in zip(kept, want, strict=True))
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_top_contributing_large_k_and_empty_intersections(backend):
+    """Verify dense & sparse top-K queries for k > 32 (GMEM path), k = 0, and empty tiles."""
+    # Place 44 low-opacity Gaussians overlapping the center so >32 Gaussians hit each center pixel.
+    n = 44
+    w, h = 32, 32
+    rng = np.random.default_rng(77)
+    means2d = jnp.asarray(
+        np.broadcast_to([16.0, 16.0], (1, n, 2)) + rng.uniform(-3.0, 3.0, (1, n, 2)),
+        dtype=jnp.float32,
+    )
+    radii = jnp.full((1, n, 2), 14, dtype=jnp.int32)
+    depths = jnp.linspace(2.0, 6.0, n, dtype=jnp.float32)[None]
+    conics = jnp.broadcast_to(jnp.array([0.04, 0.0, 0.04], dtype=jnp.float32), (1, n, 3))
+    opacities = jnp.full((1, n), 0.04, dtype=jnp.float32)
+
+    with _backend_env("jax"):
+        tiles = ops.intersect_tiles(means2d, radii, depths, w, h, tile_size=16)
+        ref_ids, ref_w = ops.top_contributing_gaussians(means2d, conics, opacities, tiles, 36)
+        empty_tiles = ops.intersect_tiles(
+            means2d, jnp.zeros_like(radii), depths, w, h, tile_size=16
+        )
+
+    with _backend_env(backend):
+        got_ids, got_w = ops.top_contributing_gaussians(means2d, conics, opacities, tiles, 36)
+        assert got_ids.shape == (1, h, w, 36)
+        # Ensure center pixels actually have > 32 contributors, exercising the k > 32 eviction loop.
+        assert int((ref_ids[0, h // 2, w // 2] >= 0).sum()) == 36
+        np.testing.assert_array_equal(np.asarray(got_ids), np.asarray(ref_ids))
+        np.testing.assert_allclose(np.asarray(got_w), np.asarray(ref_w), rtol=1e-4, atol=1e-5)
+
+        # k = 0 and empty intersections edge cases across all three dense query ops
+        ids0, w0 = ops.top_contributing_gaussians(means2d, conics, opacities, tiles, 0)
+        assert ids0.shape == (1, h, w, 0) and w0.shape == (1, h, w, 0)
+        n_empty, a_empty = ops.count_contributing(means2d, conics, opacities, empty_tiles)
+        c_ids_e, c_w_e = ops.contributing_gaussians(
+            means2d, conics, opacities, empty_tiles, max_per_pixel=4
+        )
+        t_ids_e, t_w_e = ops.top_contributing_gaussians(means2d, conics, opacities, empty_tiles, 4)
+        assert int(n_empty.sum()) == 0 and float(a_empty.sum()) == 0.0
+        assert np.all(np.asarray(c_ids_e) == -1) and float(c_w_e.sum()) == 0.0
+        assert np.all(np.asarray(t_ids_e) == -1) and float(t_w_e.sum()) == 0.0

@@ -181,3 +181,90 @@ def test_lidar_partial_view_keeps_every_ray_in_its_azimuth_tile(clockwise):
             column, row = np.asarray(tiling.tiles_to_elements_map).T
             position = rel[row, column] / rel.max() * n_tiles
             assert np.all((tile - 1e-4 <= position) & (position <= tile + 1 + 1e-4)), start
+
+
+@pytest.mark.gpu
+@pytest.mark.pallas
+@pytest.mark.parametrize(
+    "shutter",
+    [
+        ShutterType.ROLLING_TOP_TO_BOTTOM,
+        ShutterType.ROLLING_LEFT_TO_RIGHT,
+        ShutterType.ROLLING_BOTTOM_TO_TOP,
+        ShutterType.ROLLING_RIGHT_TO_LEFT,
+    ],
+)
+def test_3dgut_pallas_ftheta_pixeldist_ortho_windshield_and_shutters(shutter):
+    """Pallas UT projection matches Pure JAX on FTheta pixeldist-Newton, ortho/fisheye windshield, and all rolling shutters."""
+    gaussians, _ = _make_scene(N=20)
+    windshield = WindshieldDistortion(
+        horizontal_poly=jnp.array([0.0, 1.0, 0.02]),
+        vertical_poly=jnp.array([0.0, 0.0, 1.0]),
+        horizontal_poly_inverse=jnp.array([0.0, 1.0, -0.02]),
+        vertical_poly_inverse=jnp.array([0.0, 0.0, 1.0]),
+    )
+    ftheta_pix = FThetaLens(
+        reference_poly=FThetaPolynomialType.PIXELDIST_TO_ANGLE,
+        pixeldist_to_angle_poly=(0.0, 1.0 / 32.0, 0.0, 1e-6, 0.0, 0.0),
+        angle_to_pixeldist_poly=(0.0, 32.0, 0.0, -32.0e-6, 0.0, 0.0),
+        max_angle=math.pi / 2.0,
+        linear_cde=(1.0, 0.01, -0.01),
+    )
+    base = _camera(32)
+    vm_end = base.viewmats.at[0, 0, 3].set(0.08)
+    cam_variants = [
+        _camera(
+            32,
+            model="ftheta",
+            ftheta=ftheta_pix,
+            windshield=windshield,
+            shutter=shutter,
+            viewmats_end=vm_end,
+        ),
+    ]
+    if shutter == ShutterType.ROLLING_TOP_TO_BOTTOM:
+        cam_variants.extend(
+            [
+                _camera(32, model="pinhole", windshield=windshield),
+                _camera(
+                    32,
+                    model="pinhole",
+                    radial_coeffs=jnp.array([[-0.04, 0.01, 0.0, 0.0, 0.0, 0.0]], dtype=jnp.float32),
+                    windshield=windshield,
+                ),
+                _camera(32, model="ortho", windshield=windshield),
+                _camera(
+                    32,
+                    model="fisheye",
+                    radial_coeffs=jnp.array([[-0.04, 0.01, 0.0, 0.0]], dtype=jnp.float32),
+                    windshield=windshield,
+                ),
+            ]
+        )
+
+    for cams in cam_variants:
+        with _backend_env("jax"):
+            ref = ops.project_3dgut(
+                gaussians.means,
+                gaussians.quats,
+                gaussians.scales,
+                cams,
+                opacities=gaussians.opacities,
+            )
+        with _backend_env("pallas"):
+            got = ops.project_3dgut(
+                gaussians.means,
+                gaussians.quats,
+                gaussians.scales,
+                cams,
+                opacities=gaussians.opacities,
+            )
+        vis = np.asarray(jnp.all(ref.radii > 0, axis=-1))
+        assert vis.any()
+        np.testing.assert_array_equal(np.asarray(got.radii), np.asarray(ref.radii))
+        np.testing.assert_allclose(
+            np.asarray(got.means2d)[vis], np.asarray(ref.means2d)[vis], rtol=1e-4, atol=2e-3
+        )
+        np.testing.assert_allclose(
+            np.asarray(got.conics)[vis], np.asarray(ref.conics)[vis], rtol=2e-3, atol=1e-4
+        )
